@@ -1127,6 +1127,31 @@ CreateSwapChain(
     return DXGI_ERROR_INVALID_CALL;
   InitReturnPtr(ppSwapChain);
 
+  // The back buffer format is checked as Windows does it, before the Metal
+  // layer, which aborts on formats it cannot display, and whichever process
+  // owns the window
+  if (pDesc->Format == DXGI_FORMAT_UNKNOWN) {
+    WARN("CreateSwapChain: DXGI_FORMAT_UNKNOWN back buffer format");
+    return E_INVALIDARG;
+  }
+  if (pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL ||
+      pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) {
+    switch (pDesc->Format) {
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+      break;
+    default:
+      WARN("CreateSwapChain: invalid format ", pDesc->Format, " for a flip swap effect");
+      return DXGI_ERROR_INVALID_CALL;
+    }
+  }
+  if (ConvertSwapChainFormat(pDesc->Format) == WMTPixelFormatInvalid) {
+    WARN("CreateSwapChain: unsupported back buffer format ", pDesc->Format);
+    return E_INVALIDARG;
+  }
+
   DWORD window_process_id;
   GetWindowThreadProcessId(hWnd, &window_process_id);
   if (GetProcessId(GetCurrentProcess()) != window_process_id) {
@@ -1143,9 +1168,6 @@ CreateSwapChain(
        pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD) &&
       pDesc->BufferCount != 1) {
     WARN("CreateSwapChain: unsupported swap effect ", pDesc->SwapEffect, " with backbuffer size ", pDesc->BufferCount);
-  }
-  if (ConvertSwapChainFormat(pDesc->Format) == WMTPixelFormatInvalid) {
-    return E_INVALIDARG;
   }
   if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1") {
     if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {

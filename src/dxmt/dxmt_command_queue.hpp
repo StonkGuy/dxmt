@@ -167,6 +167,9 @@ private:
   CpuFence cpu_coherent;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
+  /* The threads left their loops (~CommandQueue wakes them until then) */
+  std::atomic_bool encode_exited = false;
+  std::atomic_bool finish_exited = false;
 
   std::array<CommandChunk, kCommandChunkCount> chunks;
   uint64_t encoder_seq = 1;

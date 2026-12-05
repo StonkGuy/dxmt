@@ -90,10 +90,18 @@ CommandQueue::~CommandQueue() {
   TRACE("Destructing command queue");
   stopped.store(true);
   ready_for_encode++;
-  ready_for_encode.notify_one();
   ready_for_commit++;
-  ready_for_commit.notify_one();
   SharedEventListener_destroy(shared_event_listener);
+  /* Wake both threads until they have left their loops, not once: a wakeup can be lost (Death's Door on
+     x86-64 Proton under FEX: both threads still asleep in atomic::wait after the single notify_one, and
+     the game never exited). While the queue runs, the next chunk's notify makes up for a lost one; at
+     destruction nothing else would wake them. */
+  while (!encode_exited.load() || !finish_exited.load()) {
+    ready_for_encode.notify_all();
+    ready_for_commit.notify_all();
+    if (!encode_exited.load() || !finish_exited.load())
+      Sleep(1);
+  }
   encodeThread.join();
   finishThread.join();
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
@@ -208,6 +216,7 @@ CommandQueue::EncodingThread() {
   }
   TRACE("encoder thread gracefully terminates");
 #endif
+  encode_exited.store(true);
   return 0;
 }
 
@@ -248,6 +257,7 @@ CommandQueue::WaitForFinishThread() {
     internal_seq++;
   }
   TRACE("finishing thread gracefully terminates");
+  finish_exited.store(true);
   return 0;
 }
 

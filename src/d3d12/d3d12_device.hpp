@@ -44,6 +44,7 @@ class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList2 {
 public:
   EncoderData *entry;
   size_t encoder_count;
+  size_t visibility_result_count;
 };
 
 class MTLD3D12CommandAllocator : public ID3D12CommandAllocator {
@@ -115,8 +116,7 @@ public:
   UINT UpdateVertexBuffers : 1;
   UINT UpdateIndexBuffer   : 1;
 
-  WMT::Reference<WMT::RenderPipelineState> render_resolver;
-  WMT::Reference<WMT::ComputePipelineState> compute_resolver;
+  WMT::Reference<WMT::ComputePipelineState> resolver;
 
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
@@ -124,6 +124,9 @@ public:
 
 class MTLD3D12QueryHeap : public ID3D12QueryHeap {
 public:
+  WMT::Reference<WMT::Buffer> query_heap;
+  uint64_t query_heap_address;
+  size_t query_count;
 };
 
 class MTLD3D12PipelineState : public ID3D12PipelineState {
@@ -136,7 +139,6 @@ public:
 
 class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
 public:
-  WMT::Reference<WMT::RenderPipelineState> pso;
   uint32_t slot_mask = 0;
   enum WMTTriangleFillMode fill_mode;
   enum WMTCullMode cull_mode;
@@ -146,8 +148,14 @@ public:
   float scole_scale;
   float depth_bias_clamp;
   uint32_t forced_sample_count;
+  bool is_geometry = 0;
+  bool is_tess = 0;
+  uint32_t tess_threads_per_patch;
 
   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
+
+  virtual WMT::RenderPipelineState
+  GetRenderPipelineVariant(D3D12_PRIMITIVE_TOPOLOGY Topology) = 0;
 
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
@@ -162,7 +170,7 @@ public:
   virtual void ReleasePrivate() = 0;
 };
 
-class MTLD3D12Device : public ID3D12Device4 {
+class MTLD3D12Device : public ID3D12Device5 {
 public:
   virtual WMT::Device GetMTLDevice() = 0;
 
@@ -189,9 +197,12 @@ public:
   EventListener event_listener;
 
   WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
+
+  bool mesh_icb_supported;
 };
 
-HRESULT CreateD3D12Device(IMTLDXGIAdapter *adapter, REFIID riid, void **ppDevice);
+HRESULT
+CreateD3D12Device(IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL MinimumFeatueLevel, REFIID riid, void **ppDevice);
 
 HRESULT
 CreateCommandQueue(MTLD3D12Device *pDevice, const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID riid, void **ppCommandQueue);

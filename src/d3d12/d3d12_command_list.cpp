@@ -17,8 +17,10 @@
  */
 
 #include "d3d12_command_allocator.hpp"
+#include "d3d12_occlusion_query.hpp"
 #include "com/com_pointer.hpp"
 #include "dxmt_format.hpp"
+#include "dxmt_occlusion_query.hpp"
 
 namespace dxmt {
 
@@ -34,11 +36,14 @@ enum class DirtyState {
   StencilRef,
   GraphicsPipelineState,
   ComputePipelineState,
+  Topology,
 };
 
 enum class DrawCallStatus {
   Invalid,
   Ordinary,
+  Geometry,
+  Tessellation,
 };
 
 inline bool
@@ -108,10 +113,91 @@ to_metal_primitive_type(D3D12_PRIMITIVE_TOPOLOGY topo, WMTPrimitiveType &primiti
   return true;
 }
 
+inline std::pair<uint32_t, uint32_t>
+get_gs_vertex_count(D3D12_PRIMITIVE_TOPOLOGY primitive) {
+  switch (primitive) {
+  case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
+    return {32, 32};
+  case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
+    return {32, 32};
+  case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
+    return {32, 31};
+  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
+    return {30, 30};
+  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
+    return {32, 30};
+  case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
+    return {32, 32};
+  case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ:
+    return {32, 29};
+  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ:
+    return {30, 30};
+  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ:
+    return {32, 28};
+  case D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST:
+    return {32, 32};
+  case D3D_PRIMITIVE_TOPOLOGY_2_CONTROL_POINT_PATCHLIST:
+    return {32, 32};
+  case D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST:
+    return {30, 30};
+  case D3D_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST:
+    return {32, 32};
+  case D3D_PRIMITIVE_TOPOLOGY_5_CONTROL_POINT_PATCHLIST:
+    return {30, 30};
+  case D3D_PRIMITIVE_TOPOLOGY_6_CONTROL_POINT_PATCHLIST:
+    return {30, 30};
+  case D3D_PRIMITIVE_TOPOLOGY_7_CONTROL_POINT_PATCHLIST:
+    return {28, 28};
+  case D3D_PRIMITIVE_TOPOLOGY_8_CONTROL_POINT_PATCHLIST:
+    return {32, 32};
+  case D3D_PRIMITIVE_TOPOLOGY_9_CONTROL_POINT_PATCHLIST:
+    return {27, 27};
+  case D3D_PRIMITIVE_TOPOLOGY_10_CONTROL_POINT_PATCHLIST:
+    return {30, 30};
+  case D3D_PRIMITIVE_TOPOLOGY_11_CONTROL_POINT_PATCHLIST:
+    return {22, 22};
+  case D3D_PRIMITIVE_TOPOLOGY_12_CONTROL_POINT_PATCHLIST:
+    return {24, 24};
+  case D3D_PRIMITIVE_TOPOLOGY_13_CONTROL_POINT_PATCHLIST:
+    return {26, 26};
+  case D3D_PRIMITIVE_TOPOLOGY_14_CONTROL_POINT_PATCHLIST:
+    return {28, 28};
+  case D3D_PRIMITIVE_TOPOLOGY_15_CONTROL_POINT_PATCHLIST:
+    return {30, 30};
+  case D3D_PRIMITIVE_TOPOLOGY_16_CONTROL_POINT_PATCHLIST:
+    return {32, 32};
+  case D3D_PRIMITIVE_TOPOLOGY_17_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_18_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_19_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_20_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_21_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_22_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_23_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_24_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_25_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_26_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_27_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_28_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_29_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_30_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_31_CONTROL_POINT_PATCHLIST:
+  case D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST:
+    return {
+        uint32_t(primitive) - uint32_t(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) + 1,
+        uint32_t(primitive) - uint32_t(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) + 1
+    };
+  default:
+    break;
+  }
+  return {}; // unreachable
+}
+
 // `Graphics`CommandList is a really confusing name
 class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList> {
 
   Com<MTLD3D12CommandAllocatorImpl, false> allocator_;
+
+  EncoderType list_current_encoder_type_ = EncoderType::Null;
 
   /* state */
 
@@ -148,6 +234,11 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   FLOAT blend_factor_[4];
   UINT8 stencil_ref_;
+
+  bool cmdlist_valid_ = true;
+
+  VisibilityResultOffsetBumpState vro_state_;
+  CommandListOcclusionQueryState occlusion_query_state_;
 
 public:
   MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice) : MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice) {}
@@ -209,6 +300,7 @@ public:
     ResetState(pInitialPipelineState);
 
     encoder_count = std::numeric_limits<size_t>::max();
+    visibility_result_count = 0;
     return allocator_->StartRecord(&entry);
   }
 
@@ -242,22 +334,60 @@ public:
   HRESULT STDMETHODCALLTYPE
   Close() {
     if (encoder_count < std::numeric_limits<size_t>::max())
+      return E_FAIL; // the command list has already been closed
+
+    if (!occlusion_query_state_.Flush([this](auto info) { ResolveOcclusionQueryData(info); })) {
+      ERR("D3D12CommandList::Close(): exists outstanding `BeginQuery()` of occlusion queries");
+      cmdlist_valid_ = false;
+    }
+
+    EndCommandListPass();
+    visibility_result_count = vro_state_.reset();
+    HRESULT hr = allocator_->EndRecord(&encoder_count);
+    if (!cmdlist_valid_)
       return E_FAIL;
-    return allocator_->EndRecord(&encoder_count);
+    return hr;
   };
 
   HRESULT STDMETHODCALLTYPE
   Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
     if (encoder_count == std::numeric_limits<size_t>::max())
+      return E_FAIL; // still recording
+    if (!cmdlist_valid_)
       return E_FAIL;
     return Initialize(pAllocator, pInitialState);
   };
 
   void STDMETHODCALLTYPE
   ClearState(ID3D12PipelineState *pPipelineState) {
-    allocator_->InvalidateCurrentPass();
+    EndCommandListPass();
     ResetState(pPipelineState);
   };
+
+  void
+  EndCommandListPass() {
+    assert((list_current_encoder_type_ == EncoderType::Null) ^ !!allocator_->encoder_current);
+    assert(!allocator_->encoder_current || allocator_->encoder_current->type == list_current_encoder_type_);
+
+    if (list_current_encoder_type_ != EncoderType::Null) {
+      if (list_current_encoder_type_ == EncoderType::Render)
+        vro_state_.endEncoder();
+      list_current_encoder_type_ = EncoderType::Null;
+      allocator_->InvalidateCurrentPass();
+    }
+  }
+
+  template <typename EncoderDataType>
+  EncoderDataType *
+  StartCommandListPass() {
+    if (list_current_encoder_type_ != EncoderType::Null)
+      EndCommandListPass();
+    auto encoder = allocator_->AllocatePass<EncoderDataType>();
+    list_current_encoder_type_ = encoder->type;
+    if (list_current_encoder_type_ == EncoderType::Render)
+      vro_state_.beginEncoder();
+    return encoder;
+  }
 
   std::tuple<uint64_t, uint64_t>
   PopulateVertexBufferTable(uint32_t Count) {
@@ -297,16 +427,9 @@ public:
      * driver. */
     if (!pso_graphics_)
       return DrawCallStatus::Invalid;
-    if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Render) {
+    if (list_current_encoder_type_ != EncoderType::Render) {
 
-      allocator_->InvalidateCurrentPass();
-      auto render = allocator_->AllocatePass<RenderEncoderData>();
-      render->type = EncoderType::Render;
-      render->cmd_head.type = WMTRenderCommandNop;
-      render->cmd_head.next.set(0);
-      render->cmd_tail = (wmtcmd_base *)&render->cmd_head;
-      render->dsv_planar_flags = 0;
-      render->dsv_readonly_flags = 0;
+      auto render = StartCommandListPass<RenderEncoderData>();
       render->render_target_count = num_rtvs;
 
       unsigned render_target_width = 16384, render_target_height = 16384, render_target_array_length = 0;
@@ -351,6 +474,7 @@ public:
           rt.store_action = WMTStoreActionStore;
         }
         render->dsv_planar_flags = dsv_planar_flags;
+        render->dsv_readonly_flags = AttachmentDesc.Flags;
         render_target_width = std::min(render_target_width, AttachmentDesc.Width);
         render_target_height = std::min(render_target_height, AttachmentDesc.Height);
         render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
@@ -366,16 +490,22 @@ public:
       dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
       dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
       dirty_state_.set(DirtyState::BlendFactor, DirtyState::StencilRef);
+      dirty_state_.set(DirtyState::Topology);
       dirty_state_.set(DirtyState::GraphicsPipelineState);
     }
 
     if (!pso_graphics_)
       return DrawCallStatus::Invalid;
 
+    if (pso_graphics_->is_geometry && dirty_state_.test(DirtyState::Topology)) {
+      dirty_state_.set(DirtyState::GraphicsPipelineState);
+      dirty_state_.clr(DirtyState::Topology);
+    }
+
     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
       auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
       cmd_setpso.type = WMTRenderCommandSetPSO;
-      cmd_setpso.pso = pso_graphics_->pso;
+      cmd_setpso.pso = pso_graphics_->GetRenderPipelineVariant(topology_);
 
       auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
       cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
@@ -396,6 +526,11 @@ public:
 
       dirty_state_.clr(DirtyState::GraphicsPipelineState);
     }
+
+    auto status = pso_graphics_->is_geometry ? DrawCallStatus::Geometry
+                  : pso_graphics_->is_tess   ? DrawCallStatus::Tessellation
+                                             : DrawCallStatus::Ordinary;
+
     if (dirty_state_.test(DirtyState::VertexBuffer)) {
       auto [Offset, Stride] = PopulateVertexBufferTable(1);
       if (Stride) {
@@ -404,6 +539,11 @@ public:
         cmd_vsvb.buffer = allocator_->gpu_heap_buffer_;
         cmd_vsvb.offset = Offset;
         cmd_vsvb.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
+        auto &cmd_osvb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+        cmd_osvb.type = WMTRenderCommandSetObjectBuffer;
+        cmd_osvb.buffer = allocator_->gpu_heap_buffer_;
+        cmd_osvb.offset = Offset;
+        cmd_osvb.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
       }
       dirty_state_.clr(DirtyState::VertexBuffer);
     }
@@ -421,6 +561,16 @@ public:
         cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
         cmd_fsargbuf.offset = Offset;
         cmd_fsargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+        auto &cmd_osargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+        cmd_osargbuf.type = WMTRenderCommandSetObjectBuffer;
+        cmd_osargbuf.buffer = allocator_->gpu_heap_buffer_;
+        cmd_osargbuf.offset = Offset;
+        cmd_osargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+        auto &cmd_msargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+        cmd_msargbuf.type = WMTRenderCommandSetMeshBuffer;
+        cmd_msargbuf.buffer = allocator_->gpu_heap_buffer_;
+        cmd_msargbuf.offset = Offset;
+        cmd_msargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
       }
       dirty_state_.clr(DirtyState::GraphicsRootArguments);
     }
@@ -438,6 +588,16 @@ public:
         cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
         cmd_fsargbuf.offset = Offset;
         cmd_fsargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+        auto &cmd_osargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+        cmd_osargbuf.type = WMTRenderCommandSetObjectBuffer;
+        cmd_osargbuf.buffer = allocator_->gpu_heap_buffer_;
+        cmd_osargbuf.offset = Offset;
+        cmd_osargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+        auto &cmd_msargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+        cmd_msargbuf.type = WMTRenderCommandSetMeshBuffer;
+        cmd_msargbuf.buffer = allocator_->gpu_heap_buffer_;
+        cmd_msargbuf.offset = Offset;
+        cmd_msargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
       }
       dirty_state_.clr(DirtyState::GraphicsRootSignature);
     }
@@ -494,11 +654,23 @@ public:
       dirty_state_.clr(DirtyState::StencilRef);
     }
 
-    return DrawCallStatus::Ordinary;
+    return status;
   }
+
+  struct DXMT_DRAW_DYNAMIC_IB_ARGUMENTS {
+    UINT VertexOrIndexCountPerInstance;
+    UINT InstanceCount;
+    UINT StartVertexOrIndexLocation;
+    INT BaseVertexLocation;
+    UINT StartInstanceLocation;
+    DXGI_FORMAT IndexFormat;
+    D3D12_GPU_VIRTUAL_ADDRESS IndexBuffer;
+  };
 
   void STDMETHODCALLTYPE
   DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation) {
+    if(!VertexCountPerInstance || !InstanceCount)
+      return;
     WMTPrimitiveType primitive_type;
     uint32_t cp_count;
     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
@@ -506,6 +678,65 @@ public:
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
+
+    BumpVisibilityResultOffset();
+    if (status == DrawCallStatus::Geometry) {
+      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
+      DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+      draw_argument->StartVertexOrIndexLocation = StartVertexLocation;
+      draw_argument->VertexOrIndexCountPerInstance = VertexCountPerInstance;
+      draw_argument->InstanceCount = InstanceCount;
+      draw_argument->StartInstanceLocation = StartInstanceLocation;
+      draw_argument->BaseVertexLocation = 0;
+      draw_argument->IndexFormat = DXGI_FORMAT_UNKNOWN;
+      draw_argument->IndexBuffer = 0;
+
+      auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topology_);
+      auto warp_count = (VertexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
+
+      auto &cmd_update_draw_args = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_update_draw_args.type = WMTRenderCommandSetObjectBuffer;
+      cmd_update_draw_args.buffer = allocator_->gpu_heap_buffer_;
+      cmd_update_draw_args.offset = Offset;
+      cmd_update_draw_args.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
+
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
+      cmd.type = WMTRenderCommandDrawMeshThreadgroups;
+      cmd.threadgroup_per_grid = {warp_count, InstanceCount, 1};
+      cmd.object_threadgroup_size = {vertex_per_warp, 1, 1};
+      cmd.mesh_threadgroup_size = {1, 1, 1};
+      return;
+    }
+
+    if (status == DrawCallStatus::Tessellation) {
+      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
+      DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+      draw_argument->StartVertexOrIndexLocation = StartVertexLocation;
+      draw_argument->VertexOrIndexCountPerInstance = VertexCountPerInstance;
+      draw_argument->InstanceCount = InstanceCount;
+      draw_argument->StartInstanceLocation = StartInstanceLocation;
+      draw_argument->BaseVertexLocation = 0;
+      draw_argument->IndexFormat = DXGI_FORMAT_UNKNOWN;
+      draw_argument->IndexBuffer = 0;
+
+      auto PatchCountPerInstance = VertexCountPerInstance / cp_count;
+      auto PatchPerGroup = 32 / pso_graphics_->tess_threads_per_patch;
+      auto ThreadsPerPatch = pso_graphics_->tess_threads_per_patch;
+      auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
+
+      auto &cmd_update_draw_args = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_update_draw_args.type = WMTRenderCommandSetObjectBuffer;
+      cmd_update_draw_args.buffer = allocator_->gpu_heap_buffer_;
+      cmd_update_draw_args.offset = Offset;
+      cmd_update_draw_args.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
+
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
+      cmd.type = WMTRenderCommandDrawMeshThreadgroups;
+      cmd.threadgroup_per_grid = {PatchPerObjectInstance, InstanceCount, 1};
+      cmd.object_threadgroup_size = {ThreadsPerPatch, PatchPerGroup, 1};
+      cmd.mesh_threadgroup_size = {32, 1, 1};
+      return;
+    }
 
     auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
     cmd_draw.type = WMTRenderCommandDraw;
@@ -521,6 +752,8 @@ public:
       UINT IndexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, INT BaseVertexLocation,
       UINT StartInstanceLocation
   ) {
+    if(!IndexCountPerInstance || !InstanceCount)
+      return;
     WMTPrimitiveType primitive_type;
     uint32_t cp_count;
     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
@@ -528,6 +761,66 @@ public:
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
+
+    BumpVisibilityResultOffset();
+    if (status == DrawCallStatus::Geometry) {
+      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
+      DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+      draw_argument->VertexOrIndexCountPerInstance = IndexCountPerInstance;
+      draw_argument->InstanceCount = InstanceCount;
+      draw_argument->StartVertexOrIndexLocation = StartVertexLocation;
+      draw_argument->BaseVertexLocation = BaseVertexLocation;
+      draw_argument->StartInstanceLocation = StartInstanceLocation;
+      draw_argument->IndexFormat = index_type == WMTIndexTypeUInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+      draw_argument->IndexBuffer = index_buffer_address;
+
+      auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topology_);
+      auto warp_count = (IndexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
+
+      auto &cmd_update_draw_args = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_update_draw_args.type = WMTRenderCommandSetObjectBuffer;
+      cmd_update_draw_args.buffer = allocator_->gpu_heap_buffer_;
+      cmd_update_draw_args.offset = Offset;
+      cmd_update_draw_args.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
+
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
+      cmd.type = WMTRenderCommandDrawMeshThreadgroups;
+      cmd.threadgroup_per_grid = {warp_count, InstanceCount, 1};
+      cmd.object_threadgroup_size = {vertex_per_warp, 1, 1};
+      cmd.mesh_threadgroup_size = {1, 1, 1};
+      return;
+    }
+
+    if (status == DrawCallStatus::Tessellation) {
+      auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 64);
+      DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+      draw_argument->VertexOrIndexCountPerInstance = IndexCountPerInstance;
+      draw_argument->InstanceCount = InstanceCount;
+      draw_argument->StartVertexOrIndexLocation = StartVertexLocation;
+      draw_argument->BaseVertexLocation = BaseVertexLocation;
+      draw_argument->StartInstanceLocation = StartInstanceLocation;
+      draw_argument->IndexFormat = index_type == WMTIndexTypeUInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+      draw_argument->IndexBuffer = index_buffer_address;
+
+      auto PatchCountPerInstance = IndexCountPerInstance / cp_count;
+      auto PatchPerGroup = 32 / pso_graphics_->tess_threads_per_patch;
+      auto ThreadsPerPatch = pso_graphics_->tess_threads_per_patch;
+      auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
+
+      auto &cmd_update_draw_args = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_update_draw_args.type = WMTRenderCommandSetObjectBuffer;
+      cmd_update_draw_args.buffer = allocator_->gpu_heap_buffer_;
+      cmd_update_draw_args.offset = Offset;
+      cmd_update_draw_args.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
+
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
+      cmd.type = WMTRenderCommandDrawMeshThreadgroups;
+      cmd.threadgroup_per_grid = {PatchPerObjectInstance, InstanceCount, 1};
+      cmd.object_threadgroup_size = {ThreadsPerPatch, PatchPerGroup, 1};
+      cmd.mesh_threadgroup_size = {32, 1, 1};
+      return;
+    }
+
     auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed>();
     cmd_draw.type = WMTRenderCommandDrawIndexed;
     cmd_draw.primitive_type = primitive_type;
@@ -561,13 +854,8 @@ public:
 
   bool
   PreDispatch(bool SkipResourceBinding = false) {
-    if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Compute) {
-      allocator_->InvalidateCurrentPass();
-      auto compute = allocator_->AllocatePass<ComputeEncoderData>();
-      compute->type = EncoderType::Compute;
-      compute->cmd_head.type = WMTComputeCommandNop;
-      compute->cmd_head.next.set(0);
-      compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
+    if (list_current_encoder_type_ != EncoderType::Compute) {
+      StartCommandListPass<ComputeEncoderData>();
       dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
       dirty_state_.set(DirtyState::ComputePipelineState);
     }
@@ -622,13 +910,8 @@ public:
 
   bool
   PreBlit() {
-    if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Blit) {
-      allocator_->InvalidateCurrentPass();
-      auto render = allocator_->AllocatePass<BlitEncoderData>();
-      render->type = EncoderType::Blit;
-      render->cmd_head.type = WMTBlitCommandNop;
-      render->cmd_head.next.set(0);
-      render->cmd_tail = (wmtcmd_base *)&render->cmd_head;
+    if (list_current_encoder_type_ != EncoderType::Blit) {
+      StartCommandListPass<BlitEncoderData>();
     }
     return true;
   }
@@ -912,9 +1195,7 @@ public:
     auto DstLevel = DstSubresource % DstMips;
     auto DstSlice = DstSubresource / DstMips;
 
-    allocator_->InvalidateCurrentPass();
-    auto resolve = allocator_->AllocatePass<ResolveEncoderData>();
-    resolve->type = EncoderType::Resolve;
+    auto resolve = StartCommandListPass<ResolveEncoderData>();
 
     MTL_DXGI_FORMAT_DESC format_desc;
     if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc))) {
@@ -947,12 +1228,15 @@ public:
       resolve->src = src->view(src_view);
       resolve->dst = dst->view(dst_view);
     }
-    allocator_->InvalidateCurrentPass();
+    EndCommandListPass();
   };
 
   void STDMETHODCALLTYPE
   IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY Topology) {
-    topology_ = Topology;
+    if (topology_ != Topology) {
+      topology_ = Topology;
+      dirty_state_.set(DirtyState::Topology);
+    }
   };
 
   void STDMETHODCALLTYPE
@@ -1223,7 +1507,7 @@ public:
       UINT NumRTV, const D3D12_CPU_DESCRIPTOR_HANDLE *RTVs, WINBOOL SingleDescriptor,
       const D3D12_CPU_DESCRIPTOR_HANDLE *DSV
   ) {
-    allocator_->InvalidateCurrentPass();
+    EndCommandListPass();
 
     num_rtvs = NumRTV;
     for (unsigned i = 0; i < NumRTV; i++) {
@@ -1247,6 +1531,7 @@ public:
     if (!CheckedFlags)
       return;
     if (Rects) {
+      EndCommandListPass();
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, 0, CheckedFlags);
       for (unsigned i = 0; i < RectCount; i++) {
         auto rect = Rects[i];
@@ -1261,9 +1546,7 @@ public:
       allocator_->clear_rtv_.end();
       return;
     }
-    allocator_->InvalidateCurrentPass();
-    auto encoder_info = allocator_->AllocatePass<ClearEncoderData>();
-    encoder_info->type = EncoderType::Clear;
+    auto encoder_info = StartCommandListPass<ClearEncoderData>();
     encoder_info->clear_dsv = CheckedFlags;
     encoder_info->depth_stencil = {Depth, Stencil};
     encoder_info->attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
@@ -1272,7 +1555,7 @@ public:
     encoder_info->height = AttachmentDesc.Height;
     encoder_info->depth_plane = 0;
 
-    allocator_->InvalidateCurrentPass();
+    EndCommandListPass();
   };
 
   void STDMETHODCALLTYPE
@@ -1284,6 +1567,7 @@ public:
     if (!AttachmentDesc.Texture)
       return;
     if (Rects) {
+      EndCommandListPass();
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);
       for (unsigned i = 0; i < RectCount; i++) {
         auto rect = Rects[i];
@@ -1301,9 +1585,7 @@ public:
       allocator_->clear_rtv_.end();
       return;
     }
-    allocator_->InvalidateCurrentPass();
-    auto encoder_info = allocator_->AllocatePass<ClearEncoderData>();
-    encoder_info->type = EncoderType::Clear;
+    auto encoder_info = StartCommandListPass<ClearEncoderData>();
     encoder_info->clear_dsv = 0;
     encoder_info->color = {Color[0], Color[1], Color[2], Color[3]};
     SanitizeRTVClearColor(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View), encoder_info->color);
@@ -1312,8 +1594,7 @@ public:
     encoder_info->width = AttachmentDesc.Width;
     encoder_info->height = AttachmentDesc.Height;
     encoder_info->depth_plane = AttachmentDesc.DepthPlane;
-
-    allocator_->InvalidateCurrentPass();
+    EndCommandListPass();
   };
 
   void STDMETHODCALLTYPE
@@ -1325,6 +1606,7 @@ public:
     auto &Descriptor = Heap->GetDescriptor(Index);
     auto color = std::array<uint32_t, 4>({Values[0], Values[1], Values[2], Values[3]});
     D3D12_RECT full_rect;
+    EndCommandListPass();
     switch (Descriptor.type) {
     case ShaderVisibleDescriptorType::UAVBuffer: {
       allocator_->clear_uav_.begin(color, Descriptor.UAVBuffer.buffer);
@@ -1379,6 +1661,7 @@ public:
     auto &Descriptor = Heap->GetDescriptor(Index);
     auto color = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]});
     D3D12_RECT full_rect;
+    EndCommandListPass();
     switch (Descriptor.type) {
     case ShaderVisibleDescriptorType::UAVBuffer: {
       allocator_->clear_uav_.begin(color, Descriptor.UAVBuffer.buffer);
@@ -1430,12 +1713,40 @@ public:
 
   void STDMETHODCALLTYPE
   BeginQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
-    DEBUG("BeginQuery");
+    switch (Type) {
+    case D3D12_QUERY_TYPE_OCCLUSION:
+    case D3D12_QUERY_TYPE_BINARY_OCCLUSION: {
+      if (!occlusion_query_state_.Begin(
+              static_cast<MTLD3D12QueryHeap *>(pHeap), Index, vro_state_.getNextReadOffset()
+          )) {
+        ERR("D3D12CommandList::BeginQuery(): exists outstanding `BeginQuery()` of occlusion query at index ", Index);
+        cmdlist_valid_ = false;
+      }
+      break;
+    }
+    default: {
+      DEBUG("BeginQuery ", Type);
+      break;
+    }
+    }
   };
 
   void STDMETHODCALLTYPE
   EndQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
-    DEBUG("EndQuery");
+    switch (Type) {
+    case D3D12_QUERY_TYPE_OCCLUSION:
+    case D3D12_QUERY_TYPE_BINARY_OCCLUSION: {
+      if (!occlusion_query_state_.End(static_cast<MTLD3D12QueryHeap *>(pHeap), Index, vro_state_.getNextReadOffset())) {
+        ERR("D3D12CommandList::EndQuery(): called without corresponding `BeginQuery()` at index ", Index);
+        cmdlist_valid_ = false;
+      }
+      break;
+    }
+    default: {
+      DEBUG("EndQuery ", Type);
+      break;
+    }
+    }
   };
 
   void STDMETHODCALLTYPE
@@ -1443,8 +1754,66 @@ public:
       ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT QueryCount, ID3D12Resource *pDstBuffer,
       UINT64 AlignedDstBufferOffset
   ) {
-    DEBUG("ResolveQueryData");
+    if (Type == D3D12_QUERY_TYPE_OCCLUSION || Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
+      auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
+      OcclusionQueryResolveInfo info;
+      for (unsigned i = 0; i < QueryCount; i++) {
+        if (occlusion_query_state_.GetResolveInfo(heap, StartIndex + i, info)) {
+          if (~info.visibility_offset_start)
+            ResolveOcclusionQueryData(info);
+        } else {
+          ERR("D3D12CommandList::ResolveQueryData(): `BeginQuery()` without corresponding `EndQuery()` at index ", StartIndex + i);
+          cmdlist_valid_ = false;
+        }
+      }
+
+      if (!PreBlit())
+        return;
+
+      auto Dst = static_cast<MTLD3D12Resource *>(pDstBuffer);
+      for (unsigned i = 0; i < QueryCount; i++) {
+        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+        cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
+        cmd_cp.src = heap->query_heap;
+        cmd_cp.dst = Dst->buffer->current()->buffer();
+        cmd_cp.src_offset = sizeof(uint64_t) * ((StartIndex + i) * 2 + (Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION));
+        cmd_cp.dst_offset = AlignedDstBufferOffset + sizeof(uint64_t) * i;
+        cmd_cp.copy_length = sizeof(uint64_t);
+      }
+
+      return;
+    }
+    DEBUG("ResolveQueryData ", Type);
   };
+
+  void
+  BumpVisibilityResultOffset() {
+    assert(allocator_->encoder_current->type == EncoderType::Render);
+    auto encoder = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+    bool has_outstanding_query = occlusion_query_state_.HasOutstandingQuery();
+    encoder->use_visibility_result = encoder->use_visibility_result || has_outstanding_query;
+
+    uint64_t offset;
+    if (vro_state_.tryGetNextWriteOffset(has_outstanding_query, offset)) {
+      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setvisibilitymode>();
+      cmd.type = WMTRenderCommandSetVisibilityMode;
+      if (~offset == 0) {
+        cmd.mode = WMTVisibilityResultModeDisabled;
+        cmd.offset = 0;
+      } else {
+        cmd.mode = WMTVisibilityResultModeCounting;
+        cmd.offset = offset * sizeof(uint64_t);
+      }
+    }
+  }
+
+  void
+  ResolveOcclusionQueryData(OcclusionQueryResolveInfo const &info) {
+    if (list_current_encoder_type_ != EncoderType::OcclusionQueryResolve)
+      StartCommandListPass<OcclusionQueryResolveEncoderData>();
+    auto encoder = static_cast<OcclusionQueryResolveEncoderData *>(allocator_->encoder_current);
+    encoder->info.push_back(info);
+  }
 
   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
     IMPLEMENT_ME
@@ -1452,9 +1821,13 @@ public:
 
   void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) { IMPLEMENT_ME };
 
-  void STDMETHODCALLTYPE BeginEvent(UINT Metadata, const void *data, UINT size) { IMPLEMENT_ME };
+  void STDMETHODCALLTYPE BeginEvent(UINT Metadata, const void *data, UINT size) {
+    // TODO: no-op for now
+  };
 
-  void STDMETHODCALLTYPE EndEvent() { IMPLEMENT_ME };
+  void STDMETHODCALLTYPE EndEvent() {
+    // TODO: no-op for now
+  };
 
   void STDMETHODCALLTYPE ExecuteIndirect(
       ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgBuffer,
@@ -1493,20 +1866,37 @@ public:
     uint32_t cp_count;
     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
       return;
-    bool encode_binding = sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers;
+    bool encode_binding = sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers ||
+                          pso_graphics_->is_geometry || pso_graphics_->is_tess;
     DrawCallStatus status = PreDraw(encode_binding);
     if (status == DrawCallStatus::Invalid)
       return;
-    if (status != DrawCallStatus::Ordinary) {
-      IMPLEMENT_ME // TODO: (potential) emulated pipeline
-    }
 
-    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount);
+    BumpVisibilityResultOffset();
+    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount, topology_);
     cmd->max_count_buffer = CountBufferAddress;
     cmd->argument_buffer = ArgBufferAddress;
     cmd->primitive_type = primitive_type;
-    cmd->index_buffer = index_buffer_address;
-    cmd->index_buffer_format = index_type == WMTIndexTypeUInt32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+    if (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) {
+      cmd->index_buffer = index_buffer_address;
+      cmd->index_buffer_format = index_type == WMTIndexTypeUInt32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+    } else {
+      cmd->index_buffer = 0;
+      cmd->index_buffer_format = DXGI_FORMAT_UNKNOWN;
+    }
+    if (status == DrawCallStatus::Geometry) {
+      std::tie(cmd->vertex_per_warp, cmd->vertex_increment_per_warp) = get_gs_vertex_count(topology_);
+    }
+    if (status == DrawCallStatus::Tessellation) {
+      cmd->control_point_count = cp_count;
+      cmd->threads_per_patch = pso_graphics_->tess_threads_per_patch;
+    }
+    if (status != DrawCallStatus::Ordinary) {
+      if (!device_->mesh_icb_supported)
+        return ExecuteIndirectMeshUnroll(cmd, MaxCommandCount);
+      auto [Unused, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) * MaxCommandCount, 32);
+      cmd->dyn_ib_args = allocator_->gpu_heap_buffer_address_ + Offset;
+    }
     if (!encode_binding)
       return;
     cmd->rootsig_qwords = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount);
@@ -1518,6 +1908,94 @@ public:
     cmd->vertex_buffer = allocator_->gpu_heap_buffer_address_ + VBOffset;
     cmd->vertex_argbuf_stride = VBStride;
   };
+
+  void
+  ExecuteIndirectMeshUnroll(IndirectRenderCommandData *cmd, UINT MaxCommandCount) {
+    auto [_, IBArgOffset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) * MaxCommandCount, 32);
+    cmd->dyn_ib_args = allocator_->gpu_heap_buffer_address_ + IBArgOffset;
+    auto [__, DrawArgOffset] = allocator_->AllocateGPUHeap(sizeof(D3D12_DISPATCH_ARGUMENTS) * MaxCommandCount, 32);
+    cmd->static_samplers = allocator_->gpu_heap_buffer_address_ + DrawArgOffset;
+    auto RAOffset = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount);
+    cmd->rootsig_qwords = RAOffset;
+    cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
+    cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
+    auto [VBOffset, VBStride] = PopulateVertexBufferTable(MaxCommandCount);
+    cmd->vertex_buffer = allocator_->gpu_heap_buffer_address_ + VBOffset;
+    cmd->vertex_argbuf_stride = VBStride;
+
+    {
+      auto SSOffset = EncodeStaticSamplers(rootsig_graphics_.ptr());
+      auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_fsargbuf.type = WMTRenderCommandSetFragmentBuffer;
+      cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
+      cmd_fsargbuf.offset = SSOffset;
+      cmd_fsargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+      auto &cmd_osargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_osargbuf.type = WMTRenderCommandSetObjectBuffer;
+      cmd_osargbuf.buffer = allocator_->gpu_heap_buffer_;
+      cmd_osargbuf.offset = SSOffset;
+      cmd_osargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+      auto &cmd_msargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_msargbuf.type = WMTRenderCommandSetMeshBuffer;
+      cmd_msargbuf.buffer = allocator_->gpu_heap_buffer_;
+      cmd_msargbuf.offset = SSOffset;
+      cmd_msargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+    }
+
+    for (unsigned i = 0; i < MaxCommandCount; i++) {
+
+      auto IBArgOffsetLocal = IBArgOffset + i * sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS);
+      auto VBOffsetLocal = VBOffset + i * VBStride;
+      auto RAOffsetLocal = RAOffset + i * sizeof(uint64_t) * rootsig_graphics_->UploadQwords;
+
+      auto &cmd_osvb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_osvb.type = WMTRenderCommandSetObjectBuffer;
+      cmd_osvb.buffer = allocator_->gpu_heap_buffer_;
+      cmd_osvb.offset = VBOffsetLocal;
+      cmd_osvb.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
+
+      auto &cmd_osdrawarg = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_osdrawarg.type = WMTRenderCommandSetObjectBuffer;
+      cmd_osdrawarg.buffer = allocator_->gpu_heap_buffer_;
+      cmd_osdrawarg.offset = IBArgOffsetLocal;
+      cmd_osdrawarg.index = SM50_BINDING_INDEX_DRAW_ARGUMENTS;
+
+      auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_fsargbuf.type = WMTRenderCommandSetFragmentBuffer;
+      cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
+      cmd_fsargbuf.offset = RAOffsetLocal;
+      cmd_fsargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+      auto &cmd_osargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_osargbuf.type = WMTRenderCommandSetObjectBuffer;
+      cmd_osargbuf.buffer = allocator_->gpu_heap_buffer_;
+      cmd_osargbuf.offset = RAOffsetLocal;
+      cmd_osargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+      auto &cmd_msargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+      cmd_msargbuf.type = WMTRenderCommandSetMeshBuffer;
+      cmd_msargbuf.buffer = allocator_->gpu_heap_buffer_;
+      cmd_msargbuf.offset = RAOffsetLocal;
+      cmd_msargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+
+      auto &cmd_mesh = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
+      cmd_mesh.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
+      cmd_mesh.indirect_args_buffer = allocator_->gpu_heap_buffer_;
+      cmd_mesh.indirect_args_offset = DrawArgOffset + i * sizeof(D3D12_DISPATCH_ARGUMENTS);
+      if (pso_graphics_->is_geometry) {
+        auto [vertex_per_warp, _] = get_gs_vertex_count(topology_);
+        cmd_mesh.object_threadgroup_size = {vertex_per_warp, 1, 1};
+        cmd_mesh.mesh_threadgroup_size = {1, 1, 1};
+      } else if (pso_graphics_->is_tess) {
+        auto PatchPerGroup = 32 / pso_graphics_->tess_threads_per_patch;
+        auto ThreadsPerPatch = pso_graphics_->tess_threads_per_patch;
+        cmd_mesh.object_threadgroup_size = {ThreadsPerPatch, PatchPerGroup, 1};
+        cmd_mesh.mesh_threadgroup_size = {32, 1, 1};
+      } else {
+        // unreachable
+        cmd_mesh.object_threadgroup_size = {0, 0, 0};
+        cmd_mesh.mesh_threadgroup_size = {0, 0, 0};
+      }
+    }
+  }
 
   void STDMETHODCALLTYPE
   AtomicCopyBufferUINT(
@@ -1562,7 +2040,29 @@ public:
   WriteBufferImmediate(
       UINT Count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *pParams, const D3D12_WRITEBUFFERIMMEDIATE_MODE *pModes
   ) {
-    IMPLEMENT_ME
+    /**
+    FIXME: mode is deliberately ignored for now
+    TODO(fence): needs guarantee of this blit pass waiting all previous commands
+    */
+    if (!pParams || !PreBlit())
+      return;
+
+    auto [Mapped, Offset] = allocator_->AllocateGPUHeap(Count * sizeof(uint32_t), 16);
+    for (unsigned i = 0; i < Count; i++) {
+      uint64_t DstOffset;
+      auto Dst = device_->LookupBufferByVA(pParams[i].Dest, &DstOffset);
+      if (!Dst)
+        continue;
+
+      reinterpret_cast<uint32_t *>(Mapped)[i] = pParams[i].Value;
+      auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+      cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
+      cmd_cp.src = allocator_->gpu_heap_buffer_;
+      cmd_cp.dst = Dst->buffer();
+      cmd_cp.src_offset = Offset + i * sizeof(uint32_t);
+      cmd_cp.dst_offset = DstOffset;
+      cmd_cp.copy_length = sizeof(uint32_t);
+    }
   }
 };
 

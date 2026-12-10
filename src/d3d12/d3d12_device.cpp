@@ -47,8 +47,13 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
   InternalCommandLibrary command_library;
   FormatCapabilityInspector format_inspector_;
 
+  D3D_FEATURE_LEVEL min_feature_level_;
+
 public:
-  MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter) : adapter_(adapter), command_library(adapter_->GetMTLDevice()) {}
+  MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL min_feature_level) :
+      adapter_(adapter),
+      command_library(adapter_->GetMTLDevice()),
+      min_feature_level_(min_feature_level) {}
 
   ~MTLD3D12DeviceImpl() {}
 
@@ -66,6 +71,8 @@ public:
     info.depth_compare_function = WMTCompareFunctionAlways;
     default_depth_stencil_state = GetMTLDevice().newDepthStencilState(info);
 
+    mesh_icb_supported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+
     return S_OK;
   };
 
@@ -76,7 +83,7 @@ public:
 
   D3D_FEATURE_LEVEL
   GetFeatureLevel() {
-    return D3D_FEATURE_LEVEL_11_0; // FIXME
+    return min_feature_level_;
   };
 
   HRESULT
@@ -99,7 +106,7 @@ public:
 
     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12Device) ||
         riid == __uuidof(ID3D12Device1) || riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) ||
-        riid == __uuidof(ID3D12Device4)) {
+        riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -268,7 +275,10 @@ public:
     case D3D12_FEATURE_SHADER_MODEL: {
       if (DataSize != sizeof(D3D12_FEATURE_DATA_SHADER_MODEL))
         return E_INVALIDARG;
-      reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(pFeatureData)->HighestShaderModel = D3D_SHADER_MODEL_5_1;
+      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(pFeatureData);
+      if (out->HighestShaderModel > D3D_SHADER_MODEL_6_0)
+        return E_INVALIDARG;
+      out->HighestShaderModel = std::min(D3D_SHADER_MODEL_6_0, out->HighestShaderModel);
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS: {
@@ -316,7 +326,8 @@ public:
       out->BarycentricsSupported = FALSE;
       out->CopyQueueTimestampQueriesSupported = FALSE;
       out->ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
-      out->WriteBufferImmediateSupportFlags = D3D12_COMMAND_LIST_SUPPORT_FLAG_NONE;
+      // DIRECT + BUNDLE + COPY + COMPUTE
+      out->WriteBufferImmediateSupportFlags = (D3D12_COMMAND_LIST_SUPPORT_FLAGS)0xF;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS1: {
@@ -329,7 +340,7 @@ public:
       out->TotalLaneCount = 0;
       // If CheckFeatureSupport succeeds this value will always be true.
       out->ExpandedComputeResourceStates = TRUE;
-      out->Int64ShaderOps = FALSE;
+      out->Int64ShaderOps = TRUE;
       return S_OK;
     }
     case D3D12_FEATURE_D3D12_OPTIONS12: {
@@ -346,7 +357,7 @@ public:
         return E_INVALIDARG;
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4 *>(pFeatureData);
       out->MSAA64KBAlignedTextureSupported = TRUE;
-      out->Native16BitShaderOpsSupported = FALSE; // TODO(d3d12): should be true
+      out->Native16BitShaderOpsSupported = TRUE;
       // TODO(d3d12): revise when d3d12 shared resource is implemented
       out->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_0;
       return S_OK;
@@ -1200,6 +1211,53 @@ public:
     return __ret;
   }
 
+  HRESULT STDMETHODCALLTYPE
+  CreateLifetimeTracker(ID3D12LifetimeOwner *pOwner, REFIID riid, void **ppTracker) {
+    return E_NOTIMPL;
+  }
+
+  void STDMETHODCALLTYPE
+  RemoveDevice() {}
+
+  HRESULT STDMETHODCALLTYPE
+  EnumerateMetaCommands(UINT *pCount, D3D12_META_COMMAND_DESC *pDescs) {
+    *pCount = 0;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  EnumerateMetaCommandParameters(
+      REFGUID id, D3D12_META_COMMAND_PARAMETER_STAGE Stage, UINT *pTotalSizeInBytes, UINT *pParameterCount,
+      D3D12_META_COMMAND_PARAMETER_DESC *pParameterDescs
+  ) {
+    return E_NOTIMPL;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateMetaCommand(
+      REFGUID id, UINT NodeMask, const void *pCreationParameters, SIZE_T SizeInBytes, REFIID riid, void **ppCommand
+  ) {
+    return DXGI_ERROR_UNSUPPORTED;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  CreateStateObject(const D3D12_STATE_OBJECT_DESC *pDesc, REFIID riid, void **ppStateObject) {
+    return E_NOTIMPL;
+  }
+
+  void STDMETHODCALLTYPE
+  GetRaytracingAccelerationStructurePrebuildInfo(
+      const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *pDesc,
+      D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *pInfo
+  ) {}
+
+  D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE
+  CheckDriverMatchingIdentifier(
+      D3D12_SERIALIZED_DATA_TYPE Type, const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER *pIdentifier
+  ) {
+    return D3D12_DRIVER_MATCHING_IDENTIFIER_UNRECOGNIZED;
+  }
+
   WMT::ResidencySet
   GetGlobalResidencySet() {
     return residency_set_;
@@ -1273,8 +1331,8 @@ public:
 };
 
 HRESULT
-CreateD3D12Device(IMTLDXGIAdapter *adapter, const IID &riid, void **ppDevice) {
-  auto device = Com(new MTLD3D12DeviceImpl(adapter));
+CreateD3D12Device(IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL MinimumFeatueLevel, const IID &riid, void **ppDevice) {
+  auto device = Com(new MTLD3D12DeviceImpl(pAdapter, MinimumFeatueLevel));
   HRESULT hr = device->Initialize();
   if (FAILED(hr))
     return hr;

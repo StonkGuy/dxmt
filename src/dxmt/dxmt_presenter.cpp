@@ -1,6 +1,8 @@
 
 #include <algorithm>
+#include <chrono>
 #include "Metal.hpp"
+#include "config/config.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
 #include "dxmt_present_blit.hpp"
@@ -13,7 +15,10 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
     device_(device),
     layer_(layer),
     lib_(lib),
-    sample_count_(sample_count) {
+    sample_count_(sample_count),
+    display_setting_throttle_(
+        static_cast<uint64_t>(std::max(0, Config::getInstance().getOption<int>("dxgi.displaySettingRefreshMs", 1000)))
+    ) {
   layer_.getProps(layer_props_);
   layer_props_.device = device;
   layer_props_.opaque = true;
@@ -52,6 +57,7 @@ Presenter::changeLayerProperties(
     pso_valid.clear(); // defer changes
   else
     layer_.setProps(layer_props_);
+  display_setting_throttle_.invalidate();
   return should_invalidated;
 }
 
@@ -59,8 +65,10 @@ bool
 Presenter::changeLayerColorSpace(WMTColorSpace colorspace) {
   bool should_invalidated = colorspace_ != colorspace;
   colorspace_ = colorspace;
-  if (should_invalidated)
+  if (should_invalidated) {
     pso_valid.clear();
+    display_setting_throttle_.invalidate();
+  }
   return should_invalidated;
 }
 
@@ -70,10 +78,12 @@ Presenter::changeHDRMetadata(const WMTHDRMetadata *metadata) {
     has_hdr_metadata_ = true;
     hdr_metadata_ = *metadata;
     pso_valid.clear();
+    display_setting_throttle_.invalidate();
   } else {
     if (has_hdr_metadata_) {
       has_hdr_metadata_ = false;
       pso_valid.clear();
+      display_setting_throttle_.invalidate();
     }
   }
 }
@@ -104,11 +114,18 @@ Presenter::changeGammaRamp(const DXMTGammaRamp *gamma_ramp) {
 
 Presenter::PresentState
 Presenter::synchronizeLayerProperties() {
-  uint64_t display_setting_version = 0;
-
-  WMTQueryDisplaySettingForLayer(
-      layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
+  uint64_t display_setting_version = display_setting_version_;
+  uint64_t now_ms = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()
   );
+
+  if (display_setting_throttle_.shouldQuery(now_ms)) {
+    display_setting_version = 0;
+    WMTQueryDisplaySettingForLayer(
+        layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
+    );
+    display_setting_throttle_.markQueried(now_ms);
+  }
 
   if (display_setting_version != display_setting_version_) {
     display_setting_version_ = display_setting_version;

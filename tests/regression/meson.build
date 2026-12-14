@@ -30,3 +30,5 @@ test('render-pass-store-action', executable('render-pass-store-action', 'render_
      include_directories: inc))
 test('discard-view-opt', executable('discard-view-opt', 'discard_view_opt.cpp',
      include_directories: inc))
+test('presenter-display-cache', executable('presenter-display-cache', 'presenter_display_cache.cpp',
+     include_directories: inc))

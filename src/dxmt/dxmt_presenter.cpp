@@ -3,6 +3,7 @@
 #include "Metal.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
+#include "dxmt_present_blit.hpp"
 #include "util_likely.hpp"
 
 
@@ -152,7 +153,8 @@ Presenter::synchronizeLayerProperties() {
 
 WMT::MetalDrawable
 Presenter::encodeCommands(
-    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
+    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
+    DXMTPresentMetadata metadata,
     std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
 ) {
@@ -172,7 +174,7 @@ Presenter::encodeCommands(
   double height = layer_props_.drawable_height;
 
   encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
-  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height) {
+  if (PresentIsUnscaled(backbuffer_width, backbuffer_height, width, height)) {
     encoder.setRenderPipelineState(present_blit_);
   } else {
     encoder.setRenderPipelineState(present_scale_);

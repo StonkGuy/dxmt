@@ -470,7 +470,7 @@ public:
 
     auto state = presenter->synchronizeLayerProperties();
     auto drawable = presenter->encodeCommands(
-        cmdbuf, view.texture, state.metadata,
+        cmdbuf, view.texture, g->texture->width(), g->texture->height(), state.metadata,
         [&](auto encoder) { encoder.waitForFence(fence_, WMTRenderStageFragment); },
         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }
     );

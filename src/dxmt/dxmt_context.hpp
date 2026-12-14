@@ -248,6 +248,8 @@ class Presenter;
 
 struct PresentData : EncoderData {
   WMT::Reference<WMT::Texture> backbuffer;
+  uint32_t backbuffer_width;
+  uint32_t backbuffer_height;
   Rc<Presenter> presenter;
   double after;
   DXMTPresentMetadata metadata;

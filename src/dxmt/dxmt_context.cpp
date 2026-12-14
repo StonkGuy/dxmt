@@ -543,6 +543,8 @@ ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter,
 
   encoder_current = encoder_info;
   encoder_info->backbuffer = access(texture, texture->fullView, ResourceAccess::Read).texture;
+  encoder_info->backbuffer_width = texture->width();
+  encoder_info->backbuffer_height = texture->height();
   endPass();
 }
 
@@ -1099,7 +1101,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       auto data = static_cast<PresentData *>(current);
       auto t0 = clock::now();
       auto drawable = data->presenter->encodeCommands(
-          cmdbuf, data->backbuffer, data->metadata,
+          cmdbuf, data->backbuffer, data->backbuffer_width, data->backbuffer_height, data->metadata,
           [&](WMT::RenderCommandEncoder encoder) {
             data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
           },

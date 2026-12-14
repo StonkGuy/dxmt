@@ -26,6 +26,7 @@
 #include "dxmt_command_list.hpp"
 #include "dxmt_context.hpp"
 #include "dxmt_counter.hpp"
+#include "dxmt_event_seq_mirror.hpp"
 #include "dxmt_occlusion_query.hpp"
 #include "dxmt_resource_initializer.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
@@ -165,6 +166,7 @@ private:
   std::atomic_uint64_t ready_for_commit = 1;
   std::atomic_uint64_t chunk_ongoing = 0;
   CpuFence cpu_coherent;
+  EventSeqMirror signaled_event_seq;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
   /* The threads left their loops (~CommandQueue wakes them until then) */
@@ -239,9 +241,10 @@ public:
   };
 
 
+  /* what `event` has reached, as far as finished chunks show (never ahead of it, see EventSeqMirror) */
   uint64_t
   SignaledEventSeqId() {
-    return event.signaledValue();
+    return signaled_event_seq.signaledValue();
   };
 
   obj_handle_t GetSharedEventListener() {

@@ -15,3 +15,5 @@ test('airconv-cache-version', executable('airconv-cache-version', 'airconv_cache
      include_directories: [inc, include_directories('../../src/airconv')]))
 test('scheduler-thread-limit', executable('scheduler-thread-limit', 'scheduler_thread_limit.cpp',
      include_directories: inc, dependencies: threads), timeout: 30)
+test('event-seq-mirror', executable('event-seq-mirror', 'event_seq_mirror.cpp',
+     include_directories: inc))

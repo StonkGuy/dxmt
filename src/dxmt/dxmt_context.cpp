@@ -532,6 +532,68 @@ ArgumentEncodingContext::resolveTexture(
 };
 
 void
+ArgumentEncodingContext::discardTexture(
+    Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource
+) {
+  assert(!encoder_current);
+  if (!texture || !viewId || !planeMask)
+    return;
+  if (texture->textureType() == WMTTextureType3D)
+    return;
+  auto allocation = texture->current();
+  if (!allocation || allocation->mappedMemory != nullptr)
+    return;
+  if (allocation->flags().test(TextureAllocationFlag::GpuReadonly) ||
+      allocation->flags().test(TextureAllocationFlag::ShaderReadonly))
+    return;
+
+  TextureViewKey view = viewId;
+  for (unsigned slice = view.array_start; slice < view.array_end; slice++) {
+    for (unsigned level = view.mip_start; level < view.mip_end; level++) {
+      allocation->fenceTrackers[slice * view.mip_count + level].markDiscarded(planeMask);
+    }
+  }
+
+  retainAllocation(allocation);
+  auto encoder_info = allocate<DiscardEncoderData>();
+  encoder_info->type = EncoderType::Discard;
+  encoder_info->id = ~0ull;
+  encoder_info->fence_wait = {};
+  encoder_info->fence_update = {};
+  encoder_info->attachment = texture->view(viewId, allocation);
+  encoder_info->discard_planes = planeMask;
+  encoder_info->full_resource = fullResource;
+  encoder_current = encoder_info;
+  endPass();
+}
+
+bool
+ArgumentEncodingContext::isTextureDiscarded(
+    Rc<Texture> const &texture, uint64_t viewId, unsigned planeBit
+) const {
+  if (!texture || !viewId || !planeBit)
+    return false;
+  if (texture->textureType() == WMTTextureType3D)
+    return false;
+  auto allocation = texture->current();
+  if (!allocation || allocation->mappedMemory != nullptr)
+    return false;
+  if (allocation->flags().test(TextureAllocationFlag::GpuReadonly) ||
+      allocation->flags().test(TextureAllocationFlag::ShaderReadonly))
+    return false;
+  TextureViewKey view = viewId;
+  if (view.array_start >= view.array_end || view.mip_start >= view.mip_end)
+    return false;
+  for (unsigned slice = view.array_start; slice < view.array_end; slice++) {
+    for (unsigned level = view.mip_start; level < view.mip_end; level++) {
+      if (!allocation->fenceTrackers[slice * view.mip_count + level].isDiscarded(planeBit))
+        return false;
+    }
+  }
+  return true;
+}
+
+void
 ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata) {
   assert(!encoder_current);
   auto encoder_info = allocate<PresentData>();
@@ -1344,6 +1406,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       data->~SampleTimestampData();
       break;
     }
+    case EncoderType::Discard: {
+      auto data = static_cast<DiscardEncoderData *>(current);
+      data->~DiscardEncoderData();
+      break;
+    }
     default:
       break;
     }
@@ -1383,6 +1450,16 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
   if (latter->type == EncoderType::SampleTimestamp)
     return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+  if (former->type == EncoderType::Discard)
+    return DXMT_ENCODER_LIST_OP_SWAP;
+  if (latter->type == EncoderType::Discard) {
+    if (former->type == EncoderType::Render) {
+      auto render = reinterpret_cast<RenderEncoderData *>(former);
+      auto discard = reinterpret_cast<DiscardEncoderData *>(latter);
+      OptimizeRenderToDiscardStoreActions(render, discard);
+    }
+    return DXMT_ENCODER_LIST_OP_SWAP;
+  }
 
   while (former->type != latter->type) {
     if (former->type == EncoderType::Clear && latter->type == EncoderType::Render) {

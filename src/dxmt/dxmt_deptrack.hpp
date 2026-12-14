@@ -275,6 +275,22 @@ public:
   void accessSharedFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
   void accessExclusiveFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
 
+  void
+  markDiscarded(uint32_t planes) {
+    discardedMask |= planes & 3u;
+  }
+
+  bool
+  isDiscarded(uint32_t planes) const {
+    uint32_t mask = planes & 3u;
+    return mask != 0 && (discardedMask & mask) == mask;
+  }
+
+  void
+  clearDiscarded() {
+    discardedMask = 0;
+  }
+
 private:
   /**
    * Previous shared access
@@ -287,6 +303,7 @@ private:
   uint64_t isShared               : 1 = 0;
   uint64_t isSharedPreRaster      : 1 = 0;
   uint64_t lastWriteFromPreRaster : 1 = 0;
+  uint64_t discardedMask          : 2 = 0;
 };
 
 class FenceLocalityCheck {

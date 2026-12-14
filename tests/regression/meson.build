@@ -28,3 +28,5 @@ test('encoder-command-batch', executable('encoder-command-batch', 'encoder_comma
      include_directories: inc))
 test('render-pass-store-action', executable('render-pass-store-action', 'render_pass_store_action.cpp',
      include_directories: inc))
+test('discard-view-opt', executable('discard-view-opt', 'discard_view_opt.cpp',
+     include_directories: inc))

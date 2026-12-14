@@ -1280,25 +1280,91 @@ public:
   void
   STDMETHODCALLTYPE
   DiscardResource(ID3D11Resource *pResource) override {
-    /*
-    All the Discard* API is not implemented and that's probably fine (as it's
-    more like a hint of optimization, and Metal manages resources on its own)
-    FIXME: for render targets we can use this information: LoadActionDontCare
-    FIXME: A Map with D3D11_MAP_WRITE type could become D3D11_MAP_WRITE_DISCARD?
-    */
-    ERR_ONCE("Not implemented");
+    if (!pResource)
+      return;
+    std::lock_guard<mutex_t> lock(mutex);
+
+    auto common = GetResourceCommon(pResource);
+    if ((common->bindFlags() &
+         (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS)) == 0)
+      return;
+    if (auto tex = common->texture()) {
+      if (tex->textureType() == WMTTextureType3D)
+        return;
+      InvalidateCurrentPass(true);
+      EmitOP([texture = std::move(tex)](ArgumentEncodingContext &enc) mutable {
+        auto full_view = texture->fullView;
+        enc.discardTexture(forward_rc(texture), full_view, 3, true);
+      });
+    }
   }
 
   void
   STDMETHODCALLTYPE
   DiscardView(ID3D11View *pResourceView) override {
-    DiscardView1(pResourceView, 0, 0);
+    DiscardView1(pResourceView, nullptr, 0);
   }
 
   void
   STDMETHODCALLTYPE
   DiscardView1(ID3D11View *pResourceView, const D3D11_RECT *pRects, UINT NumRects) override {
-    ERR_ONCE("Not implemented");
+    if (!pResourceView || (NumRects && !pRects))
+      return;
+    std::lock_guard<mutex_t> lock(mutex);
+
+    auto coversFullArea = [&](uint32_t width, uint32_t height) {
+      if (NumRects == 0)
+        return true;
+      if (NumRects > 1)
+        return false;
+      return pRects[0].left <= 0 && pRects[0].top <= 0 && pRects[0].right >= 0 && pRects[0].bottom >= 0 &&
+             uint32_t(pRects[0].right) >= width && uint32_t(pRects[0].bottom) >= height;
+    };
+
+    if (auto expected = com_cast<ID3D11RenderTargetView>(pResourceView)) {
+      auto rtv = static_cast<D3D11RenderTargetView *>(expected.ptr());
+      auto tex = rtv->texture();
+      if (!tex || tex->textureType(rtv->viewId()) == WMTTextureType3D)
+        return;
+      if (!coversFullArea(rtv->description().Width, rtv->description().Height))
+        return;
+      InvalidateCurrentPass(true);
+      EmitOP([texture = std::move(tex), view = rtv->viewId()](ArgumentEncodingContext &enc) mutable {
+        enc.discardTexture(forward_rc(texture), view, 1, false);
+      });
+      return;
+    }
+
+    if (auto expected = com_cast<ID3D11DepthStencilView>(pResourceView)) {
+      auto dsv = static_cast<D3D11DepthStencilView *>(expected.ptr());
+      auto tex = dsv->texture();
+      if (!tex || tex->textureType(dsv->viewId()) == WMTTextureType3D)
+        return;
+      if (!coversFullArea(dsv->description().Width, dsv->description().Height))
+        return;
+      unsigned planes = DepthStencilPlanarFlags(dsv->pixelFormat());
+      if (!planes)
+        return;
+      InvalidateCurrentPass(true);
+      EmitOP([texture = std::move(tex), view = dsv->viewId(), planes](ArgumentEncodingContext &enc) mutable {
+        enc.discardTexture(forward_rc(texture), view, planes, false);
+      });
+      return;
+    }
+
+    if (auto expected = com_cast<ID3D11UnorderedAccessView>(pResourceView)) {
+      auto uav = static_cast<D3D11UnorderedAccessView *>(expected.ptr());
+      auto tex = uav->texture();
+      if (!tex || tex->textureType(uav->viewId()) == WMTTextureType3D)
+        return;
+      if (!coversFullArea(tex->width(uav->viewId()), tex->height(uav->viewId())))
+        return;
+      InvalidateCurrentPass(true);
+      EmitOP([texture = std::move(tex), view = uav->viewId()](ArgumentEncodingContext &enc) mutable {
+        enc.discardTexture(forward_rc(texture), view, 1, false);
+      });
+      return;
+    }
   }
 #pragma endregion
 
@@ -4565,27 +4631,31 @@ public:
             continue;
           }
           auto &color = info.colors[rtv.RenderTargetIndex];
+          bool discarded = ctx.isTextureDiscarded(rtv.Texture, rtv.viewId, 1);
           color.attachment = ctx.access<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
           color.depth_plane = rtv.DepthPlane;
-          color.load_action = WMTLoadActionLoad;
+          color.load_action = discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
           color.store_action = WMTStoreActionStore;
           info.tile_barrier_pso_key.color_formats[rtv.RenderTargetIndex] = rtv.PixelFormat;
         };
 
         if (dsv.Texture.ptr()) {
           auto access_flag = ResourceAccess::Read;
-          // TODO: ...should know more about store behavior (e.g. DiscardView)
+          bool depth_discarded = (dsv_planar_flags & 1) && !(dsv.ReadOnlyFlags & 1) &&
+                                 ctx.isTextureDiscarded(dsv.Texture, dsv.viewId, 1);
+          bool stencil_discarded = (dsv_planar_flags & 2) && !(dsv.ReadOnlyFlags & 2) &&
+                                   ctx.isTextureDiscarded(dsv.Texture, dsv.viewId, 2);
           if (dsv_planar_flags & 1) {
             auto &depth = info.depth;
             depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            depth.load_action = WMTLoadActionLoad;
+            depth.load_action = depth_discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
             depth.store_action = WMTStoreActionStore;
           }
 
           if (dsv_planar_flags & 2) {
             auto &stencil = info.stencil;
             stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            stencil.load_action = WMTLoadActionLoad;
+            stencil.load_action = stencil_discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
             stencil.store_action = WMTStoreActionStore;
           }
         }

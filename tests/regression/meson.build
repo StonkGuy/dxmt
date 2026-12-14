@@ -24,3 +24,5 @@ test('present-blit', executable('present-blit', 'present_blit.cpp', include_dire
 test('buffer-pool', executable('buffer-pool', 'buffer_pool.cpp', include_directories: inc))
 test('residency-set-batch', executable('residency-set-batch', 'residency_set_batch.cpp',
      include_directories: [inc, include_directories('../../include')]))
+test('encoder-command-batch', executable('encoder-command-batch', 'encoder_command_batch.cpp',
+     include_directories: inc))

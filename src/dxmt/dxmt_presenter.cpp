@@ -167,20 +167,48 @@ Presenter::encodeCommands(
   info.colors[0].texture = drawable.texture();
   auto encoder = cmdbuf.renderCommandEncoder(info);
   wait_fences(encoder);
-  encoder.setFragmentTexture(backbuffer, 0);
-  encoder.setFragmentTexture(gamma_lut_texture_, 1);
 
   double width = layer_props_.drawable_width;
   double height = layer_props_.drawable_height;
 
-  encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
-  if (PresentIsUnscaled(backbuffer_width, backbuffer_height, width, height)) {
-    encoder.setRenderPipelineState(present_blit_);
-  } else {
-    encoder.setRenderPipelineState(present_scale_);
-  }
-  encoder.setViewport({0, 0, width, height, 0, 1});
-  encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+  wmtcmd_render_nop head{};
+  head.type = WMTRenderCommandNop;
+  wmtcmd_render_settexture tex0{};
+  tex0.type = WMTRenderCommandSetFragmentTexture;
+  tex0.texture = backbuffer;
+  tex0.index = 0;
+  wmtcmd_render_settexture tex1{};
+  tex1.type = WMTRenderCommandSetFragmentTexture;
+  tex1.texture = gamma_lut_texture_;
+  tex1.index = 1;
+  wmtcmd_render_setbytes bytes{};
+  bytes.type = WMTRenderCommandSetFragmentBytes;
+  bytes.bytes.set(&metadata);
+  bytes.length = sizeof(metadata);
+  bytes.index = 0;
+  wmtcmd_render_setpso pso{};
+  pso.type = WMTRenderCommandSetPSO;
+  pso.pso = PresentIsUnscaled(backbuffer_width, backbuffer_height, width, height) ? present_blit_ : present_scale_;
+  wmtcmd_render_setviewport vp{};
+  vp.type = WMTRenderCommandSetViewport;
+  vp.viewport = {0, 0, width, height, 0, 1};
+  wmtcmd_render_draw draw{};
+  draw.type = WMTRenderCommandDraw;
+  draw.primitive_type = WMTPrimitiveTypeTriangle;
+  draw.vertex_start = 0;
+  draw.vertex_count = 3;
+  draw.base_instance = 0;
+  draw.instance_count = 1;
+
+  head.next.set(&tex0);
+  tex0.next.set(&tex1);
+  tex1.next.set(&bytes);
+  bytes.next.set(&pso);
+  pso.next.set(&vp);
+  vp.next.set(&draw);
+  draw.next.set(nullptr);
+  encoder.encodeCommands(&head);
+
   update_fences(encoder);
   encoder.endEncoding();
 

@@ -9,3 +9,5 @@ test('reference-ownership', executable('reference-ownership', 'reference_ownersh
      include_directories: inc))
 test('shader-bitcode-cleanup', executable('shader-bitcode-cleanup', 'shader_bitcode_cleanup.cpp',
      include_directories: [inc, include_directories('../../src/airconv')]))
+test('command-buffer-finish', executable('command-buffer-finish', 'command_buffer_finish.cpp',
+     include_directories: inc))

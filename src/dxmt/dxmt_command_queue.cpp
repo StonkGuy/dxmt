@@ -18,6 +18,7 @@
  */
 
 #include "dxmt_command_queue.hpp"
+#include "dxmt_command_buffer_finish.hpp"
 #include "Metal.hpp"
 #include "dxmt_statistics.hpp"
 #include "util_env.hpp"
@@ -230,17 +231,12 @@ CommandQueue::WaitForFinishThread() {
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
-    if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-      chunk.attached_cmdbuf.waitUntilCompleted();
-    }
-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
-      ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
-    }
-    if (auto logs = chunk.attached_cmdbuf.logs()) {
-      for (auto &log : logs.elements()) {
-        ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
-      }
-    }
+    FinishCommandBuffer(
+        chunk.attached_cmdbuf, Logger::logLevel() <= LogLevel::Debug,
+        [&](auto &cmdbuf) {
+          ERR("Device error at frame ", chunk.frame_, ": ", cmdbuf.error().description().getUTF8String());
+        },
+        [&](auto &log) { ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String()); });
 
     if (chunk.signal_frame_latency_fence_ != ~0ull)
       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);

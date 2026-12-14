@@ -246,8 +246,10 @@ CommandQueue::WaitForFinishThread() {
 
     chunk.reset();
     cpu_coherent.signal(internal_seq);
-    chunk_ongoing.fetch_sub(1, std::memory_order_release);
+    auto remaining = chunk_ongoing.fetch_sub(1, std::memory_order_release) - 1;
     chunk_ongoing.notify_one();
+    if (remaining == 0 && residency_set.ptr())
+      residency_set->commit();
 
     staging_allocator.free_blocks(internal_seq);
     copy_temp_allocator.free_blocks(internal_seq);

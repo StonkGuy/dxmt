@@ -5,17 +5,21 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <vector>
 #include "ftl.hpp"
 
 namespace dxmt {
 
 /**
 An `MTLResidencySet` attached to the command queue, which replaces per-encoder
-`useResource`. Allocations are added on first use, and committed right before
-the command buffer that uses them. Removal (once freed) is committed immediately.
+`useResource`. Allocations are batched and added right before the command buffer
+that uses them; removals unlink immediately (while the Metal object is still live)
+and defer `commit()` until the next command buffer or batch threshold.
 */
 class ResidencySetTracker {
 public:
+  static constexpr uint32_t kMaxDeferredRemovals = 64;
+
   ResidencySetTracker(WMT::Reference<WMT::ResidencySet> &&set) : set_(std::move(set)) {}
 
   void
@@ -32,32 +36,48 @@ public:
   void
   add(WMT::Allocation allocation) {
     std::lock_guard<dxmt::mutex> lock(mutex_);
-    set_.addAllocations(&allocation, 1);
-    dirty_ = true;
+    pending_add_.push_back(allocation);
   }
 
   void
   remove(WMT::Allocation allocation) {
     std::lock_guard<dxmt::mutex> lock(mutex_);
+    for (size_t i = pending_add_.size(); i > 0; i--) {
+      if (pending_add_[i - 1] == allocation) {
+        pending_add_[i - 1] = pending_add_.back();
+        pending_add_.pop_back();
+        return;
+      }
+    }
     set_.removeAllocations(&allocation, 1);
-    set_.commit();
-    dirty_ = false;
+    if (++pending_removals_ >= kMaxDeferredRemovals)
+      commitLocked();
   }
 
   void
   commit() {
     std::lock_guard<dxmt::mutex> lock(mutex_);
-    if (!dirty_)
-      return;
-    set_.commit();
-    dirty_ = false;
+    commitLocked();
   }
 
 private:
+  void
+  commitLocked() {
+    if (pending_add_.empty() && pending_removals_ == 0)
+      return;
+    if (!pending_add_.empty()) {
+      set_.addAllocations(pending_add_.data(), pending_add_.size());
+      pending_add_.clear();
+    }
+    set_.commit();
+    pending_removals_ = 0;
+  }
+
   std::atomic<uint32_t> refcount_ = {0u};
   dxmt::mutex mutex_;
   WMT::Reference<WMT::ResidencySet> set_;
-  bool dirty_ = false;
+  std::vector<WMT::Allocation> pending_add_;
+  uint32_t pending_removals_ = 0;
 };
 
 enum DXMT_RESOURCE_RESIDENCY : uint32_t {

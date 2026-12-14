@@ -22,3 +22,5 @@ test('linear-alignment-cache', executable('linear-alignment-cache', 'linear_alig
 test('present-blit', executable('present-blit', 'present_blit.cpp', include_directories: inc),
      args: [meson.current_source_dir() / '../../src/dxmt/dxmt_presenter.cpp'])
 test('buffer-pool', executable('buffer-pool', 'buffer_pool.cpp', include_directories: inc))
+test('residency-set-batch', executable('residency-set-batch', 'residency_set_batch.cpp',
+     include_directories: [inc, include_directories('../../include')]))

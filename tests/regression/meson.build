@@ -26,3 +26,5 @@ test('residency-set-batch', executable('residency-set-batch', 'residency_set_bat
      include_directories: [inc, include_directories('../../include')]))
 test('encoder-command-batch', executable('encoder-command-batch', 'encoder_command_batch.cpp',
      include_directories: inc))
+test('render-pass-store-action', executable('render-pass-store-action', 'render_pass_store_action.cpp',
+     include_directories: inc))

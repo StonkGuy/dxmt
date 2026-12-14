@@ -24,6 +24,7 @@
 #include "dxmt_format.hpp"
 #include "dxmt_occlusion_query.hpp"
 #include "dxmt_presenter.hpp"
+#include "dxmt_render_pass_opt.hpp"
 #include "wsi_platform.hpp"
 #include <cstdint>
 #include <cfloat>
@@ -1438,12 +1439,9 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       auto render = reinterpret_cast<RenderEncoderData *>(former);
       auto clear = reinterpret_cast<ClearEncoderData *>(latter);
 
-      // DontCare can be used because it's going to be cleared anyway
-      // just keep in mind DontCare != DontStore
-      if (clear->clear_dsv & 1 && render->depth.attachment == clear->attachment)
-        render->depth.store_action = WMTStoreActionDontCare;
-      if (clear->clear_dsv & 2 && render->stencil.attachment == clear->attachment)
-        render->stencil.store_action = WMTStoreActionDontCare;
+      // DontCare (or MultisampleResolve without Store) can be used because the attachment
+      // is going to be cleared before any subsequent read.
+      OptimizeRenderToClearStoreActions(render, clear);
     }
     if (former->type == EncoderType::Render && latter->type == EncoderType::Resolve) {
       auto render = reinterpret_cast<RenderEncoderData *>(former);
@@ -1482,10 +1480,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       r1->depth.load_action = r0->depth.load_action;
       r1->depth.clear_depth = r0->depth.clear_depth;
-      r1->depth.store_action = r0->depth.store_action;
       r1->stencil.load_action = r0->stencil.load_action;
       r1->stencil.clear_stencil = r0->stencil.clear_stencil;
-      r1->stencil.store_action = r0->stencil.store_action;
 
       PrependCommandList(r0->cmd_head, r0->cmd_tail, r1->cmd_head, r1->cmd_tail);
       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
@@ -1526,6 +1522,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
     }
+    OptimizeRenderToRenderStoreActions(r0, r1);
   }
 
   return hasDataDependency(latter, former) ? DXMT_ENCODER_LIST_OP_SYNCHRONIZE : DXMT_ENCODER_LIST_OP_SWAP;

@@ -18,6 +18,7 @@ template <typename Task> struct task_trait {
 template <typename Task> class task_scheduler {
 public:
   void submit(Task task);
+  void submit_low_priority(Task task);
 
   /* thread_limit: most compile workers; 0 = twice the CPUs the process sees (upstream's choice) */
 
@@ -41,6 +42,7 @@ private:
   dxmt::condition_variable worker_cond_;
   std::queue<Task> task_queue_;
   std::queue<Task> task_continuation_queue_;
+  std::queue<Task> low_priority_queue_;
 
   dxmt::mutex deps_mutex_;
   std::unordered_multimap<Task, Task> task_continuation_;
@@ -98,9 +100,10 @@ task_scheduler<Task>::worker_func() {
     {
       std::unique_lock<dxmt::mutex> lock(worker_mutex_);
 
-      if (task_queue_.empty() && task_continuation_queue_.empty()) {
+      if (task_queue_.empty() && task_continuation_queue_.empty() && low_priority_queue_.empty()) {
         worker_cond_.wait(lock, [this]() {
-          return task_queue_.size() || task_continuation_queue_.size() || destroyed.load();
+          return task_queue_.size() || task_continuation_queue_.size() ||
+                 low_priority_queue_.size() || destroyed.load();
         });
       }
 
@@ -113,6 +116,9 @@ task_scheduler<Task>::worker_func() {
       } else if (!task_queue_.empty()) {
         task = task_queue_.front();
         task_queue_.pop();
+      } else if (!low_priority_queue_.empty()) {
+        task = low_priority_queue_.front();
+        low_priority_queue_.pop();
       } else {
         break;
       }
@@ -159,6 +165,22 @@ task_scheduler<Task>::submit(Task task) {
   if (destroyed.load())
     return;
   task_queue_.push(task);
+
+  if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
+    workers_.emplace_back([this]() { worker_func(); });
+    threads++;
+  }
+
+  worker_cond_.notify_one();
+}
+
+template <typename Task>
+void
+task_scheduler<Task>::submit_low_priority(Task task) {
+  std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+  if (destroyed.load())
+    return;
+  low_priority_queue_.push(task);
 
   if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
     workers_.emplace_back([this]() { worker_func(); });

@@ -32,3 +32,5 @@ test('discard-view-opt', executable('discard-view-opt', 'discard_view_opt.cpp',
      include_directories: inc))
 test('presenter-display-cache', executable('presenter-display-cache', 'presenter_display_cache.cpp',
      include_directories: inc))
+test('pipeline-prewarm-catalog', executable('pipeline-prewarm-catalog', 'pipeline_prewarm_catalog.cpp',
+     include_directories: inc, dependencies: threads), timeout: 30)

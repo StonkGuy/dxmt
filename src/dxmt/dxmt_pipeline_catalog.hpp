@@ -1,0 +1,321 @@
+#pragma once
+
+#include "sha1/sha1_util.hpp"
+#include "thread.hpp"
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace dxmt {
+
+/**
+ * Compact, versioned, checksummed persistent catalog of D3D11 graphics
+ * pipeline recipes (keyed by VS/PS/InputLayout SHA-1 + POD pipeline state).
+ *
+ * On launch, loaded recipes are indexed by their shader and input-layout
+ * digests. As soon as a title creates the shaders and input layouts during
+ * level/world load (often tens of seconds before the camera rotates to view
+ * the objects), any recipe whose ingredients are now present is returned for
+ * low-priority background prewarming — eliminating first-rotation shader and
+ * Metal PSO compile hitches without skipping draws or compromising correctness.
+ */
+struct BlendTargetRecipe {
+  uint8_t blend_enable = 0;
+  uint8_t logic_op_enable = 0;
+  uint8_t src_blend = 0;
+  uint8_t dest_blend = 0;
+  uint8_t blend_op = 0;
+  uint8_t src_blend_alpha = 0;
+  uint8_t dest_blend_alpha = 0;
+  uint8_t blend_op_alpha = 0;
+  uint8_t logic_op = 0;
+  uint8_t write_mask = 0;
+
+  bool operator==(const BlendTargetRecipe &o) const noexcept = default;
+};
+
+struct PipelineRecipe {
+  Sha1Digest vs_sha1{};
+  Sha1Digest ps_sha1{};
+  Sha1Digest il_sha1{};
+  uint8_t has_ps = 0;
+  uint8_t has_il = 0;
+  uint8_t num_color_attachments = 0;
+  uint8_t sample_count = 1;
+  uint8_t rasterization_enabled = 1;
+  uint8_t independent_blend_enable = 0;
+  uint8_t alpha_to_coverage_enable = 0;
+  uint8_t reserved0 = 0;
+  uint32_t color_formats[8] = {};
+  uint32_t depth_stencil_format = 0;
+  uint32_t topology_class = 0;
+  uint32_t sample_mask = ~0u;
+  uint32_t gs_passthrough = 0;
+  BlendTargetRecipe blend_targets[8] = {};
+
+  bool operator==(const PipelineRecipe &o) const noexcept {
+    return std::memcmp(this, &o, sizeof(*this)) == 0;
+  }
+};
+
+struct PipelineRecipeHash {
+  size_t operator()(const PipelineRecipe &r) const noexcept {
+    const auto *p = reinterpret_cast<const uint8_t *>(&r);
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < sizeof(r); ++i) {
+      h ^= p[i];
+      h *= 1099511628211ull;
+    }
+    return static_cast<size_t>(h);
+  }
+};
+
+class PipelineCatalog {
+public:
+  static constexpr uint32_t kMagic = 0x314F5350u; // "PSO1"
+  static constexpr uint32_t kFormatVersion = 1;
+  static constexpr uint32_t kMaxRecipes = 16384;
+  static constexpr uint32_t kFlushBatch = 32;
+
+  struct FileHeader {
+    uint32_t magic;
+    uint32_t format_version;
+    uint32_t cache_version;
+    uint32_t metal_version;
+    uint32_t recipe_size;
+    uint32_t recipe_count;
+    uint64_t checksum;
+  };
+
+  explicit PipelineCatalog(uint32_t cache_version = 0, uint32_t metal_version = 0) :
+      cache_version_(cache_version),
+      metal_version_(metal_version) {}
+
+  bool
+  loadFromFile(const std::string &path) {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    path_ = path;
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f)
+      return false;
+
+    FileHeader hdr{};
+    if (std::fread(&hdr, sizeof(hdr), 1, f) != 1) {
+      std::fclose(f);
+      return false;
+    }
+    if (hdr.magic != kMagic || hdr.format_version != kFormatVersion ||
+        hdr.cache_version != cache_version_ || hdr.metal_version != metal_version_ ||
+        hdr.recipe_size != sizeof(PipelineRecipe) || hdr.recipe_count > kMaxRecipes) {
+      std::fclose(f);
+      return false;
+    }
+
+    std::vector<PipelineRecipe> loaded(hdr.recipe_count);
+    if (hdr.recipe_count > 0 &&
+        std::fread(loaded.data(), sizeof(PipelineRecipe), hdr.recipe_count, f) != hdr.recipe_count) {
+      std::fclose(f);
+      return false;
+    }
+    std::fclose(f);
+
+    if (computeChecksum(loaded.data(), loaded.size()) != hdr.checksum)
+      return false;
+
+    for (const auto &r : loaded)
+      addRecipeLocked(r, /*from_disk=*/true);
+    return true;
+  }
+
+  void
+  setPath(const std::string &path) {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    path_ = path;
+  }
+
+  // Record a newly observed runtime graphics pipeline recipe. Returns true if
+  // new (not previously in the catalog). Automatically flushes every kFlushBatch
+  // new recipes when a path is set.
+  bool
+  record(const PipelineRecipe &recipe) {
+    bool should_flush = false;
+    bool added = false;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (recipes_.size() >= kMaxRecipes)
+        return false;
+      added = addRecipeLocked(recipe, /*from_disk=*/false);
+      if (added) {
+        ++dirty_count_;
+        if (!path_.empty() && dirty_count_ >= kFlushBatch)
+          should_flush = true;
+      }
+    }
+    if (should_flush)
+      flush();
+    return added;
+  }
+
+  // Notify that a vertex shader, pixel shader, or input layout has been loaded
+  // into the current device. Returns any persisted recipes whose ingredients
+  // are now all loaded and have not yet been triggered for prewarm.
+  std::vector<PipelineRecipe>
+  onVertexShaderLoaded(const Sha1Digest &sha1) {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    loaded_vs_.insert(sha1);
+    return collectReadyLocked(by_vs_, sha1);
+  }
+
+  std::vector<PipelineRecipe>
+  onPixelShaderLoaded(const Sha1Digest &sha1) {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    loaded_ps_.insert(sha1);
+    return collectReadyLocked(by_ps_, sha1);
+  }
+
+  std::vector<PipelineRecipe>
+  onInputLayoutLoaded(const Sha1Digest &sha1) {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    loaded_il_.insert(sha1);
+    return collectReadyLocked(by_il_, sha1);
+  }
+
+  bool
+  flush() {
+    std::string path;
+    std::vector<PipelineRecipe> snapshot;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (path_.empty() || dirty_count_ == 0)
+        return false;
+      path = path_;
+      snapshot = recipes_;
+      dirty_count_ = 0;
+    }
+
+    FileHeader hdr{};
+    hdr.magic = kMagic;
+    hdr.format_version = kFormatVersion;
+    hdr.cache_version = cache_version_;
+    hdr.metal_version = metal_version_;
+    hdr.recipe_size = sizeof(PipelineRecipe);
+    hdr.recipe_count = static_cast<uint32_t>(snapshot.size());
+    hdr.checksum = computeChecksum(snapshot.data(), snapshot.size());
+
+    std::string tmp = path + ".tmp";
+    FILE *f = std::fopen(tmp.c_str(), "wb");
+    if (!f)
+      return false;
+    bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1;
+    if (ok && !snapshot.empty())
+      ok = std::fwrite(snapshot.data(), sizeof(PipelineRecipe), snapshot.size(), f) == snapshot.size();
+    if (std::fclose(f) != 0)
+      ok = false;
+    if (!ok) {
+      std::remove(tmp.c_str());
+      return false;
+    }
+#ifdef _WIN32
+    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+      std::remove(tmp.c_str());
+      return false;
+    }
+#else
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+      std::remove(tmp.c_str());
+      return false;
+    }
+#endif
+    return true;
+  }
+
+  size_t
+  size() {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    return recipes_.size();
+  }
+
+private:
+  static uint64_t
+  computeChecksum(const PipelineRecipe *data, size_t count) noexcept {
+    const auto *p = reinterpret_cast<const uint8_t *>(data);
+    size_t len = count * sizeof(PipelineRecipe);
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < len; ++i) {
+      h ^= p[i];
+      h *= 1099511628211ull;
+    }
+    return h;
+  }
+
+  bool
+  addRecipeLocked(const PipelineRecipe &r, bool from_disk) {
+    if (!seen_.insert(r).second)
+      return false;
+    size_t idx = recipes_.size();
+    recipes_.push_back(r);
+    // Recipes recorded live at runtime were already requested; only disk-loaded
+    // recipes need prewarm triggering on this run.
+    triggered_.push_back(from_disk ? 0 : 1);
+    if (from_disk) {
+      by_vs_[r.vs_sha1].push_back(idx);
+      if (r.has_ps)
+        by_ps_[r.ps_sha1].push_back(idx);
+      if (r.has_il)
+        by_il_[r.il_sha1].push_back(idx);
+    }
+    return true;
+  }
+
+  std::vector<PipelineRecipe>
+  collectReadyLocked(
+      const std::unordered_map<Sha1Digest, std::vector<size_t>> &index,
+      const Sha1Digest &key
+  ) {
+    std::vector<PipelineRecipe> ready;
+    auto it = index.find(key);
+    if (it == index.end())
+      return ready;
+    for (size_t idx : it->second) {
+      if (triggered_[idx])
+        continue;
+      const auto &r = recipes_[idx];
+      if (!loaded_vs_.contains(r.vs_sha1))
+        continue;
+      if (r.has_ps && !loaded_ps_.contains(r.ps_sha1))
+        continue;
+      if (r.has_il && !loaded_il_.contains(r.il_sha1))
+        continue;
+      triggered_[idx] = 1;
+      ready.push_back(r);
+    }
+    return ready;
+  }
+
+  uint32_t cache_version_;
+  uint32_t metal_version_;
+  dxmt::mutex mutex_;
+  std::string path_;
+  std::vector<PipelineRecipe> recipes_;
+  std::vector<uint8_t> triggered_;
+  std::unordered_set<PipelineRecipe, PipelineRecipeHash> seen_;
+  std::unordered_map<Sha1Digest, std::vector<size_t>> by_vs_;
+  std::unordered_map<Sha1Digest, std::vector<size_t>> by_ps_;
+  std::unordered_map<Sha1Digest, std::vector<size_t>> by_il_;
+  std::unordered_set<Sha1Digest> loaded_vs_;
+  std::unordered_set<Sha1Digest> loaded_ps_;
+  std::unordered_set<Sha1Digest> loaded_il_;
+  uint32_t dirty_count_ = 0;
+};
+
+} // namespace dxmt

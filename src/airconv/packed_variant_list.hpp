@@ -92,10 +92,21 @@ public:
 
   PackedVariantList(const PackedVariantList &) = delete;
   PackedVariantList &operator=(const PackedVariantList &copy) {
-    data = static_cast<std::byte *>(std::malloc(copy.capacity));
-    capacity = copy.capacity;
+    // gw2 (#191): preserve the source on self-assignment and release the old storage
+    if (this == &copy)
+      return *this;
+
+    std::byte *new_data = nullptr;
+    if (copy.size) {
+      new_data = static_cast<std::byte *>(std::malloc(copy.capacity));
+      if (!new_data)
+        std::terminate();
+      std::memcpy(new_data, copy.data, copy.size);
+    }
+    std::free(data);
+    data = new_data;
+    capacity = new_data ? copy.capacity : 0;
     size = copy.size;
-    std::memcpy(data, copy.data, size);
     return *this;
   };
 

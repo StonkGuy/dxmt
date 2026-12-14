@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 
 #include "thread.hpp"
 #include "util_win32_compat.h"
@@ -18,7 +19,11 @@ template <typename Task> class task_scheduler {
 public:
   void submit(Task task);
 
-  task_scheduler();
+  /* thread_limit: most compile workers; 0 = twice the CPUs the process sees (upstream's choice) */
+
+  explicit task_scheduler(uint64_t thread_limit = 0);
+
+  uint64_t thread_count();
   ~task_scheduler();
   // Called by the owner before destroying the objects referenced by tasks.
   // Queued work may be abandoned; running work is joined before returning.
@@ -48,14 +53,19 @@ private:
   uint64_t max_threads;
 };
 
-template <typename Task> task_scheduler<Task>::task_scheduler() {
-  max_threads = dxmt::thread::hardware_concurrency() * 2;
+template <typename Task> task_scheduler<Task>::task_scheduler(uint64_t thread_limit) {
+  max_threads = thread_limit ? thread_limit : dxmt::thread::hardware_concurrency() * 2;
   workers_.reserve(max_threads);
-  threads = 2;
+  threads = std::min<uint64_t>(2, max_threads);
 
   for (unsigned i = 0; i < threads; i++) {
     workers_.emplace_back([this]() { worker_func(); });
   }
+}
+
+template <typename Task> uint64_t task_scheduler<Task>::thread_count() {
+  std::lock_guard<dxmt::mutex> lock(worker_mutex_);
+  return threads;
 }
 
 template <typename Task> task_scheduler<Task>::~task_scheduler() {

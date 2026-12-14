@@ -13,3 +13,5 @@ test('command-buffer-finish', executable('command-buffer-finish', 'command_buffe
      include_directories: inc))
 test('airconv-cache-version', executable('airconv-cache-version', 'airconv_cache_version.cpp',
      include_directories: [inc, include_directories('../../src/airconv')]))
+test('scheduler-thread-limit', executable('scheduler-thread-limit', 'scheduler_thread_limit.cpp',
+     include_directories: inc, dependencies: threads), timeout: 30)

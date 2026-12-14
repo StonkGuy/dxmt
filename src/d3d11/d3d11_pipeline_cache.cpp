@@ -1,4 +1,5 @@
 #include "d3d11_pipeline_cache.hpp"
+#include "config/config.hpp"
 #include "airconv_public.h"
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
@@ -456,6 +457,9 @@ public:
 
   PipelineCache(MTLD3D11Device *pDevice) :
       scache_(ShaderCache::getInstance(pDevice->GetDXMTDevice().metalVersion())),
+      // A title that reports more CPUs than the machine has (Wine's WINE_CPU_TOPOLOGY) would otherwise get twice that
+      // many time-critical compile workers; d3d11.compilerThreads bounds them (0: upstream's twice the CPU count).
+      scheduler_(std::max(0, Config::getInstance().getOption<int>("d3d11.compilerThreads", 0))),
       device(pDevice),
       blend_states(pDevice),
       so_layouts(pDevice) {};

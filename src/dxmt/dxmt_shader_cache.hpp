@@ -5,7 +5,7 @@
 
 namespace dxmt {
 
-constexpr int kDXMTShaderCacheVersion = AIRCONV_VERSION;
+constexpr int kDXMTShaderCacheVersion = AIRCONV_CACHE_VERSION;
 
 class ShaderCache {
 public:

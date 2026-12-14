@@ -11,3 +11,5 @@ test('shader-bitcode-cleanup', executable('shader-bitcode-cleanup', 'shader_bitc
      include_directories: [inc, include_directories('../../src/airconv')]))
 test('command-buffer-finish', executable('command-buffer-finish', 'command_buffer_finish.cpp',
      include_directories: inc))
+test('airconv-cache-version', executable('airconv-cache-version', 'airconv_cache_version.cpp',
+     include_directories: [inc, include_directories('../../src/airconv')]))

@@ -59,20 +59,26 @@ public:
   ) {
     if (!enabled_ || length == 0 || length > max_entry_bytes_)
       return false;
-    std::lock_guard<Mutex> lock(mutex_);
-    for (size_t i = entries_.size(); i > 0; --i) {
-      auto &e = entries_[i - 1];
-      if (e.device_key == device_key && e.length == length && e.options == options) {
-        out_buf = std::move(e.buffer);
-        out_gpu_addr = e.gpu_address;
-        out_mapped = e.mapped_memory;
-        total_bytes_ -= static_cast<size_t>(e.length);
-        entries_.erase(entries_.begin() + (i - 1));
-        std::memset(out_mapped, 0, static_cast<size_t>(length));
-        return true;
+    {
+      std::lock_guard<Mutex> lock(mutex_);
+      size_t i = entries_.size();
+      for (; i > 0; --i) {
+        auto &e = entries_[i - 1];
+        if (e.device_key == device_key && e.length == length && e.options == options)
+          break;
       }
+      if (i == 0)
+        return false;
+      auto &e = entries_[i - 1];
+      out_buf = std::move(e.buffer);
+      out_gpu_addr = e.gpu_address;
+      out_mapped = e.mapped_memory;
+      total_bytes_ -= static_cast<size_t>(e.length);
+      entries_.erase(entries_.begin() + (i - 1));
     }
-    return false;
+    /* outside the lock: a large fill must not block other threads' allocations */
+    std::memset(out_mapped, 0, static_cast<size_t>(length));
+    return true;
   }
 
   void

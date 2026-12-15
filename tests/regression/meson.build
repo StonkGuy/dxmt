@@ -22,3 +22,15 @@ test('linear-alignment-cache', executable('linear-alignment-cache', 'linear_alig
 test('present-blit', executable('present-blit', 'present_blit.cpp', include_directories: inc),
      args: [meson.current_source_dir() / '../../src/dxmt/dxmt_presenter.cpp'])
 test('buffer-pool', executable('buffer-pool', 'buffer_pool.cpp', include_directories: inc))
+test('residency-set-batch', executable('residency-set-batch', 'residency_set_batch.cpp',
+     include_directories: [inc, include_directories('../../include')]))
+test('encoder-command-batch', executable('encoder-command-batch', 'encoder_command_batch.cpp',
+     include_directories: inc))
+test('render-pass-store-action', executable('render-pass-store-action', 'render_pass_store_action.cpp',
+     include_directories: inc))
+test('discard-view-opt', executable('discard-view-opt', 'discard_view_opt.cpp',
+     include_directories: inc))
+test('presenter-display-cache', executable('presenter-display-cache', 'presenter_display_cache.cpp',
+     include_directories: inc))
+test('pipeline-prewarm-catalog', executable('pipeline-prewarm-catalog', 'pipeline_prewarm_catalog.cpp',
+     include_directories: inc, dependencies: threads), timeout: 30)

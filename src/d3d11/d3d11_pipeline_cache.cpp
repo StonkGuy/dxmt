@@ -4,10 +4,13 @@
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
 #include "d3d11_pipeline.hpp"
+#include "dxmt_pipeline_catalog.hpp"
 #include "dxmt_shader_cache.hpp"
 #include "dxmt_tasks.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
+#include "util_env.hpp"
+#include "util_string.hpp"
 #include "../d3d10/d3d10_shader.hpp"
 #include "../d3d10/d3d10_input_layout.hpp"
 #include <cstring>
@@ -74,6 +77,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     Sha1Digest sha1_;
     MTL_SHADER_REFLECTION reflection_;
     MTL_SM50_SHADER_ARGUMENT *arguments_info_buffer;
+    dxmt::mutex variants_mutex_;
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
 
   public:
@@ -113,7 +117,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() {
       return arguments_info_buffer + reflection_.NumConstantBuffers;
     };
-    virtual CompiledShader *get_shader(ShaderVariant variant) {
+    virtual CompiledShader *get_shader(ShaderVariant variant, bool low_priority = false) {
+      std::lock_guard<dxmt::mutex> lock(variants_mutex_);
       auto c = variants.insert({variant, nullptr});
       if (c.second) {
         c.first->second = std::visit(
@@ -121,7 +126,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
               return CreateVariantShader(cache->device, this, var);
             },
             variant);
-        cache->scheduler_.submit(c.first->second.get());
+        if (low_priority)
+          cache->scheduler_.submit_low_priority(c.first->second.get());
+        else
+          cache->scheduler_.submit(c.first->second.get());
       }
       return c.first->second.get();
     }
@@ -190,6 +198,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   };
 
   ShaderCache& scache_;
+  PipelineCatalog catalog_;
+  bool prewarm_enabled_ = false;
 
   task_scheduler<ThreadpoolWork *> scheduler_;
 
@@ -197,6 +207,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState> blend_states;
 
   std::unordered_map<MTL_INPUT_LAYOUT_DESC, std::unique_ptr<CachedInputLayout>> input_layouts;
+  std::unordered_map<Sha1Digest, CachedInputLayout *> input_layouts_by_sha1_;
   dxmt::mutex mutex_ia_;
 
   StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>
@@ -252,6 +263,161 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     }
   }
 
+  static std::string
+  resolveCatalogPath(WMTMetalVersion metal_version) {
+    std::string dir = env::getEnvVar("DXMT_PIPELINE_CACHE_PATH");
+    if (dir.empty()) {
+      std::string base = env::getEnvVar("LOCALAPPDATA");
+      if (base.empty())
+        base = env::getEnvVar("XDG_CACHE_HOME");
+      if (base.empty()) {
+        std::string home = env::getEnvVar("HOME");
+        if (!home.empty())
+          base = home + "/.cache";
+      }
+      if (base.empty())
+        return {};
+      dir = base + env::PlatformDirSlash + "dxmt";
+    }
+    env::createDirectory(dir);
+    return str::format(dir, env::PlatformDirSlash, env::getExeName(), "_pso_", (unsigned int)metal_version, ".bin");
+  }
+
+  static bool
+  buildRecipeFromDesc(const MTL_GRAPHICS_PIPELINE_DESC *pDesc, PipelineRecipe &r) {
+    if (!pDesc || !pDesc->VertexShader || !pDesc->BlendState || pDesc->SOLayout ||
+        pDesc->HullShader || pDesc->DomainShader || pDesc->GeometryShader ||
+        pDesc->NumColorAttachments > 8)
+      return false;
+    r = {};
+    r.vs_sha1 = pDesc->VertexShader->sha1();
+    if (pDesc->PixelShader) {
+      r.has_ps = 1;
+      r.ps_sha1 = pDesc->PixelShader->sha1();
+    }
+    if (pDesc->InputLayout) {
+      r.has_il = 1;
+      r.il_sha1 = pDesc->InputLayout->sha1();
+    }
+    r.num_color_attachments = static_cast<uint8_t>(pDesc->NumColorAttachments);
+    r.sample_count = pDesc->SampleCount;
+    r.rasterization_enabled = pDesc->RasterizationEnabled ? 1 : 0;
+    for (unsigned i = 0; i < pDesc->NumColorAttachments; ++i)
+      r.color_formats[i] = static_cast<uint32_t>(pDesc->ColorAttachmentFormats[i]);
+    r.depth_stencil_format = static_cast<uint32_t>(pDesc->DepthStencilFormat);
+    r.topology_class = static_cast<uint32_t>(pDesc->TopologyClass);
+    r.sample_mask = pDesc->SampleMask;
+    r.gs_passthrough = pDesc->GSPassthrough;
+
+    D3D11_BLEND_DESC1 bd{};
+    pDesc->BlendState->GetDesc1(&bd);
+    r.independent_blend_enable = bd.IndependentBlendEnable ? 1 : 0;
+    r.alpha_to_coverage_enable = bd.AlphaToCoverageEnable ? 1 : 0;
+    unsigned n_rt = bd.IndependentBlendEnable ? pDesc->NumColorAttachments : 1;
+    for (unsigned i = 0; i < n_rt && i < 8; ++i) {
+      const auto &src = bd.RenderTarget[i];
+      auto &dst = r.blend_targets[i];
+      dst.blend_enable = src.BlendEnable ? 1 : 0;
+      dst.logic_op_enable = src.LogicOpEnable ? 1 : 0;
+      dst.src_blend = static_cast<uint8_t>(src.SrcBlend);
+      dst.dest_blend = static_cast<uint8_t>(src.DestBlend);
+      dst.blend_op = static_cast<uint8_t>(src.BlendOp);
+      dst.src_blend_alpha = static_cast<uint8_t>(src.SrcBlendAlpha);
+      dst.dest_blend_alpha = static_cast<uint8_t>(src.DestBlendAlpha);
+      dst.blend_op_alpha = static_cast<uint8_t>(src.BlendOpAlpha);
+      dst.logic_op = static_cast<uint8_t>(src.LogicOp);
+      dst.write_mask = src.RenderTargetWriteMask;
+    }
+    return true;
+  }
+
+  void
+  prewarmGraphicsRecipes(const std::vector<PipelineRecipe> &recipes) {
+    if (!prewarm_enabled_ || recipes.empty())
+      return;
+    for (const auto &r : recipes) {
+      ManagedShader vs = nullptr;
+      ManagedShader ps = nullptr;
+      ManagedInputLayout il = nullptr;
+      {
+        std::shared_lock<std::shared_mutex> lock(mutex_shares);
+        auto it_vs = shaders_.find(r.vs_sha1);
+        if (it_vs == shaders_.end())
+          continue;
+        vs = it_vs->second.get();
+        if (r.has_ps) {
+          auto it_ps = shaders_.find(r.ps_sha1);
+          if (it_ps == shaders_.end())
+            continue;
+          ps = it_ps->second.get();
+        }
+      }
+      if (r.has_il) {
+        std::lock_guard<dxmt::mutex> lock(mutex_ia_);
+        auto it_il = input_layouts_by_sha1_.find(r.il_sha1);
+        if (it_il == input_layouts_by_sha1_.end())
+          continue;
+        il = it_il->second;
+      }
+
+      D3D11_BLEND_DESC1 bd = kDefaultBlendDesc;
+      bd.IndependentBlendEnable = r.independent_blend_enable ? TRUE : FALSE;
+      bd.AlphaToCoverageEnable = r.alpha_to_coverage_enable ? TRUE : FALSE;
+      unsigned n_rt = bd.IndependentBlendEnable ? r.num_color_attachments : 1;
+      for (unsigned i = 0; i < n_rt && i < 8; ++i) {
+        const auto &src = r.blend_targets[i];
+        auto &dst = bd.RenderTarget[i];
+        dst.BlendEnable = src.blend_enable ? TRUE : FALSE;
+        dst.LogicOpEnable = src.logic_op_enable ? TRUE : FALSE;
+        dst.SrcBlend = static_cast<D3D11_BLEND>(src.src_blend);
+        dst.DestBlend = static_cast<D3D11_BLEND>(src.dest_blend);
+        dst.BlendOp = static_cast<D3D11_BLEND_OP>(src.blend_op);
+        dst.SrcBlendAlpha = static_cast<D3D11_BLEND>(src.src_blend_alpha);
+        dst.DestBlendAlpha = static_cast<D3D11_BLEND>(src.dest_blend_alpha);
+        dst.BlendOpAlpha = static_cast<D3D11_BLEND_OP>(src.blend_op_alpha);
+        dst.LogicOp = static_cast<D3D11_LOGIC_OP>(src.logic_op);
+        dst.RenderTargetWriteMask = src.write_mask;
+      }
+      Com<IMTLD3D11BlendState> bs;
+      if (FAILED(blend_states.CreateStateObject(&bd, &bs)))
+        continue;
+
+      MTL_GRAPHICS_PIPELINE_DESC desc{};
+      desc.VertexShader = vs;
+      desc.PixelShader = ps;
+      desc.BlendState = bs.ptr();
+      desc.InputLayout = il;
+      desc.NumColorAttachments = r.num_color_attachments;
+      for (unsigned i = 0; i < r.num_color_attachments && i < 8; ++i)
+        desc.ColorAttachmentFormats[i] = static_cast<WMTPixelFormat>(r.color_formats[i]);
+      desc.DepthStencilFormat = static_cast<WMTPixelFormat>(r.depth_stencil_format);
+      desc.TopologyClass = static_cast<WMTPrimitiveTopologyClass>(r.topology_class);
+      desc.RasterizationEnabled = r.rasterization_enabled != 0;
+      desc.SampleCount = r.sample_count;
+      desc.SampleMask = r.sample_mask;
+      desc.GSPassthrough = r.gs_passthrough;
+
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (pipelines_.find(desc) != pipelines_.end())
+        continue;
+      auto [iter, inserted] = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, true)});
+      if (inserted)
+        scheduler_.submit_low_priority(iter->second.get());
+    }
+  }
+
+  void
+  prewarmComputeShader(ManagedShader shader) {
+    if (!prewarm_enabled_ || !shader)
+      return;
+    std::lock_guard<dxmt::mutex> lock(mutex_cs_);
+    if (pipelines_cs_.find(shader) != pipelines_cs_.end())
+      return;
+    auto [iter, inserted] = pipelines_cs_.insert({shader, CreateComputePipeline(device, shader, true)});
+    if (inserted)
+      scheduler_.submit_low_priority(iter->second.get());
+  }
+
   virtual HRESULT AddVertexShader(const void *pBytecode,
                                   uint32_t BytecodeLength,
                                   ID3D11VertexShader **ppShader) override {
@@ -259,6 +425,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!managed_shader) {
       return E_FAIL;
     }
+    if (prewarm_enabled_)
+      prewarmGraphicsRecipes(catalog_.onVertexShaderLoaded(managed_shader->sha1()));
     *ppShader =
         ref(new TShaderBase<ID3D11VertexShader, MTLD3D10VertexShader>(device, managed_shader));
     return S_OK;
@@ -270,6 +438,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!managed_shader) {
       return E_FAIL;
     }
+    if (prewarm_enabled_)
+      prewarmGraphicsRecipes(catalog_.onPixelShaderLoaded(managed_shader->sha1()));
     *ppShader = ref(new TShaderBase<ID3D11PixelShader, MTLD3D10PixelShader>(device, managed_shader));
     return S_OK;
   }
@@ -315,6 +485,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!managed_shader) {
       return E_FAIL;
     }
+    prewarmComputeShader(managed_shader);
     *ppShader =
         ref(new TShaderBase<ID3D11ComputeShader>(device, managed_shader));
     return S_OK;
@@ -324,26 +495,35 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                          const D3D11_INPUT_ELEMENT_DESC *pInputElementDesc,
                          UINT NumElements,
                          IMTLD3D11InputLayout **ppInputLayout) override {
-    std::lock_guard<dxmt::mutex> lock(mutex_ia_);
-    std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> buffer(NumElements);
-    uint32_t num_metal_ia_elements;
+    CachedInputLayout *layout = nullptr;
     HRESULT hr;
-    if (FAILED(hr = ExtractMTLInputLayoutElements(
-            device, pShaderBytecodeWithInputSignature, pInputElementDesc,
-            NumElements, buffer.data(), &num_metal_ia_elements))) {
-      return hr;
-    }
-    buffer.resize(num_metal_ia_elements);
-    if (!input_layouts.contains(buffer)) {
-      uint32_t input_slot_mask = 0;
-      for (auto &element : buffer) {
-        input_slot_mask |= (1 << element.Slot);
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_ia_);
+      std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> buffer(NumElements);
+      uint32_t num_metal_ia_elements;
+      if (FAILED(hr = ExtractMTLInputLayoutElements(
+              device, pShaderBytecodeWithInputSignature, pInputElementDesc,
+              NumElements, buffer.data(), &num_metal_ia_elements))) {
+        return hr;
       }
-      input_layouts.emplace(buffer, std::make_unique<CachedInputLayout>(
-                                        std::move(buffer), input_slot_mask));
+      buffer.resize(num_metal_ia_elements);
+      auto it = input_layouts.find(buffer);
+      if (it == input_layouts.end()) {
+        uint32_t input_slot_mask = 0;
+        for (auto &element : buffer) {
+          input_slot_mask |= (1 << element.Slot);
+        }
+        auto created = std::make_unique<CachedInputLayout>(std::move(buffer), input_slot_mask);
+        layout = created.get();
+        input_layouts_by_sha1_.emplace(layout->sha1(), layout);
+        input_layouts.emplace(layout->attributes_, std::move(created));
+      } else {
+        layout = it->second.get();
+      }
     }
-    *ppInputLayout =
-        ref(new MTLD3D11InputLayout(device, input_layouts.at(buffer).get()));
+    if (prewarm_enabled_ && layout)
+      prewarmGraphicsRecipes(catalog_.onInputLayoutLoaded(layout->sha1()));
+    *ppInputLayout = ref(new MTLD3D11InputLayout(device, layout));
     return hr;
   }
 
@@ -380,19 +560,27 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
                            MTLCompiledGraphicsPipeline **ppPipeline) override {
-    std::lock_guard<dxmt::mutex> lock(mutex_);
-
-    if (auto iter = pipelines_.find(*pDesc); iter != pipelines_.end()) {
-      *ppPipeline = iter->second.get();
-      return;
+    bool inserted = false;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (auto iter = pipelines_.find(*pDesc); iter != pipelines_.end()) {
+        *ppPipeline = iter->second.get();
+        return;
+      }
+      auto res = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc)});
+      inserted = res.second;
+      if (!inserted) {
+        D3D11_ASSERT(0 && "duplicated graphics pipeline");
+      } else {
+        scheduler_.submit(res.first->second.get());
+      }
+      *ppPipeline = res.first->second.get();
     }
-    auto [iter, inserted] = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated graphics pipeline");
-    } else {
-      scheduler_.submit(iter->second.get());
+    if (inserted && prewarm_enabled_) {
+      PipelineRecipe recipe;
+      if (buildRecipeFromDesc(pDesc, recipe))
+        catalog_.record(recipe);
     }
-    *ppPipeline = iter->second.get();
   }
 
   void GetGeometryPipeline(
@@ -453,16 +641,32 @@ public:
     // Members are destroyed in reverse declaration order. Join workers while
     // shader variants, pipelines and their dependencies are still alive.
     scheduler_.shutdown();
+    if (prewarm_enabled_)
+      catalog_.flush();
   }
 
   PipelineCache(MTLD3D11Device *pDevice) :
       scache_(ShaderCache::getInstance(pDevice->GetDXMTDevice().metalVersion())),
+      catalog_(static_cast<uint32_t>(kDXMTShaderCacheVersion),
+               static_cast<uint32_t>(pDevice->GetDXMTDevice().metalVersion())),
+      prewarm_enabled_(
+          Config::getInstance().getOption<bool>("d3d11.pipelinePrewarm", true) &&
+          env::getEnvVar("DXMT_SHADER_CACHE") != "0"
+      ),
       // A title that reports more CPUs than the machine has (Wine's WINE_CPU_TOPOLOGY) would otherwise get twice that
       // many time-critical compile workers; d3d11.compilerThreads bounds them (0: upstream's twice the CPU count).
       scheduler_(std::max(0, Config::getInstance().getOption<int>("d3d11.compilerThreads", 0))),
       device(pDevice),
       blend_states(pDevice),
-      so_layouts(pDevice) {};
+      so_layouts(pDevice) {
+    if (prewarm_enabled_) {
+      std::string catalog_path = resolveCatalogPath(pDevice->GetDXMTDevice().metalVersion());
+      if (!catalog_path.empty()) {
+        catalog_.loadFromFile(catalog_path);
+        catalog_.setPath(catalog_path);
+      }
+    }
+  };
 };
 
 std::unique_ptr<MTLD3D11PipelineCacheBase>

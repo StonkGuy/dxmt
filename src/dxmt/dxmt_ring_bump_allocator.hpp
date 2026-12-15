@@ -26,6 +26,27 @@ public:
 
   void free_blocks(uint64_t coherent_id);
 
+  // Retain one standard-sized warm block (resetting its bump cursor) and release
+  // any extra or ad-hoc blocks. Used when recycling a GPU-finished command list.
+  void
+  reset_for_reuse() {
+    std::lock_guard<mutex> lock(mutex_);
+    bool kept = false;
+    std::queue<Allocation> next;
+    while (!fifo.empty()) {
+      auto entry = std::move(fifo.front());
+      fifo.pop();
+      if (!kept && entry.total_size == BlockSize) {
+        entry.allocated_size = 0;
+        entry.last_used_seq_id = 0;
+        entry.inc_time_to_live = 0;
+        next.push(std::move(entry));
+        kept = true;
+      }
+    }
+    fifo = std::move(next);
+  }
+
 private:
   struct Allocation {
     size_t allocated_size;

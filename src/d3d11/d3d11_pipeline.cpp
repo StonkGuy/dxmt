@@ -12,7 +12,8 @@ class MTLCompiledGraphicsPipelineImpl
     : public MTLCompiledGraphicsPipeline {
 public:
   MTLCompiledGraphicsPipelineImpl(MTLD3D11Device *pDevice,
-                              MTL_GRAPHICS_PIPELINE_DESC *pDesc)
+                              MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                              bool low_priority = false)
       : num_rtvs(pDesc->NumColorAttachments),
         depth_stencil_format(pDesc->DepthStencilFormat),
         topology_class(pDesc->TopologyClass), device_(pDevice),
@@ -31,10 +32,10 @@ public:
     if (pDesc->SOLayout) {
       VertexShader =
           pDesc->VertexShader->get_shader(ShaderVariantVertexStreamOutput{
-              pDesc->InputLayout, (uint64_t)pDesc->SOLayout});
+              pDesc->InputLayout, (uint64_t)pDesc->SOLayout}, low_priority);
     } else {
       VertexShader = pDesc->VertexShader->get_shader(ShaderVariantVertex{
-          pDesc->InputLayout, pDesc->GSPassthrough, !pDesc->RasterizationEnabled});
+          pDesc->InputLayout, pDesc->GSPassthrough, !pDesc->RasterizationEnabled}, low_priority);
     }
 
     if (pDesc->PixelShader) {
@@ -42,7 +43,7 @@ public:
       ps_variant.dual_source_blending = pDesc->BlendState->IsDualSourceBlending();
       ps_variant.disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid;
       ps_variant.unorm_output_reg_mask = unorm_output_reg_mask;
-      PixelShader = pDesc->PixelShader->get_shader(ps_variant);
+      PixelShader = pDesc->PixelShader->get_shader(ps_variant, low_priority);
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {
       PixelShader = nullptr;
@@ -137,16 +138,17 @@ private:
 
 std::unique_ptr<MTLCompiledGraphicsPipeline>
 CreateGraphicsPipeline(MTLD3D11Device *pDevice,
-                       MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
-  return std::make_unique<MTLCompiledGraphicsPipelineImpl>(pDevice, pDesc);
+                       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                       bool low_priority) {
+  return std::make_unique<MTLCompiledGraphicsPipelineImpl>(pDevice, pDesc, low_priority);
 }
 
 class MTLCompiledComputePipelineImpl
     : public MTLCompiledComputePipeline {
 public:
-  MTLCompiledComputePipelineImpl(MTLD3D11Device *pDevice, ManagedShader shader)
+  MTLCompiledComputePipelineImpl(MTLD3D11Device *pDevice, ManagedShader shader, bool low_priority = false)
       : device_(pDevice) {
-    ComputeShader = shader->get_shader(ShaderVariantDefault{});
+    ComputeShader = shader->get_shader(ShaderVariantDefault{}, low_priority);
     uint32_t total_tgsize = shader->reflection().ThreadgroupSize[0] *
                             shader->reflection().ThreadgroupSize[1] *
                             shader->reflection().ThreadgroupSize[2];
@@ -204,8 +206,8 @@ private:
 };
 
 std::unique_ptr<MTLCompiledComputePipeline>
-CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader) {
-  return std::make_unique<MTLCompiledComputePipelineImpl>(pDevice, ComputeShader);
+CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader, bool low_priority) {
+  return std::make_unique<MTLCompiledComputePipelineImpl>(pDevice, ComputeShader, low_priority);
 }
 
 } // namespace dxmt

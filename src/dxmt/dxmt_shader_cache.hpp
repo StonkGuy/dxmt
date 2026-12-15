@@ -39,6 +39,25 @@ public:
     dxmt::mutex *mutex_;
   };
 
+  template <typename T> class ReaderHandle {
+  public:
+    ReaderHandle(T object, bool valid) : object(object), valid_(valid) {}
+    ReaderHandle() : object({}), valid_(false) {}
+    T object;
+
+    operator bool() const {
+      return valid_;
+    }
+
+    T *
+    operator->() {
+      return &object;
+    }
+
+  private:
+    bool valid_;
+  };
+
   static ShaderCache &getInstance(WMTMetalVersion version);
 
   LockProtected<WMT::CacheWriter>
@@ -48,11 +67,13 @@ public:
     return {scache_writer_mutex_, scache_writer_};
   }
 
-  LockProtected<WMT::CacheReader>
+  // Concurrent read handle: CacheReader is thread-safe on the host/unix side
+  // (wmtr's shader-store uses a concurrent reader pool, unix/cache.c guards sqlite3).
+  ReaderHandle<WMT::CacheReader>
   getReader() {
     if (!scache_reader_)
       return {};
-    return {scache_reader_mutex_, scache_reader_};
+    return {scache_reader_, true};
   }
 
   ShaderCache(WMTMetalVersion metal_version);
@@ -63,7 +84,6 @@ private:
   dxmt::mutex scache_writer_mutex_;
 
   WMT::Reference<WMT::CacheReader> scache_reader_;
-  dxmt::mutex scache_reader_mutex_;
 };
 
 } // namespace dxmt

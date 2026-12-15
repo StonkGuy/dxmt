@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#include <pthread.h>
 #include "sqlite3.h"
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
@@ -16,6 +17,8 @@
 @interface CacheReader () {
   sqlite3 *_db;
   sqlite3_stmt *_stmt;
+  pthread_mutex_t _lock;
+  bool _lock_init;
 }
 @end
 
@@ -62,11 +65,14 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
       sqlite3_close(_db);
       return nil;
     }
+    pthread_mutex_init(&_lock, NULL);
+    _lock_init = true;
   }
   return self;
 }
 
 - (dispatch_data_t)get:(NSData *)key {
+  pthread_mutex_lock(&_lock);
   sqlite3_reset(_stmt);
   sqlite3_clear_bindings(_stmt);
   sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC);
@@ -78,10 +84,13 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
     result = dispatch_data_create(bytes, len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   }
   sqlite3_reset(_stmt);
+  pthread_mutex_unlock(&_lock);
   return result;
 }
 
 - (void)dealloc {
+  if (_lock_init)
+    pthread_mutex_destroy(&_lock);
   if (_stmt)
     sqlite3_finalize(_stmt);
   if (_db)

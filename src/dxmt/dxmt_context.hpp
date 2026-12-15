@@ -119,6 +119,7 @@ enum class EncoderType {
   TemporalUpscale,
   WaitForEvent,
   SampleTimestamp,
+  Discard,
 };
 
 struct EncoderData {
@@ -242,6 +243,12 @@ struct ClearEncoderData : EncoderData {
 struct ResolveEncoderData : EncoderData {
   TextureViewRef src;
   TextureViewRef dst;
+};
+
+struct DiscardEncoderData : EncoderData {
+  TextureViewRef attachment;
+  unsigned discard_planes;
+  bool full_resource;
 };
 
 class Presenter;
@@ -720,6 +727,8 @@ public:
       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
   );
   void resolveTexture(Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view);
+  void discardTexture(Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource);
+  bool isTextureDiscarded(Rc<Texture> const &texture, uint64_t viewId, unsigned planeBit) const;
 
   RenderEncoderData *startRenderPass(
       uint8_t dsv_planar_flags, uint8_t dsv_readonly_flags, uint8_t render_target_count, uint64_t argument_buffer_size
@@ -1012,6 +1021,7 @@ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
 template <PipelineStage stage>
 inline void
 ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
+  tracker.clearDiscarded();
   auto current_encoder = currentRenderEncoder();
   auto id = current_encoder->encoder_id_vertex;
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
@@ -1026,6 +1036,7 @@ ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
 template <>
 inline void
 ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tracker, int flags) {
+  tracker.clearDiscarded();
   auto current_encoder = currentEncoder();
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)
@@ -1039,6 +1050,7 @@ ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tra
 template <>
 inline void
 ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &tracker, int flags) {
+  tracker.clearDiscarded();
   auto current_encoder = currentRenderEncoder();
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)

@@ -2,11 +2,15 @@
 
 #include "Metal.hpp"
 #include "rc/util_rc_ptr.hpp"
+#include "thread.hpp"
+#include "util_math.hpp"
 #include "wsi_platform.hpp"
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace dxmt {
@@ -167,31 +171,188 @@ private:
   std::atomic<uint32_t> refcount_ = {0u};
 };
 
+/**
+ * Pool of zero-initialized shared visibility-result buffers for occlusion
+ * query readbacks. Reusing buffers across command chunks eliminates one
+ * synchronous MTLDevice_newBuffer round trip per chunk with occlusion queries.
+ */
+template <typename BufferRef>
+class VisibilityBufferPoolT {
+public:
+  static constexpr uint64_t kPageSize = 16384;
+  static constexpr uint64_t kMaxPooledBytes = 4ull << 20;
+  static constexpr size_t kMaxPooledCount = 32;
+
+  struct Entry {
+    BufferRef buffer{};
+    void *mapped_memory = nullptr;
+    void *placed_memory = nullptr;
+    uint64_t capacity = 0;
+  };
+
+  explicit VisibilityBufferPoolT(void (*free_placed)(void *) = nullptr) : free_placed_(free_placed) {}
+
+  ~VisibilityBufferPoolT() {
+    shutdown();
+  }
+
+  VisibilityBufferPoolT(const VisibilityBufferPoolT &) = delete;
+  VisibilityBufferPoolT &operator=(const VisibilityBufferPoolT &) = delete;
+
+  void
+  incRef() {
+    refcount_.fetch_add(1u, std::memory_order_acquire);
+  }
+
+  void
+  decRef() {
+    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+      delete this;
+  }
+
+  static uint64_t
+  bucketSize(uint64_t min_bytes) noexcept {
+    if (min_bytes <= kPageSize)
+      return kPageSize;
+    uint64_t b = kPageSize;
+    while (b < min_bytes && b < kMaxPooledBytes)
+      b <<= 1;
+    return b >= min_bytes ? b : align(min_bytes, kPageSize);
+  }
+
+  bool
+  acquire(uint64_t min_bytes, Entry &out) {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (!open_)
+      return false;
+    // Prefer the smallest cached buffer that fits min_bytes.
+    size_t best = entries_.size();
+    for (size_t i = 0; i < entries_.size(); i++) {
+      if (entries_[i].capacity >= min_bytes) {
+        if (best == entries_.size() || entries_[i].capacity < entries_[best].capacity)
+          best = i;
+      }
+    }
+    if (best == entries_.size())
+      return false;
+    out = std::move(entries_[best]);
+    if (best + 1 < entries_.size())
+      entries_[best] = std::move(entries_.back());
+    entries_.pop_back();
+    total_bytes_ -= out.capacity;
+    return true;
+  }
+
+  void
+  recycle(Entry &&entry, uint64_t used_bytes) {
+    if (entry.mapped_memory && used_bytes > 0) {
+      std::memset(entry.mapped_memory, 0, used_bytes < entry.capacity ? used_bytes : entry.capacity);
+    }
+    std::vector<Entry> dropped;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (!open_ || entry.capacity == 0 || entry.capacity > kMaxPooledBytes) {
+        dropped.push_back(std::move(entry));
+      } else {
+        total_bytes_ += entry.capacity;
+        entries_.push_back(std::move(entry));
+        while (entries_.size() > kMaxPooledCount || total_bytes_ > kMaxPooledBytes) {
+          total_bytes_ -= entries_.front().capacity;
+          dropped.push_back(std::move(entries_.front()));
+          entries_.erase(entries_.begin());
+        }
+      }
+    }
+    for (auto &e : dropped)
+      destroyEntry(e);
+  }
+
+  void
+  shutdown() {
+    std::vector<Entry> drained;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      open_ = false;
+      drained.swap(entries_);
+      total_bytes_ = 0;
+    }
+    for (auto &e : drained)
+      destroyEntry(e);
+  }
+
+private:
+  void
+  destroyEntry(Entry &e) {
+    e.buffer = nullptr;
+    if (e.placed_memory && free_placed_) {
+      free_placed_(e.placed_memory);
+      e.placed_memory = nullptr;
+    }
+    e.mapped_memory = nullptr;
+  }
+
+  std::atomic<uint32_t> refcount_ = {0u};
+  dxmt::mutex mutex_;
+  bool open_ = true;
+  uint64_t total_bytes_ = 0;
+  std::vector<Entry> entries_;
+  void (*free_placed_)(void *);
+};
+
+using VisibilityBufferPool = VisibilityBufferPoolT<WMT::Reference<WMT::Buffer>>;
+
 class VisibilityResultReadback {
 public:
   VisibilityResultReadback(
-      WMT::Device device, uint64_t seq_id, uint64_t num_results, std::vector<Rc<VisibilityResultQuery>> &queries
+      WMT::Device device, uint64_t seq_id, uint64_t num_results, std::vector<Rc<VisibilityResultQuery>> &queries,
+      Rc<VisibilityBufferPool> pool = {}
   ) :
       seq_id(seq_id),
       num_results(num_results),
-      queries(queries) {
+      queries(queries),
+      pool_(std::move(pool)) {
         visibility_result_heap_info.options = WMTResourceHazardTrackingModeUntracked;
         visibility_result_heap_info.memory.set(nullptr);
+        uint64_t needed = num_results * sizeof(uint64_t);
+        visibility_result_heap_info.length = needed;
+        if (num_results) {
+          VisibilityBufferPool::Entry recycled;
+          if (pool_.ptr() && pool_->acquire(needed, recycled)) {
+            visibility_result_heap = std::move(recycled.buffer);
+            visibility_result_heap_info.memory.set(recycled.mapped_memory);
+            placed_memory_ = recycled.placed_memory;
+            pooled_capacity_ = recycled.capacity;
+          } else {
+            uint64_t alloc_len = pool_.ptr() ? VisibilityBufferPool::bucketSize(needed) : needed;
+            visibility_result_heap_info.length = alloc_len;
 #ifdef __i386__
-        if (num_results)
-          visibility_result_heap_info.memory.set(wsi::aligned_malloc(num_results * sizeof(uint64_t), DXMT_PAGE_SIZE));
+            placed_memory_ = wsi::aligned_malloc(alloc_len, DXMT_PAGE_SIZE);
+            visibility_result_heap_info.memory.set(placed_memory_);
 #endif
-        visibility_result_heap_info.length = num_results * sizeof(uint64_t);
-        if (num_results)
-          visibility_result_heap = device.newBuffer(visibility_result_heap_info);
+            visibility_result_heap = device.newBuffer(visibility_result_heap_info);
+            pooled_capacity_ = alloc_len;
+          }
+        }
       }
   ~VisibilityResultReadback() {
     for (auto query : queries) {
       query->issue(seq_id, (uint64_t *)visibility_result_heap_info.memory.get(), num_results);
     }
+    if (pool_.ptr() && visibility_result_heap) {
+      VisibilityBufferPool::Entry entry;
+      entry.buffer = std::move(visibility_result_heap);
+      entry.mapped_memory = visibility_result_heap_info.memory.get();
+      entry.placed_memory = placed_memory_;
+      entry.capacity = pooled_capacity_;
+      placed_memory_ = nullptr;
+      pool_->recycle(std::move(entry), num_results * sizeof(uint64_t));
+    } else {
+      visibility_result_heap = nullptr;
 #ifdef __i386__
-    wsi::aligned_free(visibility_result_heap_info.memory.get());
+      if (placed_memory_)
+        wsi::aligned_free(placed_memory_);
 #endif
+    }
   }
 
   VisibilityResultReadback(const VisibilityResultReadback &) = delete;
@@ -202,6 +363,11 @@ public:
   std::vector<Rc<VisibilityResultQuery>> queries;
   WMTBufferInfo visibility_result_heap_info;
   WMT::Reference<WMT::Buffer> visibility_result_heap;
+
+private:
+  Rc<VisibilityBufferPool> pool_;
+  void *placed_memory_ = nullptr;
+  uint64_t pooled_capacity_ = 0;
 };
 
 /**

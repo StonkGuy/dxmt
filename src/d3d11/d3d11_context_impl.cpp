@@ -5541,16 +5541,16 @@ public:
       cpu_command_allocator({}) {};
 
   ~MTLD3D11CommandList() {
-    Reset();
+    Reset(false);
   }
 
   void Recycle() final {
-    Reset();
+    Reset(true);
     cmdlist_pool->RecycleCommandList(this);
   }
 
   void
-  Reset() {
+  Reset(bool keep_warm_blocks = false) {
     auto current_seq_id = m_parent->GetDXMTDevice().queue().CurrentSeqId();
 
     while (!used_dynamic_buffers.empty()) {
@@ -5570,8 +5570,13 @@ public:
     issued_event_query.clear();
     issued_timestamp_query.clear();
     list.reset();
-    staging_allocator.free_blocks(~0uLL);
-    cpu_command_allocator.free_blocks(~0uLL);
+    if (keep_warm_blocks) {
+      staging_allocator.reset_for_reuse();
+      cpu_command_allocator.reset_for_reuse();
+    } else {
+      staging_allocator.free_blocks(~0uLL);
+      cpu_command_allocator.free_blocks(~0uLL);
+    }
 
     promote_flush = false;
   };

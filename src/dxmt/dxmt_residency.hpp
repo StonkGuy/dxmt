@@ -19,6 +19,7 @@ and defer `commit()` until the next command buffer or batch threshold.
 class ResidencySetTracker {
 public:
   static constexpr uint32_t kMaxDeferredRemovals = 64;
+  static constexpr uint32_t kIdleFlushInterval = 64;
 
   ResidencySetTracker(WMT::Reference<WMT::ResidencySet> &&set) : set_(std::move(set)) {}
 
@@ -60,6 +61,31 @@ public:
     commitLocked();
   }
 
+  // Commit before command buffer submission: always commits if any new allocations
+  // are pending (required for GPU visibility) or removals reached the batch threshold.
+  void
+  commitBeforeCommandBuffer() {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (pending_add_.empty() && pending_removals_ < kMaxDeferredRemovals)
+      return;
+    commitLocked();
+  }
+
+  // Called when the command queue drains to idle: avoid committing on every single
+  // frame after a lone removal, while still reclaiming periodically.
+  void
+  commitOnIdle() {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (pending_add_.empty() && pending_removals_ == 0) {
+      idle_ticks_ = 0;
+      return;
+    }
+    if (!pending_add_.empty() || pending_removals_ >= kMaxDeferredRemovals ||
+        ++idle_ticks_ >= kIdleFlushInterval) {
+      commitLocked();
+    }
+  }
+
 private:
   void
   commitLocked() {
@@ -71,6 +97,7 @@ private:
     }
     set_.commit();
     pending_removals_ = 0;
+    idle_ticks_ = 0;
   }
 
   std::atomic<uint32_t> refcount_ = {0u};
@@ -78,6 +105,7 @@ private:
   WMT::Reference<WMT::ResidencySet> set_;
   std::vector<WMT::Allocation> pending_add_;
   uint32_t pending_removals_ = 0;
+  uint32_t idle_ticks_ = 0;
 };
 
 enum DXMT_RESOURCE_RESIDENCY : uint32_t {

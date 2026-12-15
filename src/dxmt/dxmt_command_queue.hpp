@@ -184,6 +184,7 @@ private:
   WMT::Device device;
   WMT::Reference<WMT::CommandQueue> commandQueue;
   Rc<ResidencySetTracker> residency_set;
+  Rc<VisibilityBufferPool> visibility_pool_;
 
   obj_handle_t shared_event_listener;
   dxmt::thread event_listener_thread;
@@ -325,6 +326,11 @@ public:
     auto [block, offset] =
         cpu_command_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
     return ptr_add(block.ptr, offset);
+  }
+
+  Rc<VisibilityBufferPool>
+  visibilityBufferPool() const {
+    return visibility_pool_;
   }
 
   void Retain(uint64_t seq, Allocation *allocation);

@@ -70,6 +70,14 @@ CommandQueue::CommandQueue(WMT::Device device) :
     }
   }
 
+  visibility_pool_ = new VisibilityBufferPool(
+#ifdef __i386__
+      [](void *p) { wsi::aligned_free(p); }
+#else
+      nullptr
+#endif
+  );
+
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
     auto &chunk = chunks[i];
     chunk.queue = this;
@@ -109,6 +117,10 @@ CommandQueue::~CommandQueue() {
     auto &chunk = chunks[i];
     chunk.reset();
   };
+  if (visibility_pool_.ptr())
+    visibility_pool_->shutdown();
+  if (residency_set.ptr())
+    residency_set->commit();
   event_listener_thread.join();
   TRACE("Destructed command queue");
 }
@@ -193,7 +205,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   }
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
   if (residency_set.ptr())
-    residency_set->commit();
+    residency_set->commitBeforeCommandBuffer();
   cmdbuf.commit();
 
   ready_for_commit.fetch_add(1, std::memory_order_release);
@@ -249,7 +261,7 @@ CommandQueue::WaitForFinishThread() {
     auto remaining = chunk_ongoing.fetch_sub(1, std::memory_order_release) - 1;
     chunk_ongoing.notify_one();
     if (remaining == 0 && residency_set.ptr())
-      residency_set->commit();
+      residency_set->commitOnIdle();
 
     staging_allocator.free_blocks(internal_seq);
     copy_temp_allocator.free_blocks(internal_seq);

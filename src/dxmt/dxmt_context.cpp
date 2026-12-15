@@ -974,7 +974,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   if (visibility_count || has_ending_visibility_query) {
     readbacks.visibility = std::make_unique<VisibilityResultReadback>(
-        device_, seqId, visibility_count, pending_queries_
+        device_, seqId, visibility_count, pending_queries_, queue_.visibilityBufferPool()
     );
   }
 

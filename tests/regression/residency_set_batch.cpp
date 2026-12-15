@@ -83,4 +83,18 @@ int main() {
   assert(commit_calls >= 4 && commit_calls <= 5);
   tracker.commit();
   assert(committed_set.size() == 2);
+
+  // Single removals on idle must not force a commit on every frame; commitBeforeCommandBuffer
+  // skips removal-only commits below threshold, while commitOnIdle flushes periodically.
+  unsigned c_before = commit_calls;
+  tracker.remove(WMT::Allocation(18));
+  tracker.commitBeforeCommandBuffer();
+  assert(commit_calls == c_before);
+  for (unsigned i = 0; i < dxmt::ResidencySetTracker::kIdleFlushInterval - 1; ++i) {
+    tracker.commitOnIdle();
+    assert(commit_calls == c_before);
+  }
+  tracker.commitOnIdle();
+  assert(commit_calls == c_before + 1);
+  assert(committed_set.size() == 1 && committed_set.contains(19));
 }

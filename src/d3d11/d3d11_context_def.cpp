@@ -56,6 +56,12 @@ DeferredContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
 }
 
 template <>
+bool
+DeferredContextBase::IsStagingBufferManaged() const noexcept {
+  return ctx_state.current_cmdlist->IsStagingBufferManaged();
+}
+
+template <>
 void DeferredContextBase::UseCopyDestination(Rc<StagingResource> &staging) {
   ctx_state.current_cmdlist->written_staging_resources.push_back(staging);
 }

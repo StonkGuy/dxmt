@@ -323,7 +323,7 @@ public:
   std::tuple<void *, WMT::Buffer, uint64_t>
   AllocateArgumentBuffer(uint64_t seq, size_t size) {
     auto [block, offset] = argbuf_allocator.allocate(seq, cpu_coherent.signaledValue(), size, 64);
-    return {ptr_add(block.mapped_address, offset), block.buffer, offset};
+    return {block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr, block.buffer, offset};
   }
 
   void *

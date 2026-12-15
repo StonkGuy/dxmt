@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -18,6 +19,13 @@ namespace dxmt {
  * turns steady-state transient allocations into local hits with zero round
  * trips.
  *
+ * Contents: MTLDevice newBuffer returns zero-filled storage and callers rely on
+ * that (buffers created without initial data, staging reads before any write,
+ * descriptor heaps), so a reused buffer is zero-filled on acquire. That is a
+ * local memset, which needs CPU-visible memory: only Shared buffers with a
+ * mapping are pooled (Managed would also need didModifyRange, Private has no
+ * mapping), everything else is released as before.
+ *
  * Lifetime safety: callers release a BufferAllocation only after its GPU work
  * has finished and Allocation::decRef has removed it from any residency set.
  * Evicted entries are dropped outside the pool lock.
@@ -27,6 +35,13 @@ public:
   static constexpr size_t kMaxEntries = 32;
   static constexpr size_t kMaxTotalBytes = 32 * 1024 * 1024;
   static constexpr size_t kMaxEntryBytes = 16 * 1024 * 1024;
+  /* MTLResourceStorageMode bits of MTLResourceOptions (WMTResourceStorageModeShared == 0) */
+  static constexpr uint64_t kStorageModeMask = 0xf0;
+
+  static bool
+  poolable(uint64_t options, const void *mapped) {
+    return mapped != nullptr && (options & kStorageModeMask) == 0;
+  }
 
   explicit BufferPool(
       bool enabled = true, size_t max_entries = kMaxEntries, size_t max_total_bytes = kMaxTotalBytes,
@@ -53,6 +68,7 @@ public:
         out_mapped = e.mapped_memory;
         total_bytes_ -= static_cast<size_t>(e.length);
         entries_.erase(entries_.begin() + (i - 1));
+        std::memset(out_mapped, 0, static_cast<size_t>(length));
         return true;
       }
     }
@@ -63,8 +79,8 @@ public:
   release(
       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped
   ) {
-    if (!enabled_ || !buf || length == 0 || length > max_entry_bytes_ || max_entries_ == 0 ||
-        length > max_total_bytes_)
+    if (!enabled_ || !buf || !poolable(options, mapped) || length == 0 || length > max_entry_bytes_ ||
+        max_entries_ == 0 || length > max_total_bytes_)
       return;
     std::vector<BufferRef> evicted;
     {

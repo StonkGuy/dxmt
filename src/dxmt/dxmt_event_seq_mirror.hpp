@@ -15,17 +15,16 @@ namespace dxmt {
  * of asking Metal, which is a round trip for every GetData when the driver is remoted (wmtr): Unity
  * polls its frame queries several times a frame.
  *
- * The copy never runs ahead of the event: a chunk whose command buffer failed may not have signalled,
- * so it does not advance the copy; the next chunk that completes does.
+ * The copy never runs ahead of the event: a chunk whose command buffer failed may or may not have
+ * signalled, so for that chunk the event itself is asked once (error path only). Otherwise a query
+ * issued in a failed chunk with no later work would stay pending forever.
  */
 class EventSeqMirror {
 public:
+  template <typename Event>
   void
-  chunkFinished(uint64_t chunk_event_id, bool failed) {
-    if (failed)
-      return;
-    if (chunk_event_id > value_.load(std::memory_order_relaxed))
-      value_.store(chunk_event_id, std::memory_order_release);
+  chunkFinished(uint64_t chunk_event_id, bool failed, Event &event) {
+    advance(failed ? event.signaledValue() : chunk_event_id);
   }
 
   uint64_t
@@ -34,6 +33,12 @@ public:
   }
 
 private:
+  void
+  advance(uint64_t value) {
+    if (value > value_.load(std::memory_order_relaxed))
+      value_.store(value, std::memory_order_release);
+  }
+
   /* written by the finishing thread only */
   std::atomic<uint64_t> value_ = 0;
 };

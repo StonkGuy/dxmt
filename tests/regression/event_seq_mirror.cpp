@@ -15,16 +15,18 @@ struct Logs {
   explicit operator bool() const { return false; }
   std::vector<int> elements() { return {}; }
 };
-// A command buffer that signals the event with its chunk's id when it completes, and not when it fails.
+// A command buffer that signals the event with its chunk's id when it completes; when it fails it signals
+// only if signal_on_error is set (Metal does not document which).
 struct FakeCommandBuffer {
   FakeEvent &event;
   uint64_t chunk_event_id;
   WMTCommandBufferStatus result;
+  bool signal_on_error = false;
   bool done = false;
   WMTCommandBufferStatus status() { return done ? result : WMTCommandBufferStatusScheduled; }
   void waitUntilCompleted() {
     done = true;
-    if (result == WMTCommandBufferStatusCompleted)
+    if (result == WMTCommandBufferStatusCompleted || signal_on_error)
       event.value = chunk_event_id;
   }
   Logs logs() { return {}; }
@@ -32,11 +34,11 @@ struct FakeCommandBuffer {
 
 // what CommandQueue::WaitForFinishThread does for one chunk
 static void finishChunk(dxmt::EventSeqMirror &mirror, FakeEvent &event, uint64_t chunk_event_id,
-                        WMTCommandBufferStatus result) {
-  FakeCommandBuffer cmdbuf{event, chunk_event_id, result};
+                        WMTCommandBufferStatus result, bool signal_on_error = false) {
+  FakeCommandBuffer cmdbuf{event, chunk_event_id, result, signal_on_error};
   bool failed = false;
   dxmt::FinishCommandBuffer(cmdbuf, false, [&](auto &) { failed = true; }, [](auto &) {});
-  mirror.chunkFinished(chunk_event_id, failed);
+  mirror.chunkFinished(chunk_event_id, failed, event);
 }
 
 int main() {
@@ -52,14 +54,21 @@ int main() {
   }
   assert(event.queries == 0);
 
-  // a failed command buffer may not have signalled: the copy must not run ahead of the event
+  // a failed command buffer may not have signalled: the copy must not run ahead of the event,
+  // and only the error path asks Metal
   finishChunk(mirror, event, 6, WMTCommandBufferStatusError);
   assert(event.value == 5 && mirror.signaledValue() == 5);
+  assert(event.queries == 1);
+  // a failed command buffer that did signal: a query issued in it must not stay pending
+  // when no later chunk follows
+  finishChunk(mirror, event, 7, WMTCommandBufferStatusError, true);
+  assert(event.value == 7 && mirror.signaledValue() == 7);
+  assert(event.queries == 2);
   // the next chunk that completes brings both forward
   finishChunk(mirror, event, 8, WMTCommandBufferStatusCompleted);
   assert(event.value == 8 && mirror.signaledValue() == 8);
 
   // never backwards
-  mirror.chunkFinished(3, false);
+  mirror.chunkFinished(3, false, event);
   assert(mirror.signaledValue() == 8);
 }

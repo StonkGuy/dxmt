@@ -124,12 +124,17 @@ TextureAllocation::TextureAllocation(
 void
 TextureAllocation::free(){
   cached_view_.clear();
-  obj_ = nullptr;
   if (buffer_ && device_ &&
       LinearTextureBufferPoolable(flags_, placed_buffer_, PoolLinearTextureBuffers())) {
+    obj_ = nullptr;
+    auto [residency_set, residency_object] = takeResidency();
     GlobalBufferPool().release(
-        device_.handle, buffer_length_, buffer_options_, std::move(buffer_), buffer_gpu_address_, mappedMemory
+        device_.handle, buffer_length_, buffer_options_, std::move(buffer_), buffer_gpu_address_, mappedMemory,
+        std::move(residency_set), residency_object
     );
+  } else {
+    releaseResidency();
+    obj_ = nullptr;
   }
 #ifdef __i386__
   if (placed_buffer_) {
@@ -261,19 +266,25 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address = 0;
     void *mapped = nullptr;
+    Rc<ResidencySetTracker> residency_set;
+    WMT::Allocation residency_object;
     bool poolable = LinearTextureBufferPoolable(flags, placed_buffer, PoolLinearTextureBuffers());
     if (!poolable ||
         !GlobalBufferPool().acquire(
-            device_.handle, buffer_info.length, buffer_info.options, buffer, gpu_address, mapped
+            device_.handle, buffer_info.length, buffer_info.options, buffer, gpu_address, mapped, residency_set,
+            residency_object
         )) {
       buffer = device_.newBuffer(buffer_info);
       gpu_address = buffer_info.gpu_address;
       mapped = buffer_info.memory.get_accessible_or_null();
     }
-    return new TextureAllocation(
+    auto *allocation = new TextureAllocation(
         this, device_, std::move(buffer), mapped, gpu_address, buffer_info.length, buffer_info.options,
         placed_buffer, info, bytes_per_row_, flags
     );
+    if (residency_set.ptr())
+      allocation->initResidency(std::move(residency_set), residency_object);
+    return allocation;
   }
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
   return new TextureAllocation(this, std::move(texture), info, flags);

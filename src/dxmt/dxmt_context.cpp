@@ -25,11 +25,30 @@
 #include "dxmt_occlusion_query.hpp"
 #include "dxmt_presenter.hpp"
 #include "dxmt_render_pass_opt.hpp"
+#include "util_env.hpp"
 #include "wsi_platform.hpp"
 #include <cstdint>
 #include <cfloat>
 
 namespace dxmt {
+
+namespace {
+
+bool
+ShouldEncodeLabels() {
+#ifdef DXMT_DEBUG
+  return true;
+#else
+  auto is_enabled = [](const char *name) {
+    auto val = env::getEnvVar(name);
+    return !val.empty() && val != "0";
+  };
+  return is_enabled("MTL_DEBUG_LAYER") || is_enabled("DXMT_DEBUG") || is_enabled("MTL_CAPTURE_ENABLED") ||
+         is_enabled("METAL_CAPTURE_ENABLED") || !env::getEnvVar("DXMT_CAPTURE_FRAME").empty();
+#endif
+}
+
+} // namespace
 
 ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib) :
     device_(device),
@@ -41,7 +60,8 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
     mv_scale_cmd(device, lib, *this),
     tile_barrier_cmd(device, lib, *this),
     timestamp_state_(device),
-    queue_(queue) {
+    queue_(queue),
+    encode_labels_(ShouldEncodeLabels()) {
   dummy_sampler_info_.support_argument_buffers = true;
   dummy_sampler_info_.border_color = WMTSamplerBorderColorTransparentBlack;
   dummy_sampler_info_.compare_function = WMTCompareFunctionNever;
@@ -68,6 +88,13 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   barrier_event_ = device_.newEvent();
   for (unsigned i = 0; i < kParityLane; i++) {
     fence_pool_[i] = device.newFence();
+  }
+  if (encode_labels_) {
+    label_clear_pass_ = WMT::MakeString("ClearPass", WMTUTF8StringEncoding);
+    label_resolve_pass_ = WMT::MakeString("ResolvePass", WMTUTF8StringEncoding);
+    label_begin_scaler_ = WMT::MakeString("BeginScaler", WMTUTF8StringEncoding);
+    label_end_scaler_ = WMT::MakeString("EndScaler", WMTUTF8StringEncoding);
+    label_sample_timestamp_ = WMT::MakeString("SampleTimestamp", WMTUTF8StringEncoding);
   }
 };
 
@@ -1021,6 +1048,64 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   readbacks.timestamp = timestamp_state_.flush(cmdbuf);
 
+  auto encode_render_fence_batch = [&](WMT::RenderCommandEncoder encoder, EncoderData *data) {
+    auto alloc = [&](size_t sz, size_t align) { return allocate_cpu_heap(sz, align); };
+    CommandListBatch<wmtcmd_render_nop, decltype(alloc)> batch(alloc);
+    data->fence_wait.forEach([&](auto id) {
+      auto &cmd = batch.append<wmtcmd_render_fence_op>();
+      cmd.type = WMTRenderCommandWaitForFence;
+      cmd.fence = fence_pool_[id];
+      cmd.stages = WMTRenderStageFragment;
+    });
+    data->fence_update.forEach([&](auto id) {
+      auto &cmd = batch.append<wmtcmd_render_fence_op>();
+      cmd.type = WMTRenderCommandUpdateFence;
+      cmd.fence = fence_pool_[id];
+      cmd.stages = WMTRenderStageFragment;
+    });
+    auto &end = batch.append<wmtcmd_render_nop>();
+    end.type = WMTRenderCommandEndEncoding;
+    encoder.encodeCommands(batch.head());
+  };
+
+  auto encode_scaler_begin = [&](EncoderData *data, WMT::Fence scaler_fence) {
+    auto encoder = cmdbuf.blitCommandEncoder();
+    if (encode_labels_)
+      encoder.setLabel(label_begin_scaler_);
+    auto alloc = [&](size_t sz, size_t align) { return allocate_cpu_heap(sz, align); };
+    CommandListBatch<wmtcmd_blit_nop, decltype(alloc)> batch(alloc);
+    data->fence_wait.forEach([&](auto id) {
+      auto &cmd = batch.append<wmtcmd_blit_fence_op>();
+      cmd.type = WMTBlitCommandWaitForFence;
+      cmd.fence = fence_pool_[id];
+    });
+    auto &uf = batch.append<wmtcmd_blit_fence_op>();
+    uf.type = WMTBlitCommandUpdateFence;
+    uf.fence = scaler_fence;
+    auto &end = batch.append<wmtcmd_blit_nop>();
+    end.type = WMTBlitCommandEndEncoding;
+    encoder.encodeCommands(batch.head());
+  };
+
+  auto encode_scaler_end = [&](EncoderData *data, WMT::Fence scaler_fence) {
+    auto encoder = cmdbuf.blitCommandEncoder();
+    if (encode_labels_)
+      encoder.setLabel(label_end_scaler_);
+    auto alloc = [&](size_t sz, size_t align) { return allocate_cpu_heap(sz, align); };
+    CommandListBatch<wmtcmd_blit_nop, decltype(alloc)> batch(alloc);
+    auto &wf = batch.append<wmtcmd_blit_fence_op>();
+    wf.type = WMTBlitCommandWaitForFence;
+    wf.fence = scaler_fence;
+    data->fence_update.forEach([&](auto id) {
+      auto &cmd = batch.append<wmtcmd_blit_fence_op>();
+      cmd.type = WMTBlitCommandUpdateFence;
+      cmd.fence = fence_pool_[id];
+    });
+    auto &end = batch.append<wmtcmd_blit_nop>();
+    end.type = WMTBlitCommandEndEncoding;
+    encoder.encodeCommands(batch.head());
+  };
+
   while (encoder_index) {
     auto current = encoders[encoder_count - encoder_index];
     switch (current->type) {
@@ -1183,6 +1268,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             [&](auto id) { append_render_fence(tail_batch, WMTRenderCommandUpdateFence, id, WMTRenderStageFragment); },
             [&](auto id) { append_render_fence(tail_batch, WMTRenderCommandUpdateFence, id, WMTRenderStagePreRaster); }
         );
+        auto &end = tail_batch.template append<wmtcmd_render_nop>();
+        end.type = WMTRenderCommandEndEncoding;
         encoder.encodeCommands(tail_batch.head());
       } else {
         batch.splice(data->cmd_head, data->cmd_tail);
@@ -1191,9 +1278,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             [&](auto id) { append_render_fence(batch, WMTRenderCommandUpdateFence, id, WMTRenderStageFragment); },
             [&](auto id) { append_render_fence(batch, WMTRenderCommandUpdateFence, id, WMTRenderStagePreRaster); }
         );
+        auto &end = batch.template append<wmtcmd_render_nop>();
+        end.type = WMTRenderCommandEndEncoding;
         encoder.encodeCommands(batch.head());
       }
-      encoder.endEncoding();
       data->~RenderEncoderData();
       break;
     }
@@ -1222,8 +1310,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         cmd.type = WMTComputeCommandUpdateFence;
         cmd.fence = fence_pool_[id];
       });
+      auto &end = batch.append<wmtcmd_compute_nop>();
+      end.type = WMTComputeCommandEndEncoding;
       encoder.encodeCommands(batch.head());
-      encoder.endEncoding();
       data->~ComputeEncoderData();
       break;
     }
@@ -1243,9 +1332,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         cmd.type = WMTBlitCommandUpdateFence;
         cmd.fence = fence_pool_[id];
       });
-      if (!batch.empty())
-        encoder.encodeCommands(batch.head());
-      encoder.endEncoding();
+      auto &end = batch.append<wmtcmd_blit_nop>();
+      end.type = WMTBlitCommandEndEncoding;
+      encoder.encodeCommands(batch.head());
       data->~BlitEncoderData();
       break;
     }
@@ -1298,24 +1387,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         }
         info.render_target_array_length = data->array_length;
         auto encoder = cmdbuf.renderCommandEncoder(info);
-        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
-        auto alloc = [&](size_t sz, size_t align) { return allocate_cpu_heap(sz, align); };
-        CommandListBatch<wmtcmd_render_nop, decltype(alloc)> batch(alloc);
-        data->fence_wait.forEach([&](auto id) {
-          auto &cmd = batch.append<wmtcmd_render_fence_op>();
-          cmd.type = WMTRenderCommandWaitForFence;
-          cmd.fence = fence_pool_[id];
-          cmd.stages = WMTRenderStageFragment;
-        });
-        data->fence_update.forEach([&](auto id) {
-          auto &cmd = batch.append<wmtcmd_render_fence_op>();
-          cmd.type = WMTRenderCommandUpdateFence;
-          cmd.fence = fence_pool_[id];
-          cmd.stages = WMTRenderStageFragment;
-        });
-        if (!batch.empty())
-          encoder.encodeCommands(batch.head());
-        encoder.endEncoding();
+        if (encode_labels_)
+          encoder.setLabel(label_clear_pass_);
+        encode_render_fence_batch(encoder, data);
       }
       data->~ClearEncoderData();
       break;
@@ -1331,45 +1405,18 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         info.colors[0].resolve_texture = data->dst.texture();
 
         auto encoder = cmdbuf.renderCommandEncoder(info);
-        encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
-        auto alloc = [&](size_t sz, size_t align) { return allocate_cpu_heap(sz, align); };
-        CommandListBatch<wmtcmd_render_nop, decltype(alloc)> batch(alloc);
-        data->fence_wait.forEach([&](auto id) {
-          auto &cmd = batch.append<wmtcmd_render_fence_op>();
-          cmd.type = WMTRenderCommandWaitForFence;
-          cmd.fence = fence_pool_[id];
-          cmd.stages = WMTRenderStageFragment;
-        });
-        data->fence_update.forEach([&](auto id) {
-          auto &cmd = batch.append<wmtcmd_render_fence_op>();
-          cmd.type = WMTRenderCommandUpdateFence;
-          cmd.fence = fence_pool_[id];
-          cmd.stages = WMTRenderStageFragment;
-        });
-        if (!batch.empty())
-          encoder.encodeCommands(batch.head());
-        encoder.endEncoding();
+        if (encode_labels_)
+          encoder.setLabel(label_resolve_pass_);
+        encode_render_fence_batch(encoder, data);
       }
       data->~ResolveEncoderData();
       break;
     }
     case EncoderType::SpatialUpscale: {
       auto data = static_cast<SpatialUpscaleData *>(current);
-
-      auto begin_scaler = cmdbuf.blitCommandEncoder();
-      begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
-      data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
-      begin_scaler.endEncoding();
-
+      encode_scaler_begin(data, data->scaler->fence());
       cmdbuf.encodeSpatialScale(data->scaler->scaler(), data->backbuffer, data->upscaled, data->scaler->fence());
-
-      auto end_scaler = cmdbuf.blitCommandEncoder();
-      end_scaler.waitForFence(data->scaler->fence());
-      end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
-      data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
-      end_scaler.endEncoding();
-
+      encode_scaler_end(data, data->scaler->fence());
       data->~SpatialUpscaleData();
       break;
     }
@@ -1387,23 +1434,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::TemporalUpscale: {
       auto data = static_cast<TemporalUpscaleData *>(current);
-
-      auto begin_scaler = cmdbuf.blitCommandEncoder();
-      begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
-      data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
-      begin_scaler.endEncoding();
-
+      encode_scaler_begin(data, data->scaler->fence());
       cmdbuf.encodeTemporalScale(
           data->scaler->scaler(), data->input, data->output, data->depth, data->motion_vector, data->exposure,
           data->scaler->fence(), data->props
       );
-
-      auto end_scaler = cmdbuf.blitCommandEncoder();
-      end_scaler.waitForFence(data->scaler->fence());
-      end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
-      data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
-      end_scaler.endEncoding();
+      encode_scaler_end(data, data->scaler->fence());
       data->~TemporalUpscaleData();
       break;
     }
@@ -1422,22 +1458,25 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         sample_buffer_info.start_of_encoder_sample_index = data->readback_index;
         sample_buffer_info.end_of_encoder_sample_index = ~0ull; /* MTLCounterDontSample */
         auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&sample_buffer_info, 1);
-        encoder.setLabel(WMT::String::string("SampleTimestamp", WMTUTF8StringEncoding));
+        if (encode_labels_)
+          encoder.setLabel(label_sample_timestamp_);
         {
           /**
           `sampleBufferAttachments` does not work when the blit encoder is empty, just do something
           FIXME: potential perf overhead? 
           */
-          struct wmtcmd_blit_fillbuffer fill;
-          fill.next.set(nullptr);
+          struct wmtcmd_blit_fillbuffer fill{};
+          struct wmtcmd_blit_nop end{};
+          fill.next.set(&end);
           fill.type = WMTBlitCommandFillBuffer;
           fill.buffer = dummy_cbuffer_;
           fill.offset = 0;
           fill.length = 4;
           fill.value = 0;
+          end.next.set(nullptr);
+          end.type = WMTBlitCommandEndEncoding;
           MTLBlitCommandEncoder_encodeCommands(encoder, (const struct wmtcmd_base *)&fill);
         }
-        encoder.endEncoding();
 
       } else {
         // Use timestamp from command buffer's `gpuEndTime`

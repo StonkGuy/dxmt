@@ -978,6 +978,13 @@ private:
   CommandQueue& queue_;
 
   ResidencySetTracker *residency_set_ = nullptr;
+
+  bool encode_labels_ = false;
+  WMT::Reference<WMT::String> label_clear_pass_;
+  WMT::Reference<WMT::String> label_resolve_pass_;
+  WMT::Reference<WMT::String> label_begin_scaler_;
+  WMT::Reference<WMT::String> label_end_scaler_;
+  WMT::Reference<WMT::String> label_sample_timestamp_;
 };
 
 template <>

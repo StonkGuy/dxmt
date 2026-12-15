@@ -786,6 +786,10 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
       [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
       break;
     }
+    case WMTBlitCommandEndEncoding: {
+      [encoder endEncoding];
+      break;
+    }
     }
 
     next = next->next.ptr;
@@ -892,6 +896,10 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
       struct wmtcmd_compute_executecommands *body = (struct wmtcmd_compute_executecommands *)next;
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                              withRange:NSMakeRange(body->location, body->length)];
+      break;
+    }
+    case WMTComputeCommandEndEncoding: {
+      [encoder endEncoding];
       break;
     }
     }
@@ -1279,6 +1287,10 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       struct wmtcmd_render_executecommands *body = (struct wmtcmd_render_executecommands *)next;
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                              withRange:NSMakeRange(body->location, body->length)];
+      break;
+    }
+    case WMTRenderCommandEndEncoding: {
+      [encoder endEncoding];
       break;
     }
     }

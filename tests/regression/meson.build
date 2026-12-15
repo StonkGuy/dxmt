@@ -48,9 +48,18 @@ test('context-state-dirty', executable('context-state-dirty', 'context_state_dir
 test('linear-texture-buffer-pool', executable('linear-texture-buffer-pool',
      'linear_texture_buffer_pool.cpp', '../../src/dxmt/dxmt_texture.cpp', '../../src/dxmt/dxmt_allocation.cpp',
      include_directories: [inc, include_directories('../../include')]))
+test('residency-pool-reuse', executable('residency-pool-reuse',
+     'residency_pool_reuse.cpp', '../../src/dxmt/dxmt_buffer.cpp', '../../src/dxmt/dxmt_texture.cpp',
+     '../../src/dxmt/dxmt_allocation.cpp',
+     include_directories: [inc, include_directories('../../include')],
+     cpp_args: ['-DDXMT_PAGE_SIZE=4096']))
 if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',
        dependencies: metal_dep, override_options: ['cpp_std=c++20']),
+       env: ['MTL_DEBUG_LAYER=1'])
+  test('encoder-end-encoding-metal', executable('encoder-end-encoding-metal', 'encoder_end_encoding_metal.mm',
+       include_directories: inc, dependencies: metal_dep, override_options: ['cpp_std=c++20']),
+       args: [meson.current_source_dir() / '../../src/winemetal/unix/winemetal_unix.c'],
        env: ['MTL_DEBUG_LAYER=1'])
 endif

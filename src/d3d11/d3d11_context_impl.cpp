@@ -1245,8 +1245,10 @@ public:
         /* MSDN excludes only IMMUTABLE and DYNAMIC destinations, so a STAGING
          * one is legal; order the write with the rest of the GPU timeline by
          * blitting it into the staging buffer, like a copy into staging */
-        auto [upload, upload_offset] = AllocateStagingBuffer(copy_len, 16);
-        upload.updateContents(upload_offset, pSrcData, copy_len);
+        auto [mapped, upload, upload_offset] = AllocateStagingBuffer(copy_len, 16);
+        WriteStagingData(
+            upload, upload_offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData, copy_len
+        );
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         UseCopyDestination(staging);
         EmitOP([upload, upload_offset, dst_ = std::move(staging), copy_offset,
@@ -1262,8 +1264,11 @@ public:
         });
         promote_flush = true;
       } else if (auto bindable = GetResourceCommon(pDstResource)) {
-        auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
-        staging_buffer.updateContents(offset, pSrcData, copy_len);
+        auto [mapped, staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
+        WriteStagingData(
+            staging_buffer, offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData,
+            copy_len
+        );
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
@@ -3372,7 +3377,7 @@ public:
 
   template <typename T> moveonly_list<T> AllocateCommandData(size_t n = 1);
 
-  std::tuple<WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
+  std::tuple<void *, WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
   void UseCopyDestination(Rc<StagingResource> &);
   void UseCopySource(Rc<StagingResource> &);
 
@@ -4309,22 +4314,13 @@ public:
 
     if (auto dst = GetTexture(cmd.pDst)) {
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
-      auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
-      if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
-        for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
-          auto dst_offset = offset + depthSlice * bytes_per_depth_slice;
-          const char *src = ((const char *)pSrcData) + depthSlice * SrcDepthPitch;
-          staging_buffer.updateContents(dst_offset, src, bytes_per_depth_slice);
-        }
-      } else {
-        for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
-          for (unsigned row = 0; row < cmd.EffectiveRows; row++) {
-            auto dst_offset = offset + row * cmd.EffectiveBytesPerRow + depthSlice * bytes_per_depth_slice;
-            const char *src = ((const char *)pSrcData) + row * SrcRowPitch + depthSlice * SrcDepthPitch;
-            staging_buffer.updateContents(dst_offset, src,  cmd.EffectiveBytesPerRow);
-          }
-        }
-      }
+      auto total_bytes = bytes_per_depth_slice * cmd.DstSize.depth;
+      auto [mapped, staging_buffer, offset] = AllocateStagingBuffer(total_bytes, 16);
+      WriteStagingData3D(
+          staging_buffer, offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData,
+          cmd.DstSize.depth, cmd.EffectiveRows, cmd.EffectiveBytesPerRow, bytes_per_depth_slice, SrcRowPitch,
+          SrcDepthPitch, cmd.EffectiveBytesPerRow, bytes_per_depth_slice, total_bytes
+      );
       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd),
             bytes_per_depth_slice](ArgumentEncodingContext &enc) {
@@ -4349,13 +4345,12 @@ public:
       const bool bc = cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC;
       const uint32_t dst_x = (bc ? cmd.DstOrigin.x >> 2 : cmd.DstOrigin.x) * cmd.DstFormat.BytesPerTexel;
       const uint32_t dst_y = bc ? cmd.DstOrigin.y >> 2 : cmd.DstOrigin.y;
-      auto [upload, upload_offset] = AllocateStagingBuffer(row_bytes * rows * depth, 16);
-      for (uint32_t z = 0; z < depth; z++)
-        for (uint32_t row = 0; row < rows; row++)
-          upload.updateContents(
-              upload_offset + (z * rows + row) * row_bytes,
-              (const char *)pSrcData + z * SrcDepthPitch + row * SrcRowPitch, row_bytes
-          );
+      auto total_bytes = row_bytes * rows * depth;
+      auto [mapped, upload, upload_offset] = AllocateStagingBuffer(total_bytes, 16);
+      WriteStagingData3D(
+          upload, upload_offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData, depth,
+          rows, row_bytes, row_bytes * rows, SrcRowPitch, SrcDepthPitch, row_bytes, row_bytes * rows, total_bytes
+      );
       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       UseCopyDestination(staging_dst);
       EmitOP([upload, upload_offset, dst_ = std::move(staging_dst), row_bytes, rows, depth, dst_x, dst_y,
@@ -5599,8 +5594,10 @@ public:
       ManagedDeviceChild(pDevice),
       context_flag(context_flag),
       cmdlist_pool(pPool),
-      staging_allocator({pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined |
-                                       WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged, false
+      staging_allocator({
+          pDevice->GetMTLDevice(),
+          StagingBufferResourceOptions(pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined),
+          kStagingBufferPlaced
       }),
       cpu_command_allocator({}) {};
 
@@ -5678,10 +5675,10 @@ public:
     return moveonly_list<T>((T *)allocate_cpu_heap(sizeof(T) * n, alignof(T)), n);
   }
 
-  std::tuple<WMT::Buffer, uint64_t>
+  std::tuple<void *, WMT::Buffer, uint64_t>
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(1, 0, size, alignment);
-    return {block.buffer, offset};
+    return {block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr, block.buffer, offset};
   }
 
   void *

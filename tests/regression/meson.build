@@ -48,6 +48,16 @@ test('context-state-dirty', executable('context-state-dirty', 'context_state_dir
 test('linear-texture-buffer-pool', executable('linear-texture-buffer-pool',
      'linear_texture_buffer_pool.cpp', '../../src/dxmt/dxmt_texture.cpp', '../../src/dxmt/dxmt_allocation.cpp',
      include_directories: [inc, include_directories('../../include')]))
+test('staging-shared-map', executable('staging-shared-map',
+     'staging_shared_map.cpp',
+     '../../src/dxmt/dxmt_resource_initializer.cpp',
+     '../../src/dxmt/dxmt_counter.cpp',
+     '../../src/dxmt/dxmt_buffer.cpp',
+     '../../src/dxmt/dxmt_texture.cpp',
+     '../../src/dxmt/dxmt_allocation.cpp',
+     include_directories: [inc, include_directories('../../include'), include_directories('../../src/airconv')],
+     cpp_args: ['-DDXMT_PAGE_SIZE=4096'],
+     dependencies: threads))
 if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',

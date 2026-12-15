@@ -55,3 +55,14 @@ DEFINE_COM_INTERFACE("ad6245d1-3a11-4dd6-87b7-7a58048b55d3", IMTLD3D11Exportable
      and is not renamed (render targets are never renamed). */
   virtual HRESULT STDMETHODCALLTYPE GetMetalTexture(UINT64 *pTexture, UINT64 *pSharedEvent, UINT64 *pSignalValue) = 0;
 };
+
+/* Export of a fence's Metal shared event to an out-of-process consumer (VR compositor). The handle is a
+   winemetal object handle (obj_handle_t) as seen by the unix side, i.e. an MTLSharedEvent id that the
+   winemetal unix implementation (or a remoting executor) can resolve. Not a D3D11 API. */
+DEFINE_COM_INTERFACE("fd549674-9002-4316-aa4e-4dcdab3ccc7b", IMTLD3D11ExportableFence)
+    : public IUnknown {
+  /* On success *pSharedEvent is the MTLSharedEvent backing this fence. The handle stays valid while the
+     fence lives; callers that submit it asynchronously (e.g. via WMTVRSubmit) must keep a reference to the
+     fence or rely on the receiver retaining the underlying event. */
+  virtual HRESULT STDMETHODCALLTYPE GetMetalSharedEvent(UINT64 *pSharedEvent) = 0;
+};

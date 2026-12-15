@@ -2154,6 +2154,8 @@ WINEMETAL_API void MTLTexture_getBytes(
 #define WMTVR_EYE_FLIP_Y 1u /* source rows are bottom-up */
 #define WMTVR_EYE_SRGB 2u   /* data is gamma encoded (sRGB view of a UNORM texture) */
 
+#define WMTVR_SUBMIT_SIGNAL_ONLY 1u /* signal signal_event[e] without presenting; no texture read/blit */
+
 struct WMTVREye {
   obj_handle_t texture; /* MTLTexture (IMTLD3D11ExportableTexture::GetMetalTexture) */
   uint32_t x, y, w, h;  /* sub-rect in texels; w == 0 means the whole texture */
@@ -2169,7 +2171,14 @@ struct WMTVRSubmitInfo {
   float fov[2][4];  /* per eye: left, right, up, down in radians (left/down negative) */
   obj_handle_t wait_event; /* MTLSharedEvent; the export waits until it reaches wait_value (0: no wait) */
   uint64_t wait_value;
+  obj_handle_t signal_event[2]; /* per-eye MTLSharedEvent signaled when host finishes reading eye[e].texture (0: none) */
+  uint64_t signal_value[2];
+  uint32_t flags; /* WMTVR_SUBMIT_* */
+  uint32_t reserved;
 };
+
+STATIC_ASSERT(sizeof(WMTVREye) == 32);
+STATIC_ASSERT(sizeof(WMTVRSubmitInfo) == 224);
 
 WINEMETAL_API uint32_t WMTVRSubmit(const struct WMTVRSubmitInfo *info);
 

@@ -384,9 +384,12 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
       DeferMultisamplePixelFormatView() &&
       ShouldDeferPixelFormatView({
           .sample_count = info.sample_count,
+          .pixel_format = info.pixel_format,
           .has_pixel_format_view_usage = bool(info.usage & WMTTextureUsagePixelFormatView),
           .typeless = bool(format_desc.Flag & MTL_DXGI_FORMAT_TYPELESS),
-          .depth_or_stencil = bool(format_desc.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)),
+          // R32_TYPELESS / R16_TYPELESS depth targets carry no depth flag in the format table
+          .depth_or_stencil = bool(format_desc.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)) ||
+                              bool(finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL),
           .default_usage = finalDesc.Usage == D3D11_USAGE_DEFAULT,
           .cpu_access = finalDesc.CPUAccessFlags != 0,
           .unordered_access = bool(finalDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS),

@@ -39,6 +39,7 @@ TextureViewNeedsPixelFormatView(WMTPixelFormat base, WMTPixelFormat view) {
 
 struct DeferPixelFormatViewQuery {
   unsigned sample_count;
+  WMTPixelFormat pixel_format;
   bool has_pixel_format_view_usage;
   bool typeless;
   bool depth_or_stencil;
@@ -49,12 +50,30 @@ struct DeferPixelFormatViewQuery {
 };
 
 /**
+ * Whether apps usually view a typeless texture in its base format (or the sRGB variant), so that deferring the
+ * pixel-format-view usage pays off. Typeless families whose base is an integer format (RGBA32, RGB10A2, RG16, R32,
+ * R8, ...) are viewed as UNORM/FLOAT and would always be promoted.
+ */
+inline bool
+PixelFormatViewedAsBase(WMTPixelFormat format) {
+  switch (format) {
+  case WMTPixelFormatRGBA16Float:
+  case WMTPixelFormatRGBA8Unorm:
+  case WMTPixelFormatBGRA8Unorm:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/**
  * Apple GPUs don't losslessly compress textures with pixel-format-view usage. Multisampled typeless colour targets
  * are created without it and promoted on the first view that needs it (Texture::deferPixelFormatView()).
  */
 inline bool
 ShouldDeferPixelFormatView(const DeferPixelFormatViewQuery &q) {
-  return q.sample_count > 1 && q.has_pixel_format_view_usage && q.typeless && !q.depth_or_stencil &&
+  return q.sample_count > 1 && PixelFormatViewedAsBase(q.pixel_format) && q.has_pixel_format_view_usage && q.typeless &&
+         !q.depth_or_stencil &&
          q.default_usage && !q.cpu_access && !q.unordered_access && !q.shared;
 }
 

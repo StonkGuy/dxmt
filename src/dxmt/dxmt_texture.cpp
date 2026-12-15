@@ -17,6 +17,7 @@
  */
 
 #include "dxmt_texture.hpp"
+#include "log/log.hpp"
 #include "dxmt_residency.hpp"
 #include "wsi_platform.hpp"
 #include <atomic>
@@ -54,6 +55,9 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
       )) {
     // Deferred pixel-format-view texture: this view only becomes valid on the promoted allocation, so don't create
     // an invalid Metal view on this one. Using it before promotion is a bug.
+    static std::atomic<bool> reported = false;
+    if (!reported.exchange(true))
+      ERR("TextureView: view format ", descriptor.format, " requested before pixel-format-view promotion");
     return;
   }
   auto parent = allocation->texture();

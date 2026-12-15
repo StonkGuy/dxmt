@@ -24,6 +24,7 @@ int main() {
   // Deferral: only multisampled typeless colour targets with default usage.
   DeferPixelFormatViewQuery q{
       .sample_count = 4,
+      .pixel_format = WMTPixelFormatRGBA16Float,
       .has_pixel_format_view_usage = true,
       .typeless = true,
       .depth_or_stencil = false,
@@ -39,6 +40,14 @@ int main() {
     return ShouldDeferPixelFormatView(c);
   };
   assert(!with([](auto &c) { c.sample_count = 1; }));
+  assert(with([](auto &c) { c.pixel_format = WMTPixelFormatRGBA8Unorm; }));
+  assert(with([](auto &c) { c.pixel_format = WMTPixelFormatBGRA8Unorm; }));
+  // integer-base typeless families are viewed as UNORM/FLOAT and would always be promoted
+  assert(!with([](auto &c) { c.pixel_format = WMTPixelFormatRGBA32Uint; }));
+  assert(!with([](auto &c) { c.pixel_format = WMTPixelFormatRGB10A2Uint; }));
+  assert(!with([](auto &c) { c.pixel_format = WMTPixelFormatR32Uint; }));
+  // depth formats are never deferred (R32_TYPELESS depth targets carry no depth flag; the caller also checks the bind)
+  assert(!with([](auto &c) { c.pixel_format = WMTPixelFormatDepth32Float; }));
   assert(!with([](auto &c) { c.has_pixel_format_view_usage = false; }));
   assert(!with([](auto &c) { c.typeless = false; }));
   assert(!with([](auto &c) { c.depth_or_stencil = true; }));

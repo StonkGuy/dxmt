@@ -854,7 +854,7 @@ public:
         }
         return ClearRenderTargetView(rtv, Color);
       }
-      PromotePixelFormatView(rtv->texture().ptr());
+      PromotePixelFormatView(rtv->texturePtr());
       InvalidateCurrentPass(true);
       EmitST([texture = rtv->texture(), view = rtv->viewId(), plane = rtv->description().DepthPlane](ArgumentEncodingContext &enc) {
         enc.clear_rt_cmd.begin(texture, view, plane);
@@ -1333,6 +1333,7 @@ public:
         return;
       if (!coversFullArea(rtv->description().Width, rtv->description().Height))
         return;
+      PromotePixelFormatView(tex.ptr());
       InvalidateCurrentPass(true);
       EmitOP([texture = std::move(tex), view = rtv->viewId()](ArgumentEncodingContext &enc) mutable {
         enc.discardTexture(forward_rc(texture), view, 1, false);
@@ -2937,7 +2938,7 @@ public:
           auto rtv = static_cast<D3D11RenderTargetView *>(ppRenderTargetViews[rtv_index]);
           if (BoundRTVs[rtv_index].ptr() == rtv)
             continue;
-          PromotePixelFormatView(rtv->texture().ptr());
+          PromotePixelFormatView(rtv->texturePtr());
           BoundRTVs[rtv_index] = rtv;
           should_invalidate_pass = true;
           OMResolveSRVHazard(rtv);
@@ -3685,7 +3686,7 @@ public:
             enc.bindBuffer<Stage>(slot, forward_rc(buffer), viewId, slice);
           });
         } else {
-          PromotePixelFormatView(pView->texture().ptr());
+          PromotePixelFormatView(pView->texturePtr());
           EmitST([=, texture = pView->texture(), viewId = pView->viewId()](ArgumentEncodingContext &enc) mutable {
             enc.bindTexture<Stage>(slot, forward_rc(texture), viewId);
           });
@@ -4493,7 +4494,7 @@ public:
 
   void
   ClearRenderTargetView(D3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4]) {
-    PromotePixelFormatView(pRenderTargetView->texture().ptr());
+    PromotePixelFormatView(pRenderTargetView->texturePtr());
     InvalidateCurrentPass();
     auto clear_color = WMTClearColor{ColorRGBA[0], ColorRGBA[1], ColorRGBA[2], ColorRGBA[3]};
     auto &props = pRenderTargetView->description();
@@ -4579,7 +4580,7 @@ public:
       uint32_t render_target_array = state_.OutputMerger.ArrayLength;
       for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
         if (auto &rtv = state_.OutputMerger.RTVs[i])
-          PromotePixelFormatView(rtv->texture().ptr());
+          PromotePixelFormatView(rtv->texturePtr());
       }
       auto rtvs = AllocateCommandData<RENDER_TARGET_STATE>(state_.OutputMerger.NumRTVs);
       for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
@@ -5178,7 +5179,7 @@ public:
             enc.bindBuffer<Stage>(slot, forward_rc(buffer), viewId, slice);
           });
         } else {
-          PromotePixelFormatView(pView->texture().ptr());
+          PromotePixelFormatView(pView->texturePtr());
           EmitST([=, texture = pView->texture(), viewId = pView->viewId()](ArgumentEncodingContext &enc) mutable {
             enc.bindTexture<Stage>(slot, forward_rc(texture), viewId);
           });
@@ -5244,7 +5245,7 @@ public:
   */
   void
   PromotePixelFormatView(Texture *texture) {
-    if (likely(!texture->pixelFormatViewPending()))
+    if (likely(!texture || !texture->pixelFormatViewPending()))
       return;
     std::erase_if(pixel_format_view_promotions_, [](const Rc<Texture> &t) { return !t->pixelFormatViewPending(); });
     for (auto &t : pixel_format_view_promotions_) {

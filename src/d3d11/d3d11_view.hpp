@@ -57,6 +57,10 @@ struct D3D11ShaderResourceView : ID3D11ShaderResourceView1 {
   texture() const {
     return texture_;
   };
+  Texture *
+  texturePtr() const {
+    return texture_;
+  };
   uint64_t
   viewId() const {
     return view_id_;
@@ -94,6 +98,10 @@ struct D3D11UnorderedAccessView : ID3D11UnorderedAccessView1 {
   };
   Rc<Texture>
   texture() const {
+    return texture_;
+  };
+  Texture *
+  texturePtr() const {
     return texture_;
   };
   uint64_t
@@ -137,6 +145,10 @@ struct D3D11RenderTargetView : ID3D11RenderTargetView1 {
   texture() const {
     return texture_;
   };
+  Texture *
+  texturePtr() const {
+    return texture_;
+  };
   uint64_t
   viewId() const {
     return view_id_;
@@ -170,6 +182,10 @@ struct D3D11DepthStencilView : ID3D11DepthStencilView {
   };
   Rc<Texture>
   texture() const {
+    return texture_;
+  };
+  Texture *
+  texturePtr() const {
     return texture_;
   };
   uint64_t

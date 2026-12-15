@@ -216,6 +216,8 @@ Presenter::encodeCommands(
   draw.vertex_count = 3;
   draw.base_instance = 0;
   draw.instance_count = 1;
+  wmtcmd_render_nop end{};
+  end.type = WMTRenderCommandEndEncoding;
 
   head.next.set(&tex0);
   tex0.next.set(&tex1);
@@ -223,11 +225,14 @@ Presenter::encodeCommands(
   bytes.next.set(&pso);
   pso.next.set(&vp);
   vp.next.set(&draw);
-  draw.next.set(nullptr);
+  draw.next.set(update_fences ? nullptr : &end);
+  end.next.set(nullptr);
   encoder.encodeCommands(&head);
 
-  update_fences(encoder);
-  encoder.endEncoding();
+  if (update_fences) {
+    update_fences(encoder);
+    encoder.endEncoding();
+  }
 
   return drawable;
 }

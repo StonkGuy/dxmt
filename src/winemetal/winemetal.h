@@ -891,6 +891,7 @@ enum WMTBlitCommandType : uint16_t {
   WMTBlitCommandCopyFromTextureToBufferWithBlitOption,
   WMTBlitCommandResetCommandsInBuffer,
   WMTBlitCommandCopyTexture,
+  WMTBlitCommandEndEncoding,
 };
 
 enum WMTBlitOption : uint16_t {
@@ -911,6 +912,13 @@ struct wmtcmd_blit_nop {
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
 };
+
+STATIC_ASSERT(sizeof(wmtcmd_base) == 16);
+STATIC_ASSERT(sizeof(wmtcmd_blit_nop) == 16);
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct wmtcmd_base) == 16, "wmtcmd_base size mismatch");
+_Static_assert(sizeof(struct wmtcmd_blit_nop) == 16, "wmtcmd_blit_nop size mismatch");
+#endif
 
 struct wmtcmd_blit_copy_from_buffer_to_buffer {
   enum WMTBlitCommandType type;
@@ -1069,6 +1077,7 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandUpdateFence,
   WMTComputeCommandMemoryBarrier,
   WMTComputeCommandExecuteCommandsInBuffer,
+  WMTComputeCommandEndEncoding,
 };
 
 struct wmtcmd_compute_nop {
@@ -1076,6 +1085,11 @@ struct wmtcmd_compute_nop {
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
 };
+
+STATIC_ASSERT(sizeof(wmtcmd_compute_nop) == 16);
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct wmtcmd_compute_nop) == 16, "wmtcmd_compute_nop size mismatch");
+#endif
 
 struct wmtcmd_compute_dispatch {
   enum WMTComputeCommandType type;
@@ -1229,6 +1243,7 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetBlendFactor,
   WMTRenderCommandSetStencilRef,
   WMTRenderCommandSetDepthStencilState,
+  WMTRenderCommandEndEncoding,
 };
 
 struct wmtcmd_render_nop {
@@ -1236,6 +1251,11 @@ struct wmtcmd_render_nop {
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
 };
+
+STATIC_ASSERT(sizeof(wmtcmd_render_nop) == 16);
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct wmtcmd_render_nop) == 16, "wmtcmd_render_nop size mismatch");
+#endif
 
 enum WMTRenderStages : uint8_t {
   WMTRenderStageVertex = 1,

@@ -66,7 +66,8 @@ public:
   PresentState synchronizeLayerProperties();
 
   WMT::MetalDrawable encodeCommands(
-      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
+      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
+      DXMTPresentMetadata metadata,
       std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
       std::function<void(WMT::RenderCommandEncoder)> &&update_fences
   );

@@ -4,8 +4,11 @@
 #include "d3d11_resource.hpp"
 #include "d3d11_1.h"
 #include "util_math.hpp"
+#include "dxmt_linear_alignment.hpp"
 
 namespace dxmt {
+
+static LinearTextureAlignmentCache g_linear_texture_alignment;
 
 template <>
 HRESULT ExtractEntireResourceViewDescription<D3D11_BUFFER_DESC,
@@ -582,7 +585,7 @@ GetLinearTextureLayout(
   auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
   auto alignment = std::max(1u, metal_format.BytesPerTexel);
   if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
-    alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
+    alignment = g_linear_texture_alignment.get(metal, metal_format.PixelFormat);
   }
   auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
   BytesPerRow = aligned_bytes_per_row;
@@ -627,7 +630,7 @@ GetLinearTextureLayout(
   auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
   auto alignment = std::max(1u, metal_format.BytesPerTexel);
   if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
-    alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
+    alignment = g_linear_texture_alignment.get(metal, metal_format.PixelFormat);
   }
   auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
   BytesPerRow = aligned_bytes_per_row;
@@ -672,7 +675,7 @@ GetLinearTextureLayout(
   auto bytes_per_row_unaligned = metal_format.BytesPerTexel * w;
   auto alignment = std::max(1u, metal_format.BytesPerTexel);
   if (Aligned && !(metal_format.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
-    alignment = metal.minimumLinearTextureAlignmentForPixelFormat(metal_format.PixelFormat);
+    alignment = g_linear_texture_alignment.get(metal, metal_format.PixelFormat);
   }
   auto aligned_bytes_per_row = align(bytes_per_row_unaligned, alignment);
   BytesPerRow = aligned_bytes_per_row;

@@ -15,3 +15,10 @@ test('airconv-cache-version', executable('airconv-cache-version', 'airconv_cache
      include_directories: [inc, include_directories('../../src/airconv')]))
 test('scheduler-thread-limit', executable('scheduler-thread-limit', 'scheduler_thread_limit.cpp',
      include_directories: inc, dependencies: threads), timeout: 30)
+test('event-seq-mirror', executable('event-seq-mirror', 'event_seq_mirror.cpp',
+     include_directories: inc))
+test('linear-alignment-cache', executable('linear-alignment-cache', 'linear_alignment_cache.cpp',
+     include_directories: inc))
+test('present-blit', executable('present-blit', 'present_blit.cpp', include_directories: inc),
+     args: [meson.current_source_dir() / '../../src/dxmt/dxmt_presenter.cpp'])
+test('buffer-pool', executable('buffer-pool', 'buffer_pool.cpp', include_directories: inc))

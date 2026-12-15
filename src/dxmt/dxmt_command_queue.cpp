@@ -231,12 +231,15 @@ CommandQueue::WaitForFinishThread() {
     if (stopped.load())
       break;
     auto &chunk = chunks[internal_seq % kCommandChunkCount];
+    bool failed = false;
     FinishCommandBuffer(
         chunk.attached_cmdbuf, Logger::logLevel() <= LogLevel::Debug,
         [&](auto &cmdbuf) {
+          failed = true;
           ERR("Device error at frame ", chunk.frame_, ": ", cmdbuf.error().description().getUTF8String());
         },
         [&](auto &log) { ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String()); });
+    signaled_event_seq.chunkFinished(chunk.chunk_event_id, failed);
 
     if (chunk.signal_frame_latency_fence_ != ~0ull)
       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);

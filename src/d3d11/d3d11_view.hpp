@@ -61,6 +61,10 @@ struct D3D11ShaderResourceView : ID3D11ShaderResourceView1 {
   texturePtr() const {
     return texture_;
   };
+  D3D11ResourceCommon *
+  resourcePtr() const {
+    return resource_.ptr();
+  };
   uint64_t
   viewId() const {
     return view_id_;

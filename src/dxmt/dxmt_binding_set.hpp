@@ -108,8 +108,13 @@ public:
   }
 
   inline void
-  clear_dirty_mask(uint32_t mask) {
+  clear_dirty_mask(uint64_t mask) {
     dirty.clearMask(mask);
+  }
+
+  inline void
+  clear_dirty_mask(uint64_t hi, uint64_t lo) {
+    dirty.clearMask(hi, lo);
   }
 
   inline void

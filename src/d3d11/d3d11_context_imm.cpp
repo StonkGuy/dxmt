@@ -164,19 +164,13 @@ public:
       case D3D11_MAP_READ_WRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
-          state_.InputAssembler.VertexBuffers.set_dirty();
-        }
-        if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
-          for (auto &stage : state_.ShaderStages) {
-            stage.ConstantBuffers.set_dirty();
-          }
-        }
-        if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
-          for (auto &stage : state_.ShaderStages) {
-            stage.SRVs.set_dirty();
-          }
-        }
+        MarkResourceDirtyOnDiscard(
+            state_, GetResourceCommon(pResource),
+            (bind_flag & D3D11_BIND_VERTEX_BUFFER) != 0,
+            (bind_flag & D3D11_BIND_CONSTANT_BUFFER) != 0,
+            (bind_flag & D3D11_BIND_SHADER_RESOURCE) != 0,
+            optimize_state_updates_
+        );
 
         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
         pMappedResource->RowPitch = buffer_length;
@@ -202,9 +196,9 @@ public:
       case D3D11_MAP_WRITE_NO_OVERWRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        for (auto &stage : state_.ShaderStages) {
-          stage.SRVs.set_dirty();
-        }
+        MarkResourceDirtyOnDiscard(
+            state_, GetResourceCommon(pResource), false, false, true, optimize_state_updates_
+        );
 
         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
         pMappedResource->RowPitch = row_pitch;
@@ -223,9 +217,9 @@ public:
       case D3D11_MAP_READ_WRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        for (auto &stage : state_.ShaderStages) {
-          stage.SRVs.set_dirty();
-        }
+        MarkResourceDirtyOnDiscard(
+            state_, GetResourceCommon(pResource), false, false, true, optimize_state_updates_
+        );
 
         dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), false);
         EmitST([allocation = dynamic->immediateName(),
@@ -644,7 +638,7 @@ public:
   void
   Commit() override {
     promote_flush = false;
-    // promotions emitted so far are in the committed chunk; don't keep their textures alive
+    // promotions tracked here have already been emitted into this chunk before Commit(); drop refs before committing
     pixel_format_view_promotions_.clear();
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
     ctx_state.cmd_queue.CommitCurrentChunk();

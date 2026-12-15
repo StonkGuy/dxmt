@@ -730,10 +730,11 @@ public:
 
   /**
    * Gives a texture created with deferred pixel-format-view usage (see `Texture::deferPixelFormatView()`) an
-   * allocation that has the usage: copies the current allocation into a new one and renames. Must be encoded outside
-   * any encoder and before the first use of the view that needs it. No-op once promoted.
+   * allocation that has the usage: copies the current allocation into a new one (unless `skip_copy` is true because
+   * the caller is about to overwrite/discard the entire texture) and renames. Must be encoded outside any encoder and
+   * before the first use of the view that needs it. No-op once promoted.
    */
-  void promotePixelFormatView(Rc<Texture> &&texture);
+  void promotePixelFormatView(Rc<Texture> &&texture, bool skip_copy = false);
   void discardTexture(Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource);
   bool isTextureDiscarded(Rc<Texture> const &texture, uint64_t viewId, unsigned planeBit) const;
 

@@ -43,6 +43,15 @@ enum class TextureAllocationFlag : uint32_t {
   PixelFormatView = 8,
 };
 
+inline bool
+LinearTextureBufferPoolable(
+    Flags<TextureAllocationFlag> flags, bool placed_buffer, bool pool_enabled
+) {
+  return pool_enabled && !placed_buffer && !flags.test(TextureAllocationFlag::GpuManaged) &&
+         !flags.test(TextureAllocationFlag::AllocatedOnHeap) &&
+         !flags.test(TextureAllocationFlag::CpuInvisible);
+}
+
 
 
 struct TextureViewDescriptor {
@@ -170,8 +179,9 @@ public:
 
 private:
   TextureAllocation(
-      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
-      unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+      Texture *descriptor, WMT::Device device, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer,
+      uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, bool placed_buffer,
+      const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
   );
   TextureAllocation(
       Texture *descriptor, WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &textureDescriptor,
@@ -185,6 +195,11 @@ private:
 
   WMT::Reference<WMT::Texture> obj_;
   WMT::Reference<WMT::Buffer> buffer_;
+  WMT::Device device_;
+  uint64_t buffer_length_ = 0;
+  uint64_t buffer_options_ = 0;
+  uint64_t buffer_gpu_address_ = 0;
+  bool placed_buffer_ = false;
   uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
   WMTTextureUsage usage_;

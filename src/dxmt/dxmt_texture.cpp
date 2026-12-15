@@ -17,6 +17,8 @@
  */
 
 #include "dxmt_texture.hpp"
+#include "config/config.hpp"
+#include "dxmt_buffer_pool.hpp"
 #include "log/log.hpp"
 #include "dxmt_residency.hpp"
 #include "wsi_platform.hpp"
@@ -24,6 +26,16 @@
 #include <cassert>
 
 namespace dxmt {
+
+namespace {
+
+bool
+PoolLinearTextureBuffers() {
+  static const bool enabled = Config::getInstance().getOption<bool>("dxmt.poolLinearTextureBuffers", true);
+  return enabled;
+}
+
+} // namespace
 
 std::atomic_uint64_t global_texture_seq = {0};
 
@@ -69,12 +81,18 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
 }
 
 TextureAllocation::TextureAllocation(
-    Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
-    unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+    Texture *descriptor, WMT::Device device, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer,
+    uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, bool placed_buffer,
+    const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
 ) :
     descriptor(descriptor),
     mappedMemory(mapped_buffer),
     buffer_(std::move(buffer)),
+    device_(device),
+    buffer_length_(buffer_length),
+    buffer_options_(buffer_options),
+    buffer_gpu_address_(buffer_gpu_address),
+    placed_buffer_(placed_buffer),
     flags_(flags),
     usage_(info.usage) {
   auto info_copy = info;
@@ -105,8 +123,19 @@ TextureAllocation::TextureAllocation(
 
 void
 TextureAllocation::free(){
+  cached_view_.clear();
+  obj_ = nullptr;
+  if (buffer_ && device_ &&
+      LinearTextureBufferPoolable(flags_, placed_buffer_, PoolLinearTextureBuffers())) {
+    GlobalBufferPool().release(
+        device_.handle, buffer_length_, buffer_options_, std::move(buffer_), buffer_gpu_address_, mappedMemory
+    );
+  }
 #ifdef __i386__
-  wsi::aligned_free(mappedMemory);
+  if (placed_buffer_) {
+    buffer_ = nullptr;
+    wsi::aligned_free(mappedMemory);
+  }
 #endif
   delete this;
 };
@@ -224,11 +253,27 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
     buffer_info.length = bytes_per_image_;
     buffer_info.options = options;
     buffer_info.memory.set(nullptr);
+    bool placed_buffer = false;
 #ifdef __i386__
+    placed_buffer = true;
     buffer_info.memory.set(wsi::aligned_malloc(bytes_per_image_, DXMT_PAGE_SIZE));
 #endif
-    auto buffer = device_.newBuffer(buffer_info);
-    return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), info, bytes_per_row_, flags);
+    WMT::Reference<WMT::Buffer> buffer;
+    uint64_t gpu_address = 0;
+    void *mapped = nullptr;
+    bool poolable = LinearTextureBufferPoolable(flags, placed_buffer, PoolLinearTextureBuffers());
+    if (!poolable ||
+        !GlobalBufferPool().acquire(
+            device_.handle, buffer_info.length, buffer_info.options, buffer, gpu_address, mapped
+        )) {
+      buffer = device_.newBuffer(buffer_info);
+      gpu_address = buffer_info.gpu_address;
+      mapped = buffer_info.memory.get_accessible_or_null();
+    }
+    return new TextureAllocation(
+        this, device_, std::move(buffer), mapped, gpu_address, buffer_info.length, buffer_info.options,
+        placed_buffer, info, bytes_per_row_, flags
+    );
   }
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
   return new TextureAllocation(this, std::move(texture), info, flags);

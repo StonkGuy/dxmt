@@ -43,6 +43,11 @@ if not fs.is_file(meson.current_source_dir() / '../../include/native/directx/d3d
 endif
 test('exportable-fence', executable('exportable-fence', 'exportable_fence.cpp',
      include_directories: exportable_fence_inc))
+test('context-state-dirty', executable('context-state-dirty', 'context_state_dirty.cpp',
+     include_directories: inc))
+test('linear-texture-buffer-pool', executable('linear-texture-buffer-pool',
+     'linear_texture_buffer_pool.cpp', '../../src/dxmt/dxmt_texture.cpp', '../../src/dxmt/dxmt_allocation.cpp',
+     include_directories: [inc, include_directories('../../include')]))
 if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',

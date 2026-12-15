@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Metal.hpp"
+#include "thread.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -131,5 +133,7 @@ private:
   std::vector<Entry> entries_;
   size_t total_bytes_ = 0;
 };
+
+BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex> &GlobalBufferPool();
 
 } // namespace dxmt

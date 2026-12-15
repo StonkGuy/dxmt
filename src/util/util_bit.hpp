@@ -322,8 +322,15 @@ public:
       m_qwords[i] = 0;
   }
 
-  constexpr void clearMask(uint32_t mask) {
-    m_qwords[0] &= ~((uint64_t)mask);
+  constexpr void clearMask(uint64_t mask) {
+    m_qwords[0] &= ~mask;
+  }
+
+  constexpr void clearMask(uint64_t hi, uint64_t lo) {
+    m_qwords[0] &= ~lo;
+    if constexpr (Qwords > 1) {
+      m_qwords[1] &= ~hi;
+    }
   }
 
   constexpr bool any() const {

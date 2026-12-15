@@ -2179,6 +2179,10 @@ struct WMTVRSubmitInfo {
 
 STATIC_ASSERT(sizeof(WMTVREye) == 32);
 STATIC_ASSERT(sizeof(WMTVRSubmitInfo) == 224);
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct WMTVREye) == 32, "WMTVREye size mismatch");
+_Static_assert(sizeof(struct WMTVRSubmitInfo) == 224, "WMTVRSubmitInfo size mismatch");
+#endif
 
 WINEMETAL_API uint32_t WMTVRSubmit(const struct WMTVRSubmitInfo *info);
 

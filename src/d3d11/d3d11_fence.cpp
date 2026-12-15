@@ -1,16 +1,16 @@
 #include "d3d11_fence.hpp"
 #include "d3d11_device_child.hpp"
-#include "d3d11_interfaces.hpp"
+#include "d3d11_fence_export.hpp"
 #include "d3d11_resource.hpp"
 #include "util_win32_compat.h"
 
 namespace dxmt {
 
-class MTLD3D11FenceImpl
-    : public MTLD3D11DeviceChild<MTLD3D11Fence, IMTLD3D11ExportableFence> {
+class MTLD3D11FenceImpl final
+    : public MTLD3D11ExportableFenceMixin<MTLD3D11DeviceChild<MTLD3D11Fence, IMTLD3D11ExportableFence>> {
 public:
   MTLD3D11FenceImpl(MTLD3D11Device *pDevice, WMT::Reference<WMT::SharedEvent> event, D3DKMT_HANDLE handle) :
-      MTLD3D11DeviceChild<MTLD3D11Fence, IMTLD3D11ExportableFence>(pDevice) {
+      MTLD3D11ExportableFenceMixin(pDevice) {
     this->event = std::move(event);
     local_kmt = handle;
   };
@@ -21,41 +21,6 @@ public:
       destroy.hSyncObject = local_kmt;
       D3DKMTDestroySynchronizationObject(&destroy);
     }
-  };
-
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
-                                           void **ppvObject) final {
-    if (ppvObject == nullptr)
-      return E_POINTER;
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
-        riid == __uuidof(ID3D11Fence)) {
-      *ppvObject = ref_and_cast<ID3D11Fence>(this);
-      return S_OK;
-    }
-
-    if (riid == __uuidof(IMTLD3D11ExportableFence)) {
-      *ppvObject = ref_and_cast<IMTLD3D11ExportableFence>(this);
-      return S_OK;
-    }
-
-    if (logQueryInterfaceError(__uuidof(ID3D11Query), riid)) {
-      WARN("D3D11Fence: Unknown interface query ", str::format(riid));
-    }
-
-    return E_NOINTERFACE;
-  };
-
-  HRESULT STDMETHODCALLTYPE GetMetalSharedEvent(UINT64 *pSharedEvent) final {
-    if (!pSharedEvent)
-      return E_POINTER;
-    *pSharedEvent = 0;
-    if (!event)
-      return E_FAIL;
-    *pSharedEvent = event.handle;
-    return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
@@ -102,6 +67,14 @@ public:
     auto shared_event_listener = this->m_parent->GetDXMTDevice().queue().GetSharedEventListener();
     MTLSharedEvent_setWin32EventAtValue(event.handle, shared_event_listener, Event, Value);
     return S_OK;
+  };
+
+protected:
+  void
+  onUnknownInterface(REFIID riid) final {
+    if (logQueryInterfaceError(__uuidof(ID3D11Query), riid)) {
+      WARN("D3D11Fence: Unknown interface query ", str::format(riid));
+    }
   };
 };
 

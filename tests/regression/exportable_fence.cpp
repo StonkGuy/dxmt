@@ -1,9 +1,5 @@
-#include "../../src/d3d11/d3d11_interfaces.hpp"
-#include "Metal.hpp"
+#include "../../src/d3d11/d3d11_fence_export.hpp"
 #include "com/com_object.hpp"
-#include "com/com_pointer.hpp"
-#include "d3d11_3.h"
-#include "winemetal.h"
 #include "winemetal_thunks.h"
 
 #include <cassert>
@@ -50,30 +46,13 @@ struct TestFenceBase : public ID3D11Fence {
   WMT::Reference<WMT::SharedEvent> event;
 };
 
-class TestFenceImpl final : public dxmt::ComObject<TestFenceBase, IMTLD3D11ExportableFence> {
+class TestFenceImpl final
+    : public dxmt::MTLD3D11ExportableFenceMixin<dxmt::ComObject<TestFenceBase, IMTLD3D11ExportableFence>> {
 public:
+  unsigned unknown_queries = 0;
+
   explicit TestFenceImpl(WMT::Reference<WMT::SharedEvent> shared_event) {
     this->event = std::move(shared_event);
-  }
-
-  HRESULT STDMETHODCALLTYPE
-  QueryInterface(REFIID riid, void **ppvObject) final {
-    if (ppvObject == nullptr)
-      return E_POINTER;
-
-    *ppvObject = nullptr;
-
-    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) || riid == __uuidof(ID3D11Fence)) {
-      *ppvObject = dxmt::ref_and_cast<ID3D11Fence>(this);
-      return S_OK;
-    }
-
-    if (riid == __uuidof(IMTLD3D11ExportableFence)) {
-      *ppvObject = dxmt::ref_and_cast<IMTLD3D11ExportableFence>(this);
-      return S_OK;
-    }
-
-    return E_NOINTERFACE;
   }
 
   void STDMETHODCALLTYPE
@@ -114,15 +93,10 @@ public:
     return E_NOTIMPL;
   }
 
-  HRESULT STDMETHODCALLTYPE
-  GetMetalSharedEvent(UINT64 *pSharedEvent) final {
-    if (!pSharedEvent)
-      return E_POINTER;
-    *pSharedEvent = 0;
-    if (!event)
-      return E_FAIL;
-    *pSharedEvent = event.handle;
-    return S_OK;
+protected:
+  void
+  onUnknownInterface(REFIID) final {
+    ++unknown_queries;
   }
 };
 
@@ -210,22 +184,32 @@ void
 test_fence_com_and_guards() {
   constexpr obj_handle_t kEventHandle = 0x123456789abcdef0ULL;
 
-  // 1. Valid shared event: QI, COM identity across multiple inheritance, 64-bit handle export, null guards.
+  // 1. Valid shared event: exercise production MTLD3D11ExportableFenceMixin QueryInterface and GetMetalSharedEvent.
   {
-    dxmt::Com<ID3D11Fence> fence(static_cast<ID3D11Fence *>(new TestFenceImpl(make_shared_event(kEventHandle))));
+    auto *impl = new TestFenceImpl(make_shared_event(kEventHandle));
+    dxmt::Com<ID3D11Fence> fence(static_cast<ID3D11Fence *>(impl));
     assert(g_shared_event_refs.at(kEventHandle) == 1);
 
     assert(fence->QueryInterface(__uuidof(IMTLD3D11ExportableFence), nullptr) == E_POINTER);
+    assert(impl->unknown_queries == 0);
 
     void *sentinel = reinterpret_cast<void *>(0x1);
     assert(fence->QueryInterface(__uuidof(IMTLD3D11ExportableTexture), &sentinel) == E_NOINTERFACE);
     assert(sentinel == nullptr);
+    assert(impl->unknown_queries == 1);
 
     dxmt::Com<IMTLD3D11ExportableFence> exportable;
     assert(fence->QueryInterface(IID_PPV_ARGS(&exportable)) == S_OK);
     assert(exportable != nullptr);
     assert(static_cast<void *>(exportable.ptr()) != static_cast<void *>(fence.ptr()));
     assert(exportable->QueryInterface(__uuidof(IMTLD3D11ExportableFence), nullptr) == E_POINTER);
+
+    // Self-QI on IMTLD3D11ExportableFence with a non-null out-pointer.
+    dxmt::Com<IMTLD3D11ExportableFence> exp_from_exp;
+    assert(exportable->QueryInterface(__uuidof(IMTLD3D11ExportableFence), reinterpret_cast<void **>(&exp_from_exp)) ==
+           S_OK);
+    assert(exp_from_exp.ptr() == exportable.ptr());
+    exp_from_exp = nullptr;
 
     // COM identity invariant: IUnknown from both interfaces must resolve to the same pointer.
     dxmt::Com<IUnknown> unk_from_fence;
@@ -234,12 +218,23 @@ test_fence_com_and_guards() {
     assert(exportable->QueryInterface(IID_PPV_ARGS(&unk_from_exportable)) == S_OK);
     assert(unk_from_fence.ptr() == unk_from_exportable.ptr());
 
-    // Round-trip QI back to ID3D11Fence recovers the primary fence pointer.
+    // Cross-QI from IMTLD3D11ExportableFence to ID3D11DeviceChild and ID3D11Fence.
+    dxmt::Com<ID3D11DeviceChild> child_from_exportable;
+    assert(exportable->QueryInterface(__uuidof(ID3D11DeviceChild), reinterpret_cast<void **>(&child_from_exportable)) ==
+           S_OK);
+    assert(child_from_exportable.ptr() == static_cast<ID3D11DeviceChild *>(fence.ptr()));
     dxmt::Com<ID3D11Fence> roundtrip = exportable.as<ID3D11Fence>();
     assert(roundtrip.ptr() == fence.ptr());
+    child_from_exportable = nullptr;
     roundtrip = nullptr;
     unk_from_fence = nullptr;
     unk_from_exportable = nullptr;
+
+    // Unknown QI through the IMTLD3D11ExportableFence vtable.
+    sentinel = reinterpret_cast<void *>(0x1);
+    assert(exportable->QueryInterface(__uuidof(IMTLD3D11ExportableTexture), &sentinel) == E_NOINTERFACE);
+    assert(sentinel == nullptr);
+    assert(impl->unknown_queries == 2);
 
     assert(exportable->GetMetalSharedEvent(nullptr) == E_POINTER);
 

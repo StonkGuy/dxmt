@@ -56,6 +56,21 @@ int main() {
   assert(!with([](auto &c) { c.unordered_access = true; }));
   assert(!with([](auto &c) { c.shared = true; }));
 
+  // Clear-skip on deferred PFV: only allowed when the view covers mip 0..mipCount AND array 0..arrayLength.
+  static_assert(CanSkipCopyOnClearDeferredPFV(0, 1, 1, 0, 1, 1));
+  static_assert(CanSkipCopyOnClearDeferredPFV(0, 4, 4, 0, 6, 6));
+  static_assert(!CanSkipCopyOnClearDeferredPFV(0, 1, 4, 0, 1, 1));
+  static_assert(!CanSkipCopyOnClearDeferredPFV(1, 2, 4, 0, 1, 1));
+  static_assert(!CanSkipCopyOnClearDeferredPFV(0, 1, 1, 0, 1, 4));
+  static_assert(!CanSkipCopyOnClearDeferredPFV(0, 1, 1, 2, 3, 4));
+  static_assert(!CanSkipCopyOnClearDeferredPFV(0, 1, 1, 1, 3, 4));
+  static_assert(!CanSkipCopyOnClearDeferredPFV(0, 0, 0, 0, 0, 0));
+
+  assert(CanSkipCopyOnClearDeferredPFV(0, 1, 1, 0, 1, 1));
+  assert(CanSkipCopyOnClearDeferredPFV(0, 2, 2, 0, 4, 4));
+  assert(!CanSkipCopyOnClearDeferredPFV(0, 1, 2, 0, 4, 4));
+  assert(!CanSkipCopyOnClearDeferredPFV(0, 2, 2, 0, 2, 4));
+
   std::puts("pixel-format-view-defer: ok");
   return 0;
 }

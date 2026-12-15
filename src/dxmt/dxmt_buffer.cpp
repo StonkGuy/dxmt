@@ -38,15 +38,15 @@ BufferPoolEnabled() {
   return !env || std::strcmp(env, "0") != 0;
 }
 
-/* Immortal singleton: BufferAllocation::free() can run during process teardown
+} // namespace
+
+/* Immortal singleton: BufferAllocation::free() and TextureAllocation::free() can run during process teardown
  * after winemetal has shut down, so never destroy pooled Metal buffers at exit. */
 BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex> &
 GlobalBufferPool() {
   static auto *pool = new BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex>(BufferPoolEnabled());
   return *pool;
 }
-
-} // namespace
 
 std::atomic_uint64_t global_buffer_seq = {0};
 

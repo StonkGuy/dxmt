@@ -532,7 +532,7 @@ ArgumentEncodingContext::resolveTexture(
 };
 
 void
-ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture) {
+ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip_copy) {
   assert(!encoder_current);
   if (!texture->pixelFormatViewPending())
     return;
@@ -545,6 +545,12 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture) {
   flags.clr(TextureAllocationFlag::AllocatedOnHeap);
   flags.set(TextureAllocationFlag::PixelFormatView);
   auto new_allocation = texture->allocate(flags);
+
+  if (skip_copy) {
+    texture->rename(std::move(new_allocation));
+    texture->markPixelFormatViewPromoted();
+    return;
+  }
 
   startBlitPass();
   retainAllocation(old_allocation);

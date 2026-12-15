@@ -21,8 +21,10 @@
  */
 
 #include "Metal.hpp"
+#include "config/config.hpp"
 #include "d3d11_annotation.hpp"
 #include "d3d11_context.hpp"
+#include "d3d11_context_dirty.hpp"
 #include "d3d11_device_child.hpp"
 #include "d3d11_enumerable.hpp"
 #include "d3d11_interfaces.hpp"
@@ -1333,7 +1335,7 @@ public:
         return;
       if (!coversFullArea(rtv->description().Width, rtv->description().Height))
         return;
-      PromotePixelFormatView(tex.ptr());
+      PromotePixelFormatView(tex.ptr(), CanSkipCopyForRTV(rtv));
       InvalidateCurrentPass(true);
       EmitOP([texture = std::move(tex), view = rtv->viewId()](ArgumentEncodingContext &enc) mutable {
         enc.discardTexture(forward_rc(texture), view, 1, false);
@@ -2006,11 +2008,14 @@ public:
   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    Com<IMTLD3D11InputLayout> target;
     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
-      state_.InputAssembler.InputLayout = std::move(expected);
-    } else {
-      state_.InputAssembler.InputLayout = nullptr;
+      target = std::move(expected);
     }
+    if (ShouldSkipInputLayoutUpdate(state_.InputAssembler.InputLayout.ptr(), target.ptr(), optimize_state_updates_)) {
+      return;
+    }
+    state_.InputAssembler.InputLayout = std::move(target);
     InvalidateRenderPipeline();
   }
   void
@@ -2052,14 +2057,18 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     auto pBuffer = GetResourceCommon(pIndexBuffer);
-    if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && ValidateIAHazard(pBuffer)) {
-      state_.InputAssembler.IndexBuffer = pBuffer;
-      EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
-        enc.bindIndexBuffer(forward_rc(buffer));
-      });
-    } else {
-      state_.InputAssembler.IndexBuffer = nullptr;
-      EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
+    D3D11ResourceCommon *target_ib =
+        (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && ValidateIAHazard(pBuffer)) ? pBuffer : nullptr;
+    if (ShouldEmitIndexBufferUpdate(state_.InputAssembler.IndexBuffer.ptr(), target_ib, optimize_state_updates_)) {
+      if (target_ib) {
+        state_.InputAssembler.IndexBuffer = target_ib;
+        EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
+          enc.bindIndexBuffer(forward_rc(buffer));
+        });
+      } else {
+        state_.InputAssembler.IndexBuffer = nullptr;
+        EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
+      }
     }
     state_.InputAssembler.IndexBufferFormat = Format;
     state_.InputAssembler.IndexBufferOffset = Offset;
@@ -3072,13 +3081,8 @@ public:
         should_invalidate_pipeline = true;
       }
     }
-    if (BlendFactor) {
-      memcpy(state_.OutputMerger.BlendFactor, BlendFactor, sizeof(float[4]));
-    } else {
-      state_.OutputMerger.BlendFactor[0] = 1.0f;
-      state_.OutputMerger.BlendFactor[1] = 1.0f;
-      state_.OutputMerger.BlendFactor[2] = 1.0f;
-      state_.OutputMerger.BlendFactor[3] = 1.0f;
+    if (UpdateBlendFactor(state_.OutputMerger.BlendFactor, BlendFactor, optimize_state_updates_)) {
+      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
     }
     if (state_.OutputMerger.SampleMask != SampleMask) {
       state_.OutputMerger.SampleMask = SampleMask;
@@ -3087,7 +3091,6 @@ public:
     if (should_invalidate_pipeline) {
       InvalidateRenderPipeline();
     }
-    dirty_state.set(DirtyState::BlendFactorAndStencilRef);
   }
   void
   STDMETHODCALLTYPE
@@ -3114,13 +3117,22 @@ public:
   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    IMTLD3D11DepthStencilState *target = nullptr;
     if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
-      state_.OutputMerger.DepthStencilState = expected.ptr();
-    } else {
-      state_.OutputMerger.DepthStencilState = nullptr;
+      target = expected.ptr();
     }
-    state_.OutputMerger.StencilRef = StencilRef;
-    dirty_state.set(DirtyState::DepthStencilState);
+    switch (UpdateDepthStencilState(
+        state_.OutputMerger.DepthStencilState, state_.OutputMerger.StencilRef, target, StencilRef,
+        optimize_state_updates_)) {
+    case DepthStencilDirtyAction::None:
+      break;
+    case DepthStencilDirtyAction::DepthStencilState:
+      dirty_state.set(DirtyState::DepthStencilState);
+      break;
+    case DepthStencilDirtyAction::StencilRefOnly:
+      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
+      break;
+    }
   }
 
   void
@@ -3403,7 +3415,7 @@ public:
       EmitST([=, cb = managed_shader->constant_buffers_info()](ArgumentEncodingContext &enc) {
         enc.encodeConstantBuffers<stage, kind>(reflection, cb, offset);
       });
-      ShaderStage.ConstantBuffers.clear_dirty();
+      ShaderStage.ConstantBuffers.clear_dirty_mask(reflection->ConstantBufferSlotMask);
     }
 
     if (reflection->NumArguments && (dirty_sampler || dirty_srv || uav_bound)) {
@@ -3412,10 +3424,10 @@ public:
       EmitST([=, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
         enc.encodeShaderResources<stage, kind>(reflection, arg, offset);
       });
-      ShaderStage.Samplers.clear_dirty();
-      ShaderStage.SRVs.clear_dirty();
+      ShaderStage.Samplers.clear_dirty_mask(reflection->SamplerSlotMask);
+      ShaderStage.SRVs.clear_dirty_mask(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
       if (stage == PipelineStage::Pixel || stage == PipelineStage::Compute) {
-        UAVBindingSet.clear_dirty();
+        UAVBindingSet.clear_dirty_mask(reflection->UAVSlotMask);
       }
     }
   }
@@ -3825,18 +3837,14 @@ public:
         bool replaced = false;
         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
         if (!replaced) {
-          if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
-            VertexBuffers.set_dirty(slot);
-            entry.Stride = pStrides[slot - StartSlot];
+          if (UpdateVertexBufferBindingOffset(
+                  VertexBuffers, slot, entry, pStrides ? &pStrides[slot - StartSlot] : nullptr,
+                  pOffsets ? &pOffsets[slot - StartSlot] : nullptr, optimize_state_updates_)) {
+            EmitST([=, offset = entry.Offset,
+                  stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
+              enc.bindVertexBufferOffset(slot, offset, stride);
+            });
           }
-          if (pOffsets && pOffsets[slot - StartSlot] != entry.Offset) {
-            VertexBuffers.set_dirty(slot);
-            entry.Offset = pOffsets[slot - StartSlot];
-          }
-          EmitST([=, offset = entry.Offset,
-                stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
-            enc.bindVertexBufferOffset(slot, offset, stride);
-          });
           continue;
         }
         if (pStrides) {
@@ -4494,7 +4502,7 @@ public:
 
   void
   ClearRenderTargetView(D3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4]) {
-    PromotePixelFormatView(pRenderTargetView->texturePtr());
+    PromotePixelFormatView(pRenderTargetView->texturePtr(), CanSkipCopyForRTV(pRenderTargetView));
     InvalidateCurrentPass();
     auto clear_color = WMTClearColor{ColorRGBA[0], ColorRGBA[1], ColorRGBA[2], ColorRGBA[3]};
     auto &props = pRenderTargetView->description();
@@ -4630,15 +4638,16 @@ public:
         uav_only = true;
       }
 
-      auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
-      allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
+      auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
+      allocated_encoder_argbuf_size[0] = 0;
+      allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.data();
 
       EmitST([rtvs = std::move(rtvs), dsv = std::move(dsv_info), effective_render_target, uav_only,
             render_target_height, render_target_width, sample_count,
             render_target_array, encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](ArgumentEncodingContext &ctx) {
         auto pool = WMT::MakeAutoreleasePool();
         uint32_t dsv_planar_flags = DepthStencilPlanarFlags(dsv.PixelFormat);
-        auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.get());
+        auto& info = *ctx.startRenderPass(dsv_planar_flags, dsv.ReadOnlyFlags, rtvs.size(), *encoder_argbuf_size.data());
 
         for (auto &rtv : rtvs.span()) {
           if (rtv.PixelFormat == WMTPixelFormatInvalid) {
@@ -4726,12 +4735,13 @@ public:
     state_.ShaderStages[PipelineStage::Compute].SRVs.set_dirty();
     state_.ComputeStageUAV.UAVs.set_dirty();
 
-    auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
-    allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
+    auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
+    allocated_encoder_argbuf_size[0] = 0;
+    allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.data();
 
     EmitST([encoder_argbuf_size = std::move(allocated_encoder_argbuf_size)](
                ArgumentEncodingContext &enc) {
-      enc.startComputePass(*encoder_argbuf_size.get());
+      enc.startComputePass(*encoder_argbuf_size.data());
     });
 
     cmdbuf_state = CommandBufferState::ComputeEncoderActive;
@@ -5239,12 +5249,26 @@ public:
     }
   }
 
+  bool
+  CanSkipCopyForRTV(D3D11RenderTargetView *rtv) const {
+    if (!skip_copy_on_clear_deferred_pfv_ || !rtv)
+      return false;
+    auto *texture = rtv->texturePtr();
+    if (!texture || texture->textureType() == WMTTextureType3D)
+      return false;
+    TextureViewKey key(rtv->viewId());
+    return CanSkipCopyOnClearDeferredPFV(
+        key.mip_start, key.mip_end, texture->miplevelCount(),
+        key.array_start, key.array_end, texture->arrayLength()
+    );
+  }
+
   /**
   Emits `ArgumentEncodingContext::promotePixelFormatView` once per command stream for a texture whose deferred
   pixel-format-view usage became necessary (see `Texture::deferPixelFormatView()`), before any use of the view.
   */
   void
-  PromotePixelFormatView(Texture *texture) {
+  PromotePixelFormatView(Texture *texture, bool skip_copy = false) {
     if (likely(!texture || !texture->pixelFormatViewPending()))
       return;
     std::erase_if(pixel_format_view_promotions_, [](const Rc<Texture> &t) { return !t->pixelFormatViewPending(); });
@@ -5252,10 +5276,10 @@ public:
       if (t.ptr() == texture)
         return;
     }
-    pixel_format_view_promotions_.push_back(texture);
     InvalidateCurrentPass();
-    EmitOP([texture = Rc<Texture>(texture)](ArgumentEncodingContext &enc) mutable {
-      enc.promotePixelFormatView(std::move(texture));
+    pixel_format_view_promotions_.push_back(texture);
+    EmitOP([texture = Rc<Texture>(texture), skip_copy](ArgumentEncodingContext &enc) mutable {
+      enc.promotePixelFormatView(std::move(texture), skip_copy);
     });
   }
 
@@ -5301,6 +5325,8 @@ protected:
   D3D11UserDefinedAnnotation annotation_;
   MTLD3D11ContextExt<ContextInternalState> ext_;
   uint64_t max_object_threadgroups_;
+  bool optimize_state_updates_;
+  bool skip_copy_on_clear_deferred_pfv_;
 
 public:
   MTLD3D11DeviceContextImplBase(MTLD3D11Device *pDevice, ContextInternalState &ctx_state, ContextInternalState::device_mutex_t &mutex) :
@@ -5322,6 +5348,8 @@ public:
     default_depth_stencil_state->Release();
 
     max_object_threadgroups_ = m_parent->GetDXMTDevice().maxObjectThreadgroups();
+    optimize_state_updates_ = Config::getInstance().getOption<bool>("d3d11.optimizeStateUpdates", true);
+    skip_copy_on_clear_deferred_pfv_ = Config::getInstance().getOption<bool>("d3d11.skipCopyOnClearDeferredPFV", true);
   }
 };
 

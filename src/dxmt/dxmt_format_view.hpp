@@ -1,6 +1,7 @@
 #pragma once
 
 #include "winemetal.h"
+#include <cstdint>
 
 namespace dxmt {
 
@@ -75,6 +76,21 @@ ShouldDeferPixelFormatView(const DeferPixelFormatViewQuery &q) {
   return q.sample_count > 1 && PixelFormatViewedAsBase(q.pixel_format) && q.has_pixel_format_view_usage && q.typeless &&
          !q.depth_or_stencil &&
          q.default_usage && !q.cpu_access && !q.unordered_access && !q.shared;
+}
+
+/**
+ * Whether a full-subresource clear or discard on a view of a deferred-PFV texture covers all mip levels and array
+ * slices, so promoting the texture can skip copying the old allocation's contents. Partial mip/slice views must
+ * still copy to preserve untouched subresources.
+ */
+constexpr bool
+CanSkipCopyOnClearDeferredPFV(
+    uint32_t mip_start, uint32_t mip_end, uint32_t total_mip_count,
+    uint32_t array_start, uint32_t array_end, uint32_t total_array_length
+) {
+  return total_mip_count > 0 && total_array_length > 0 &&
+         mip_start == 0 && mip_end == total_mip_count &&
+         array_start == 0 && array_end == total_array_length;
 }
 
 } // namespace dxmt

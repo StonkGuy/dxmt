@@ -49,9 +49,15 @@ ImmediateContextBase::AllocateCommandData(size_t n) {
 }
 
 template <>
-std::tuple<WMT::Buffer, uint64_t>
+std::tuple<void *, WMT::Buffer, uint64_t>
 ImmediateContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
   return ctx_state.cmd_queue.AllocateStagingBuffer(size, alignment);
+}
+
+template <>
+bool
+ImmediateContextBase::IsStagingBufferManaged() const noexcept {
+  return ctx_state.cmd_queue.IsStagingBufferManaged();
 }
 
 template <>

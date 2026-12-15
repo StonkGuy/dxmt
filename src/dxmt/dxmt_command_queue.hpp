@@ -297,10 +297,15 @@ public:
     cpu_coherent.wait(seq);
   };
 
-  std::tuple<WMT::Buffer, uint64_t>
+  std::tuple<void *, WMT::Buffer, uint64_t>
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
-    return {block.buffer, offset};
+    return {block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr, block.buffer, offset};
+  }
+
+  bool
+  IsStagingBufferManaged() const noexcept {
+    return staging_allocator.allocator().is_managed();
   }
 
   std::pair<WMT::Buffer, uint64_t>
@@ -318,7 +323,7 @@ public:
   std::tuple<void *, WMT::Buffer, uint64_t>
   AllocateArgumentBuffer(uint64_t seq, size_t size) {
     auto [block, offset] = argbuf_allocator.allocate(seq, cpu_coherent.signaledValue(), size, 64);
-    return {ptr_add(block.mapped_address, offset), block.buffer, offset};
+    return {block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr, block.buffer, offset};
   }
 
   void *

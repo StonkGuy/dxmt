@@ -47,6 +47,15 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
     gpuResourceID(0),
     allocation(allocation),
     key(descriptor, index, allocation->descriptor->miplevelCount()) {
+  if (unlikely(
+          allocation->descriptor->defersPixelFormatView() &&
+          !(allocation->usage() & WMTTextureUsagePixelFormatView) &&
+          TextureViewNeedsPixelFormatView(allocation->descriptor->pixelFormat(), descriptor.format)
+      )) {
+    // Deferred pixel-format-view texture: this view only becomes valid on the promoted allocation, so don't create
+    // an invalid Metal view on this one. Using it before promotion is a bug.
+    return;
+  }
   auto parent = allocation->texture();
   texture = parent.newTextureView(
       descriptor.format, descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
@@ -62,7 +71,8 @@ TextureAllocation::TextureAllocation(
     descriptor(descriptor),
     mappedMemory(mapped_buffer),
     buffer_(std::move(buffer)),
-    flags_(flags) {
+    flags_(flags),
+    usage_(info.usage) {
   auto info_copy = info;
   obj_ = buffer_.newTexture(info_copy, 0, bytes_per_row);
 
@@ -79,7 +89,8 @@ TextureAllocation::TextureAllocation(
 ) :
     descriptor(descriptor),
     obj_(std::move(texture)),
-    flags_(flags) {
+    flags_(flags),
+    usage_(textureDescriptor.usage) {
   mappedMemory = nullptr;
   gpuResourceID = textureDescriptor.gpu_resource_id;
   machPort = textureDescriptor.mach_port;
@@ -130,8 +141,21 @@ Texture::createView(TextureViewDescriptor const &descriptor) {
   }
   viewDescriptors_.push_back(descriptor);
   version_ = version_ + 1;
+  if (unlikely(defer_pixel_format_view_))
+    requirePixelFormatView(descriptor.format);
   return TextureViewKey(descriptor, i, info_.mipmap_level_count);
 }
+
+void
+Texture::requirePixelFormatView(WMTPixelFormat format) {
+  if (likely(!defer_pixel_format_view_))
+    return;
+  if (!TextureViewNeedsPixelFormatView(info_.pixel_format, format))
+    return;
+  uint8_t expected = kPixelFormatViewNone;
+  pixel_format_view_state_.compare_exchange_strong(expected, kPixelFormatViewPending, std::memory_order_acq_rel);
+}
+
 
 Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device) :
     info_(descriptor),
@@ -178,6 +202,9 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
   WMTTextureInfo info = info_; // copy
   info.mach_port = 0;
+  if (flags.test(TextureAllocationFlag::PixelFormatView)) {
+    info.usage = WMTTextureUsage(info.usage | WMTTextureUsagePixelFormatView);
+  }
   if (flags.test(TextureAllocationFlag::CpuWriteCombined)) {
     options |= WMTResourceOptionCPUCacheModeWriteCombined;
   }
@@ -216,6 +243,9 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t h
   }
   if (flags.test(TextureAllocationFlag::GpuManaged)) {
     options |= WMTResourceStorageModeManaged;
+  }
+  if (flags.test(TextureAllocationFlag::PixelFormatView)) {
+    info.usage = WMTTextureUsage(info.usage | WMTTextureUsagePixelFormatView);
   }
   info.options = options;
   flags.set(TextureAllocationFlag::AllocatedOnHeap);

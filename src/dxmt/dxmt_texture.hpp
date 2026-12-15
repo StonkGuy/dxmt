@@ -21,6 +21,7 @@
 #include "dxmt_deptrack.hpp"
 #include "dxmt_residency.hpp"
 #include "dxmt_allocation.hpp"
+#include "dxmt_format_view.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_flags.hpp"
@@ -39,7 +40,10 @@ enum class TextureAllocationFlag : uint32_t {
   Shared = 5,
   ShaderReadonly = 6,
   AllocatedOnHeap = 7,
+  PixelFormatView = 8,
 };
+
+
 
 struct TextureViewDescriptor {
   WMTPixelFormat format    : 24;
@@ -145,6 +149,11 @@ public:
     return flags_;
   }
 
+  WMTTextureUsage
+  usage() const {
+    return usage_;
+  }
+
   // a linear texture is created from a buffer, which is the actual allocation
   WMT::Allocation
   residencyObject() const {
@@ -178,6 +187,7 @@ private:
   WMT::Reference<WMT::Buffer> buffer_;
   uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
+  WMTTextureUsage usage_;
   small_vector<TextureViewRef, 4> cached_view_;
 };
 
@@ -295,6 +305,41 @@ public:
 
   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);
 
+  /**
+   * Deferred pixel-format-view usage. Apple GPUs do not losslessly compress textures created with
+   * WMTTextureUsagePixelFormatView, which costs a lot of bandwidth for multisampled render targets. A texture marked
+   * with `deferPixelFormatView()` is allocated without that usage; the first view that needs it marks the texture
+   * pending, and the context then emits `ArgumentEncodingContext::promotePixelFormatView()` (copy into a new
+   * allocation that has the usage, then rename) before the view can be used.
+   */
+  void
+  deferPixelFormatView() {
+    defer_pixel_format_view_ = true;
+  }
+
+  bool
+  defersPixelFormatView() const {
+    return defer_pixel_format_view_;
+  }
+
+  bool
+  pixelFormatViewPending() const {
+    return pixel_format_view_state_.load(std::memory_order_acquire) == kPixelFormatViewPending;
+  }
+
+  bool
+  pixelFormatViewPromoted() const {
+    return pixel_format_view_state_.load(std::memory_order_acquire) == kPixelFormatViewPromoted;
+  }
+
+  void
+  markPixelFormatViewPromoted() {
+    pixel_format_view_state_.store(kPixelFormatViewPromoted, std::memory_order_release);
+  }
+
+  /** marks the texture pending if a view in `format` needs pixel-format-view usage it does not have yet */
+  void requirePixelFormatView(WMTPixelFormat format);
+
   Texture(const WMTTextureInfo &info, WMT::Device device);
 
   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
@@ -309,6 +354,12 @@ private:
   Rc<TextureAllocation> current_;
   uint32_t version_ = 0;
   std::atomic<uint32_t> refcount_ = {0u};
+
+  static constexpr uint8_t kPixelFormatViewNone = 0;
+  static constexpr uint8_t kPixelFormatViewPending = 1;
+  static constexpr uint8_t kPixelFormatViewPromoted = 2;
+  bool defer_pixel_format_view_ = false;
+  std::atomic<uint8_t> pixel_format_view_state_ = {kPixelFormatViewNone};
 
   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
   dxmt::shared_mutex mutex_;

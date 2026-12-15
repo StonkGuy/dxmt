@@ -25,6 +25,7 @@
 #include "dxmt_staging.hpp"
 #include "dxmt_texture.hpp"
 #include "d3d11_resource.hpp"
+#include "config/config.hpp"
 #include "util_win32_compat.h"
 
 namespace dxmt {
@@ -354,6 +355,12 @@ struct SharedResourceData {
   D3DKMT_HANDLE mutex_handle;
 };
 
+static bool
+DeferMultisamplePixelFormatView() {
+  static const bool enabled = Config::getInstance().getOption<bool>("d3d11.deferMultisamplePixelFormatView", true);
+  return enabled;
+}
+
 template <typename tag>
 HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
@@ -366,10 +373,31 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   }
   bool single_subresource = info.mipmap_level_count == 1 && info.array_length == 1 &&
                             !(finalDesc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE);
-  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
 
   MTL_DXGI_FORMAT_DESC format_desc;
   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
+
+  // Apple GPUs don't losslessly compress textures with pixel-format-view usage, which typeless formats get for their
+  // typed views. For multisampled colour targets most views use the base format (or its sRGB variant), so allocate
+  // without the usage and promote on the first view that really needs it (see Texture::deferPixelFormatView()).
+  bool defer_pixel_format_view =
+      DeferMultisamplePixelFormatView() &&
+      ShouldDeferPixelFormatView({
+          .sample_count = info.sample_count,
+          .has_pixel_format_view_usage = bool(info.usage & WMTTextureUsagePixelFormatView),
+          .typeless = bool(format_desc.Flag & MTL_DXGI_FORMAT_TYPELESS),
+          .depth_or_stencil = bool(format_desc.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER)),
+          .default_usage = finalDesc.Usage == D3D11_USAGE_DEFAULT,
+          .cpu_access = finalDesc.CPUAccessFlags != 0,
+          .unordered_access = bool(finalDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS),
+          .shared = bool(finalDesc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+                                                D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)),
+      });
+  if (defer_pixel_format_view)
+    info.usage = WMTTextureUsage(info.usage & ~WMTTextureUsagePixelFormatView);
+  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
+  if (defer_pixel_format_view)
+    texture->deferPixelFormatView();
 
   auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
 

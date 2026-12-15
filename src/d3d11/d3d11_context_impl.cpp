@@ -854,6 +854,7 @@ public:
         }
         return ClearRenderTargetView(rtv, Color);
       }
+      PromotePixelFormatView(rtv->texture().ptr());
       InvalidateCurrentPass(true);
       EmitST([texture = rtv->texture(), view = rtv->viewId(), plane = rtv->description().DepthPlane](ArgumentEncodingContext &enc) {
         enc.clear_rt_cmd.begin(texture, view, plane);
@@ -1017,6 +1018,10 @@ public:
     if (FAILED(MTLQueryDXGIFormat(device->GetMTLDevice(), Format, format_desc))) {
       ERR("ResolveSubresource: invalid format ", Format);
       return;
+    }
+    if (auto src_texture = static_cast<D3D11ResourceCommon *>(pSrcResource)->texture()) {
+      src_texture->requirePixelFormatView(format_desc.PixelFormat);
+      PromotePixelFormatView(src_texture.ptr());
     }
     InvalidateCurrentPass();
     EmitOP([src = static_cast<D3D11ResourceCommon *>(pSrcResource)->texture(),
@@ -2932,6 +2937,7 @@ public:
           auto rtv = static_cast<D3D11RenderTargetView *>(ppRenderTargetViews[rtv_index]);
           if (BoundRTVs[rtv_index].ptr() == rtv)
             continue;
+          PromotePixelFormatView(rtv->texture().ptr());
           BoundRTVs[rtv_index] = rtv;
           should_invalidate_pass = true;
           OMResolveSRVHazard(rtv);
@@ -3361,6 +3367,7 @@ public:
   GetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic);
 
   uint64_t *allocated_encoder_argbuf_size_ = nullptr;
+  std::vector<Rc<Texture>> pixel_format_view_promotions_;
 
   uint64_t PreAllocateArgumentBuffer(size_t size, size_t alignment) {
     assert(allocated_encoder_argbuf_size_ && "otherwise invalid call");
@@ -3678,6 +3685,7 @@ public:
             enc.bindBuffer<Stage>(slot, forward_rc(buffer), viewId, slice);
           });
         } else {
+          PromotePixelFormatView(pView->texture().ptr());
           EmitST([=, texture = pView->texture(), viewId = pView->viewId()](ArgumentEncodingContext &enc) mutable {
             enc.bindTexture<Stage>(slot, forward_rc(texture), viewId);
           });
@@ -4485,6 +4493,7 @@ public:
 
   void
   ClearRenderTargetView(D3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4]) {
+    PromotePixelFormatView(pRenderTargetView->texture().ptr());
     InvalidateCurrentPass();
     auto clear_color = WMTClearColor{ColorRGBA[0], ColorRGBA[1], ColorRGBA[2], ColorRGBA[3]};
     auto &props = pRenderTargetView->description();
@@ -4568,6 +4577,10 @@ public:
       uint32_t effective_render_target = 0;
       // FIXME: is this value always valid?
       uint32_t render_target_array = state_.OutputMerger.ArrayLength;
+      for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
+        if (auto &rtv = state_.OutputMerger.RTVs[i])
+          PromotePixelFormatView(rtv->texture().ptr());
+      }
       auto rtvs = AllocateCommandData<RENDER_TARGET_STATE>(state_.OutputMerger.NumRTVs);
       for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
         auto &rtv = state_.OutputMerger.RTVs[i];
@@ -5165,6 +5178,7 @@ public:
             enc.bindBuffer<Stage>(slot, forward_rc(buffer), viewId, slice);
           });
         } else {
+          PromotePixelFormatView(pView->texture().ptr());
           EmitST([=, texture = pView->texture(), viewId = pView->viewId()](ArgumentEncodingContext &enc) mutable {
             enc.bindTexture<Stage>(slot, forward_rc(texture), viewId);
           });
@@ -5224,7 +5238,28 @@ public:
     }
   }
 
+  /**
+  Emits `ArgumentEncodingContext::promotePixelFormatView` once per command stream for a texture whose deferred
+  pixel-format-view usage became necessary (see `Texture::deferPixelFormatView()`), before any use of the view.
+  */
+  void
+  PromotePixelFormatView(Texture *texture) {
+    if (likely(!texture->pixelFormatViewPending()))
+      return;
+    std::erase_if(pixel_format_view_promotions_, [](const Rc<Texture> &t) { return !t->pixelFormatViewPending(); });
+    for (auto &t : pixel_format_view_promotions_) {
+      if (t.ptr() == texture)
+        return;
+    }
+    pixel_format_view_promotions_.push_back(texture);
+    InvalidateCurrentPass();
+    EmitOP([texture = Rc<Texture>(texture)](ArgumentEncodingContext &enc) mutable {
+      enc.promotePixelFormatView(std::move(texture));
+    });
+  }
+
   void ResetEncodingContextState() {
+    pixel_format_view_promotions_.clear();
     InvalidateCurrentPass(true);
     // TODO: optimize by clearing only bound resource
     EmitST([](ArgumentEncodingContext& enc) {

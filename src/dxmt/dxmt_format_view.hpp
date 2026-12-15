@@ -1,0 +1,61 @@
+#pragma once
+
+#include "winemetal.h"
+
+namespace dxmt {
+
+inline WMTPixelFormat
+PixelFormatLinearVariant(WMTPixelFormat format) {
+  switch (format) {
+  case WMTPixelFormatRGBA8Unorm_sRGB:
+    return WMTPixelFormatRGBA8Unorm;
+  case WMTPixelFormatBGRA8Unorm_sRGB:
+    return WMTPixelFormatBGRA8Unorm;
+  case WMTPixelFormatBC1_RGBA_sRGB:
+    return WMTPixelFormatBC1_RGBA;
+  case WMTPixelFormatBC2_RGBA_sRGB:
+    return WMTPixelFormatBC2_RGBA;
+  case WMTPixelFormatBC3_RGBA_sRGB:
+    return WMTPixelFormatBC3_RGBA;
+  case WMTPixelFormatBC7_RGBAUnorm_sRGB:
+    return WMTPixelFormatBC7_RGBAUnorm;
+  default:
+    return format;
+  }
+}
+
+/**
+ * Whether a view in `view` format of a texture whose pixel format is `base` needs the texture to be created with
+ * WMTTextureUsagePixelFormatView. Metal allows same-format views and sRGB <-> linear views without it.
+ */
+inline bool
+TextureViewNeedsPixelFormatView(WMTPixelFormat base, WMTPixelFormat view) {
+  base = WMTPixelFormat(ORIGINAL_FORMAT(base));
+  view = WMTPixelFormat(ORIGINAL_FORMAT(view));
+  if (base == view)
+    return false;
+  return PixelFormatLinearVariant(base) != PixelFormatLinearVariant(view);
+}
+
+struct DeferPixelFormatViewQuery {
+  unsigned sample_count;
+  bool has_pixel_format_view_usage;
+  bool typeless;
+  bool depth_or_stencil;
+  bool default_usage;
+  bool cpu_access;
+  bool unordered_access;
+  bool shared;
+};
+
+/**
+ * Apple GPUs don't losslessly compress textures with pixel-format-view usage. Multisampled typeless colour targets
+ * are created without it and promoted on the first view that needs it (Texture::deferPixelFormatView()).
+ */
+inline bool
+ShouldDeferPixelFormatView(const DeferPixelFormatViewQuery &q) {
+  return q.sample_count > 1 && q.has_pixel_format_view_usage && q.typeless && !q.depth_or_stencil &&
+         q.default_usage && !q.cpu_access && !q.unordered_access && !q.shared;
+}
+
+} // namespace dxmt

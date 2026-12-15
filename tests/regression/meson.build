@@ -34,3 +34,11 @@ test('presenter-display-cache', executable('presenter-display-cache', 'presenter
      include_directories: inc))
 test('pipeline-prewarm-catalog', executable('pipeline-prewarm-catalog', 'pipeline_prewarm_catalog.cpp',
      include_directories: inc, dependencies: threads), timeout: 30)
+test('pixel-format-view-defer', executable('pixel-format-view-defer', 'pixel_format_view_defer.cpp',
+     include_directories: inc))
+if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
+  metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+  test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',
+       dependencies: metal_dep, override_options: ['cpp_std=c++20']),
+       env: ['MTL_DEBUG_LAYER=1'])
+endif

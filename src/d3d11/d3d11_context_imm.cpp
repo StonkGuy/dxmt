@@ -55,6 +55,12 @@ ImmediateContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
 }
 
 template <>
+bool
+ImmediateContextBase::IsStagingBufferManaged() const noexcept {
+  return ctx_state.cmd_queue.IsStagingBufferManaged();
+}
+
+template <>
 void
 ImmediateContextBase::UseCopyDestination(Rc<StagingResource> &staging) {
   staging->useCopyDestination(ctx_state.cmd_queue.CurrentSeqId());

@@ -225,6 +225,7 @@ public:
     void *placed_address;
 
     ~Block() {
+      buffer = nullptr;
       if (placed_address) {
         wsi::aligned_free(placed_address);
         placed_address = nullptr;
@@ -253,18 +254,31 @@ public:
   Block
   allocate(size_t block_size) {
     Block block{};
+    constexpr size_t kPlacedAlignment = std::max<size_t>(DXMT_PAGE_SIZE, 16384);
     size_t alloc_size =
-        placed_buffer_ ? std::max(align(block_size, DXMT_PAGE_SIZE), size_t(DXMT_PAGE_SIZE)) : block_size;
-    block.placed_address = placed_buffer_ ? wsi::aligned_malloc(alloc_size, DXMT_PAGE_SIZE) : nullptr;
+        placed_buffer_ ? std::max(align(block_size, kPlacedAlignment), kPlacedAlignment) : block_size;
+    block.placed_address = placed_buffer_ ? wsi::aligned_malloc(alloc_size, kPlacedAlignment) : nullptr;
     WMTBufferInfo info;
     info.options = buffer_info_;
     info.memory.set(block.placed_address);
     info.length = alloc_size;
     block.buffer = device_.newBuffer(info);
-    block.gpu_address = info.gpu_address;
-    /* CPU writes go where newBuffer says the contents are (like BufferAllocation does);
-       get_accessible_or_null() returns nullptr on __i386__ when high_part != 0 */
-    block.mapped_address = info.memory.get_accessible_or_null();
+    if (!block.buffer && block.placed_address) {
+      wsi::aligned_free(block.placed_address);
+      block.placed_address = nullptr;
+      info.length = block_size;
+      info.memory.set(nullptr);
+      block.buffer = device_.newBuffer(info);
+    }
+    if (block.buffer) {
+      block.gpu_address = info.gpu_address;
+      /* CPU writes go where newBuffer says the contents are (like BufferAllocation does);
+         get_accessible_or_null() returns nullptr on __i386__ when high_part != 0 */
+      block.mapped_address = info.memory.get_accessible_or_null();
+    } else {
+      block.gpu_address = 0;
+      block.mapped_address = nullptr;
+    }
     return block;
   };
 

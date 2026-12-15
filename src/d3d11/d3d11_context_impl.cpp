@@ -1246,9 +1246,7 @@ public:
          * one is legal; order the write with the rest of the GPU timeline by
          * blitting it into the staging buffer, like a copy into staging */
         auto [mapped, upload, upload_offset] = AllocateStagingBuffer(copy_len, 16);
-        WriteStagingData(
-            upload, upload_offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData, copy_len
-        );
+        WriteStagingData(upload, upload_offset, mapped, IsStagingBufferManaged(), pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         UseCopyDestination(staging);
         EmitOP([upload, upload_offset, dst_ = std::move(staging), copy_offset,
@@ -1265,10 +1263,7 @@ public:
         promote_flush = true;
       } else if (auto bindable = GetResourceCommon(pDstResource)) {
         auto [mapped, staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
-        WriteStagingData(
-            staging_buffer, offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData,
-            copy_len
-        );
+        WriteStagingData(staging_buffer, offset, mapped, IsStagingBufferManaged(), pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
@@ -3372,6 +3367,7 @@ public:
   template <typename T> moveonly_list<T> AllocateCommandData(size_t n = 1);
 
   std::tuple<void *, WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
+  bool IsStagingBufferManaged() const noexcept;
   void UseCopyDestination(Rc<StagingResource> &);
   void UseCopySource(Rc<StagingResource> &);
 
@@ -4383,7 +4379,7 @@ public:
       auto total_bytes = bytes_per_depth_slice * cmd.DstSize.depth;
       auto [mapped, staging_buffer, offset] = AllocateStagingBuffer(total_bytes, 16);
       WriteStagingData3D(
-          staging_buffer, offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData,
+          staging_buffer, offset, mapped, IsStagingBufferManaged(), pSrcData,
           cmd.DstSize.depth, cmd.EffectiveRows, cmd.EffectiveBytesPerRow, bytes_per_depth_slice, SrcRowPitch,
           SrcDepthPitch, cmd.EffectiveBytesPerRow, bytes_per_depth_slice, total_bytes
       );
@@ -4414,7 +4410,7 @@ public:
       auto total_bytes = row_bytes * rows * depth;
       auto [mapped, upload, upload_offset] = AllocateStagingBuffer(total_bytes, 16);
       WriteStagingData3D(
-          upload, upload_offset, mapped, m_parent->GetDXMTDevice().queue().IsStagingBufferManaged(), pSrcData, depth,
+          upload, upload_offset, mapped, IsStagingBufferManaged(), pSrcData, depth,
           rows, row_bytes, row_bytes * rows, SrcRowPitch, SrcDepthPitch, row_bytes, row_bytes * rows, total_bytes
       );
       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
@@ -5753,6 +5749,11 @@ public:
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(1, 0, size, alignment);
     return {block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr, block.buffer, offset};
+  }
+
+  bool
+  IsStagingBufferManaged() const noexcept {
+    return staging_allocator.allocator().is_managed();
   }
 
   void *

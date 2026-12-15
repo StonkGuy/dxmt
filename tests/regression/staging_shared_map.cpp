@@ -75,9 +75,12 @@ static std::unordered_map<obj_handle_t, bool> g_device_unified_memory;
 
 static bool g_config_shared_staging = true;
 static bool g_force_null_mapping = false;
+static bool g_reject_placed_newbuffer = false;
+static bool g_reject_all_newbuffer = false;
 
 static uint32_t g_aligned_malloc_calls = 0;
 static uint32_t g_aligned_free_calls = 0;
+static uint32_t g_placed_buffers_released_before_free = 0;
 static std::unordered_map<void *, std::pair<size_t, size_t>> g_live_aligned_allocs;
 
 static uint32_t g_new_buffer_calls = 0;
@@ -89,6 +92,7 @@ static void
 reset_counters() {
   g_aligned_malloc_calls = 0;
   g_aligned_free_calls = 0;
+  g_placed_buffers_released_before_free = 0;
   g_new_buffer_calls = 0;
   g_did_modify_calls.clear();
   g_update_contents_calls.clear();
@@ -214,8 +218,13 @@ NSObject_release(obj_handle_t obj) {
   if (it == g_objects.end())
     return;
   assert(it->second.refcount > 0);
-  if (--it->second.refcount == 0)
+  if (--it->second.refcount == 0) {
+    if (it->second.kind == ObjKind::Buffer && it->second.buffer.placed_ptr != nullptr) {
+      assert(g_live_aligned_allocs.contains(it->second.buffer.placed_ptr));
+      ++g_placed_buffers_released_before_free;
+    }
     g_objects.erase(it);
+  }
 }
 
 extern "C" obj_handle_t
@@ -237,6 +246,10 @@ MTLDevice_supportsFamily(obj_handle_t, enum WMTGPUFamily) {
 extern "C" obj_handle_t
 MTLDevice_newBuffer(obj_handle_t, struct WMTBufferInfo *info) {
   ++g_new_buffer_calls;
+  if (g_reject_all_newbuffer)
+    return NULL_OBJECT_HANDLE;
+  if (info->memory.ptr && g_reject_placed_newbuffer)
+    return NULL_OBJECT_HANDLE;
   obj_handle_t h = alloc_obj(ObjKind::Buffer);
   auto &buf = g_objects.at(h).buffer;
   buf.length = info->length;
@@ -477,11 +490,12 @@ main() {
     shared_ring.free_blocks(~0ull);
   }
 
-  // 3. placed_buffer = true uses wsi::aligned_malloc(..., DXMT_PAGE_SIZE) and wsi::aligned_free
+  // 3. placed_buffer = true uses >=16KB page-aligned wsi::aligned_malloc, releases buffer before aligned_free,
+  //    and falls back to non-placed newBuffer if BytesNoCopy fails
   {
     reset_counters();
     {
-      RingBumpState<StagingBufferBlockAllocator, 8192> placed_ring(
+      RingBumpState<StagingBufferBlockAllocator, 16384> placed_ring(
           StagingBufferBlockAllocator(
               unified_dev, StagingBufferResourceOptions(unified_dev, WMTResourceOptionCPUCacheModeWriteCombined), true
           )
@@ -490,24 +504,56 @@ main() {
       assert(off0 == 0);
       assert(b0.placed_address != nullptr);
       assert(b0.mapped_address == b0.placed_address);
-      assert(reinterpret_cast<std::uintptr_t>(b0.placed_address) % DXMT_PAGE_SIZE == 0);
+      assert(reinterpret_cast<std::uintptr_t>(b0.placed_address) % 16384 == 0);
       assert(g_aligned_malloc_calls == 1);
 
-      // Oversized unaligned ad-hoc allocation rounds placed backing size up to DXMT_PAGE_SIZE multiple.
-      auto [b1, off1] = placed_ring.allocate(2, 0, 9001, 16);
+      // Oversized unaligned ad-hoc allocation rounds placed backing size up to 16KB page multiple.
+      auto [b1, off1] = placed_ring.allocate(2, 0, 17001, 16);
       assert(off1 == 0);
       assert(b1.placed_address != nullptr);
       assert(b1.mapped_address == b1.placed_address);
+      assert(reinterpret_cast<std::uintptr_t>(b1.placed_address) % 16384 == 0);
       assert(g_aligned_malloc_calls == 2);
       size_t backing_len = 0;
       (void)buffer_bytes(b1.buffer.handle, &backing_len);
-      assert(backing_len == 12288);
+      assert(backing_len == 32768);
 
       placed_ring.free_blocks(~0ull);
+      assert(g_placed_buffers_released_before_free == 2);
       assert(g_aligned_free_calls == 2);
       assert(g_live_aligned_allocs.empty());
     }
     assert(g_live_aligned_allocs.empty());
+
+    // BytesNoCopy rejection fallback frees placed_address and allocates a non-placed buffer cleanly
+    reset_counters();
+    g_reject_placed_newbuffer = true;
+    StagingBufferBlockAllocator placed_alloc(
+        unified_dev, StagingBufferResourceOptions(unified_dev, WMTResourceOptionCPUCacheModeWriteCombined), true
+    );
+    auto fb = placed_alloc.allocate(512);
+    assert(g_aligned_malloc_calls == 1);
+    assert(g_aligned_free_calls == 1);
+    assert(g_new_buffer_calls == 2);
+    assert(g_live_aligned_allocs.empty());
+    assert(fb.buffer != nullptr);
+    assert(fb.placed_address == nullptr);
+    assert(fb.mapped_address != nullptr);
+    assert(fb.gpu_address != 0);
+    g_reject_placed_newbuffer = false;
+
+    // Total allocation failure handles null buffer safely with no leaks
+    reset_counters();
+    g_reject_all_newbuffer = true;
+    auto nb = placed_alloc.allocate(512);
+    assert(g_aligned_malloc_calls == 1);
+    assert(g_aligned_free_calls == 1);
+    assert(g_live_aligned_allocs.empty());
+    assert(nb.buffer == nullptr);
+    assert(nb.placed_address == nullptr);
+    assert(nb.mapped_address == nullptr);
+    assert(nb.gpu_address == 0);
+    g_reject_all_newbuffer = false;
   }
 
   // 4. Multi-row pitch-mismatched uploads (WriteStagingData3D) on unified vs !hasUnifiedMemory()
@@ -562,6 +608,73 @@ main() {
       for (size_t r = 0; r < 4; ++r)
         for (size_t c = 0; c < 12; ++c)
           assert(ddata[z * 48 + r * 12 + c] == static_cast<uint8_t>((z * 64 + r * 16 + c) & 0xffu));
+
+    // depth_count > 1 contiguous 3D upload (src_row_pitch == dst_row_pitch && src_depth_pitch == dst_depth_pitch)
+    {
+      std::vector<uint8_t> contig3d(3 * 48);
+      for (size_t i = 0; i < contig3d.size(); ++i)
+        contig3d[i] = static_cast<uint8_t>((i * 5 + 3) & 0xffu);
+
+      reset_counters();
+      auto [cu, cuoff] = unified_ring.allocate(2, 0, contig3d.size(), 16);
+      WriteStagingData3D(
+          cu.buffer, cuoff, ptr_add(cu.mapped_address, cuoff), unified_ring.allocator().is_managed(),
+          contig3d.data(), 3, 4, 12, 48, 12, 48, 12, 48, contig3d.size()
+      );
+      assert(g_update_contents_calls.empty());
+      assert(g_did_modify_calls.empty());
+      assert(std::memcmp(buffer_bytes(cu.buffer.handle) + cuoff, contig3d.data(), contig3d.size()) == 0);
+
+      reset_counters();
+      auto [cd, cdoff] = discrete_ring.allocate(2, 0, contig3d.size(), 16);
+      WriteStagingData3D(
+          cd.buffer, cdoff, ptr_add(cd.mapped_address, cdoff), discrete_ring.allocator().is_managed(),
+          contig3d.data(), 3, 4, 12, 48, 12, 48, 12, 48, contig3d.size()
+      );
+      assert(g_update_contents_calls.empty());
+      assert(g_did_modify_calls.size() == 1);
+      assert(g_did_modify_calls[0].buffer == cd.buffer.handle);
+      assert(g_did_modify_calls[0].start == cdoff);
+      assert(g_did_modify_calls[0].length == contig3d.size());
+      assert(std::memcmp(buffer_bytes(cd.buffer.handle) + cdoff, contig3d.data(), contig3d.size()) == 0);
+    }
+
+    // depth_count > 1 slice-strided 3D upload (src_row_pitch == dst_row_pitch, src_depth_pitch > dst_depth_pitch)
+    {
+      std::vector<uint8_t> sliced3d(3 * 64, 0xcc);
+      for (size_t z = 0; z < 3; ++z)
+        for (size_t i = 0; i < 48; ++i)
+          sliced3d[z * 64 + i] = static_cast<uint8_t>((z * 48 + i + 7) & 0xffu);
+
+      reset_counters();
+      auto [su, suoff] = unified_ring.allocate(3, 0, 3 * 48, 16);
+      WriteStagingData3D(
+          su.buffer, suoff, ptr_add(su.mapped_address, suoff), unified_ring.allocator().is_managed(),
+          sliced3d.data(), 3, 4, 12, 48, 12, 64, 12, 48, 3 * 48
+      );
+      assert(g_update_contents_calls.empty());
+      assert(g_did_modify_calls.empty());
+      const uint8_t *sudata = buffer_bytes(su.buffer.handle) + suoff;
+      for (size_t z = 0; z < 3; ++z)
+        for (size_t i = 0; i < 48; ++i)
+          assert(sudata[z * 48 + i] == static_cast<uint8_t>((z * 48 + i + 7) & 0xffu));
+
+      reset_counters();
+      auto [sd, sdoff] = discrete_ring.allocate(3, 0, 3 * 48, 16);
+      WriteStagingData3D(
+          sd.buffer, sdoff, ptr_add(sd.mapped_address, sdoff), discrete_ring.allocator().is_managed(),
+          sliced3d.data(), 3, 4, 12, 48, 12, 64, 12, 48, 3 * 48
+      );
+      assert(g_update_contents_calls.empty());
+      assert(g_did_modify_calls.size() == 1);
+      assert(g_did_modify_calls[0].buffer == sd.buffer.handle);
+      assert(g_did_modify_calls[0].start == sdoff);
+      assert(g_did_modify_calls[0].length == 3 * 48);
+      const uint8_t *sddata = buffer_bytes(sd.buffer.handle) + sdoff;
+      for (size_t z = 0; z < 3; ++z)
+        for (size_t i = 0; i < 48; ++i)
+          assert(sddata[z * 48 + i] == static_cast<uint8_t>((z * 48 + i + 7) & 0xffu));
+    }
   }
 
   // 5. ResourceInitializer::initWithData & initDepthStencilWithData (unified, discrete, and null-map fallback)
@@ -756,6 +869,24 @@ main() {
     for (size_t r = 0; r < 2; ++r)
       for (size_t c = 0; c < 8; ++c)
         assert(raw2[r * 8 + c] == static_cast<uint8_t>(0x90 + r * 8 + c));
+
+    // depth_count > 1 slice-strided null-map fallback
+    auto [b3, off3] = null_ring.allocate(1, 0, 3 * 16, 16);
+    void *mapped3 = b3.mapped_address ? ptr_add(b3.mapped_address, off3) : nullptr;
+    assert(mapped3 == nullptr);
+    std::vector<uint8_t> vol(3 * 24, 0);
+    for (size_t z = 0; z < 3; ++z)
+      for (size_t i = 0; i < 16; ++i)
+        vol[z * 24 + i] = static_cast<uint8_t>(0x20 + z * 16 + i);
+    WriteStagingData3D(
+        b3.buffer, off3, mapped3, null_ring.allocator().is_managed(),
+        vol.data(), 3, 2, 8, 16, 8, 24, 8, 16, 3 * 16
+    );
+    assert(g_update_contents_calls.size() == 6);
+    const uint8_t *raw3 = buffer_bytes(b3.buffer.handle) + off3;
+    for (size_t z = 0; z < 3; ++z)
+      for (size_t i = 0; i < 16; ++i)
+        assert(raw3[z * 16 + i] == static_cast<uint8_t>(0x20 + z * 16 + i));
 
     g_force_null_mapping = false;
   }

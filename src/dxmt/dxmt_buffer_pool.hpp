@@ -1,15 +1,38 @@
 #pragma once
 
 #include "Metal.hpp"
+#include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace dxmt {
+
+class ResidencySetTracker;
+
+namespace detail {
+
+template <typename BufferRef> struct DefaultBufferPoolResidencyTracker {
+  using type = void;
+};
+
+template <> struct DefaultBufferPoolResidencyTracker<WMT::Reference<WMT::Buffer>> {
+  using type = ResidencySetTracker;
+};
+
+template <typename Tracker> struct BufferPoolResidency {
+  Rc<Tracker> set;
+  WMT::Allocation object;
+};
+
+template <> struct BufferPoolResidency<void> {};
+
+} // namespace detail
 
 /**
  * Bounded pool of reusable Metal buffers keyed by (device, length, options).
@@ -28,11 +51,16 @@ namespace dxmt {
  * mapping are pooled (Managed would also need didModifyRange, Private has no
  * mapping), everything else is released as before.
  *
- * Lifetime safety: callers release a BufferAllocation only after its GPU work
- * has finished and Allocation::decRef has removed it from any residency set.
- * Evicted entries are dropped outside the pool lock.
+ * Lifetime safety: callers release a BufferAllocation or TextureAllocation
+ * only after its GPU work has finished, transferring any ResidencySetTracker
+ * membership into the pool so reused buffers skip remove/add churn when reused
+ * on the same queue. Evicted entries remove residency outside the pool lock
+ * before dropping their BufferRef.
  */
-template <typename BufferRef, typename Mutex = std::mutex> class BufferPool {
+template <
+    typename BufferRef, typename Mutex = std::mutex,
+    typename ResidencyTracker = typename detail::DefaultBufferPoolResidencyTracker<BufferRef>::type>
+class BufferPool {
 public:
   static constexpr size_t kMaxEntries = 32;
   static constexpr size_t kMaxTotalBytes = 32 * 1024 * 1024;
@@ -54,10 +82,85 @@ public:
       max_total_bytes_(max_total_bytes),
       max_entry_bytes_(max_entry_bytes) {}
 
+  ~BufferPool() {
+    if constexpr (!std::is_void_v<ResidencyTracker>) {
+      for (auto &e : entries_) {
+        if (e.residency.set.ptr()) {
+          e.residency.set->remove(e.residency.object);
+          e.residency.set = nullptr;
+        }
+      }
+    }
+  }
+
   bool
   acquire(
       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
       void *&out_mapped
+  ) {
+    detail::BufferPoolResidency<ResidencyTracker> residency;
+    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency))
+      return false;
+    if constexpr (!std::is_void_v<ResidencyTracker>) {
+      if (residency.set.ptr()) {
+        residency.set->remove(residency.object);
+        residency.set = nullptr;
+      }
+    }
+    return true;
+  }
+
+  template <typename T = ResidencyTracker>
+    requires(!std::is_void_v<T>)
+  bool
+  acquire(
+      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
+      void *&out_mapped, Rc<T> &out_residency_set, WMT::Allocation &out_residency_object
+  ) {
+    detail::BufferPoolResidency<ResidencyTracker> residency;
+    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency))
+      return false;
+    out_residency_set = std::move(residency.set);
+    out_residency_object = residency.object;
+    return true;
+  }
+
+  void
+  release(
+      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped
+  ) {
+    detail::BufferPoolResidency<ResidencyTracker> residency;
+    releaseImpl(device_key, length, options, std::move(buf), gpu_addr, mapped, std::move(residency));
+  }
+
+  template <typename T = ResidencyTracker>
+    requires(!std::is_void_v<T>)
+  void
+  release(
+      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped,
+      Rc<T> &&residency_set, WMT::Allocation residency_object
+  ) {
+    detail::BufferPoolResidency<ResidencyTracker> residency{std::move(residency_set), residency_object};
+    releaseImpl(device_key, length, options, std::move(buf), gpu_addr, mapped, std::move(residency));
+  }
+
+  size_t
+  size() const {
+    std::lock_guard<Mutex> lock(mutex_);
+    return entries_.size();
+  }
+
+  size_t
+  totalBytes() const {
+    std::lock_guard<Mutex> lock(mutex_);
+    return total_bytes_;
+  }
+
+private:
+  bool
+  acquireImpl(
+      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
+      void *&out_mapped, detail::BufferPoolResidency<ResidencyTracker> &out_residency
   ) {
     if (!enabled_ || length == 0 || length > max_entry_bytes_)
       return false;
@@ -75,6 +178,7 @@ public:
       out_buf = std::move(e.buffer);
       out_gpu_addr = e.gpu_address;
       out_mapped = e.mapped_memory;
+      out_residency = std::move(e.residency);
       total_bytes_ -= static_cast<size_t>(e.length);
       entries_.erase(entries_.begin() + (i - 1));
     }
@@ -84,38 +188,43 @@ public:
   }
 
   void
-  release(
-      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped
+  releaseImpl(
+      uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped,
+      detail::BufferPoolResidency<ResidencyTracker> &&residency
   ) {
     if (!enabled_ || !buf || !poolable(options, mapped) || length == 0 || length > max_entry_bytes_ ||
-        max_entries_ == 0 || length > max_total_bytes_)
+        max_entries_ == 0 || length > max_total_bytes_) {
+      if constexpr (!std::is_void_v<ResidencyTracker>) {
+        if (residency.set.ptr()) {
+          residency.set->remove(residency.object);
+          residency.set = nullptr;
+        }
+      }
       return;
-    std::vector<BufferRef> evicted;
+    }
+    std::vector<Entry> evicted;
     {
       std::lock_guard<Mutex> lock(mutex_);
       while (!entries_.empty() && (entries_.size() >= max_entries_ || total_bytes_ + length > max_total_bytes_)) {
         total_bytes_ -= static_cast<size_t>(entries_.front().length);
-        evicted.push_back(std::move(entries_.front().buffer));
+        evicted.push_back(std::move(entries_.front()));
         entries_.erase(entries_.begin());
       }
-      entries_.push_back(Entry{device_key, length, options, std::move(buf), gpu_addr, mapped});
+      entries_.push_back(Entry{
+          device_key, length, options, std::move(buf), gpu_addr, mapped, std::move(residency)
+      });
       total_bytes_ += static_cast<size_t>(length);
+    }
+    if constexpr (!std::is_void_v<ResidencyTracker>) {
+      for (auto &e : evicted) {
+        if (e.residency.set.ptr()) {
+          e.residency.set->remove(e.residency.object);
+          e.residency.set = nullptr;
+        }
+      }
     }
   }
 
-  size_t
-  size() const {
-    std::lock_guard<Mutex> lock(mutex_);
-    return entries_.size();
-  }
-
-  size_t
-  totalBytes() const {
-    std::lock_guard<Mutex> lock(mutex_);
-    return total_bytes_;
-  }
-
-private:
   struct Entry {
     uint64_t device_key;
     uint64_t length;
@@ -123,6 +232,7 @@ private:
     BufferRef buffer;
     uint64_t gpu_address;
     void *mapped_memory;
+    [[no_unique_address]] detail::BufferPoolResidency<ResidencyTracker> residency;
   };
 
   bool enabled_;

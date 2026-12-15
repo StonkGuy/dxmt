@@ -22,6 +22,7 @@
 #include "rc/util_rc_ptr.hpp"
 #include <atomic>
 #include <cstdint>
+#include <utility>
 
 namespace dxmt {
 
@@ -42,11 +43,45 @@ public:
   // only called by the encoder thread
   void
   useResidencySet(ResidencySetTracker *residency_set, WMT::Allocation object) {
-    if (residency_set_.ptr())
+    if (residency_set_.ptr() == residency_set && residency_object_ == object)
       return;
+    if (residency_set_.ptr())
+      residency_set_->remove(residency_object_);
+    if (!residency_set) {
+      residency_set_ = nullptr;
+      residency_object_ = {};
+      return;
+    }
     residency_set->add(object);
     residency_set_ = residency_set;
     residency_object_ = object;
+  }
+
+  void
+  initResidency(Rc<ResidencySetTracker> &&residency_set, WMT::Allocation object) {
+    residency_set_ = std::move(residency_set);
+    residency_object_ = object;
+  }
+
+protected:
+  ~Allocation() {
+    releaseResidency();
+  }
+
+  std::pair<Rc<ResidencySetTracker>, WMT::Allocation>
+  takeResidency() {
+    auto ret = std::make_pair(std::move(residency_set_), residency_object_);
+    residency_object_ = {};
+    return ret;
+  }
+
+  void
+  releaseResidency() {
+    if (residency_set_.ptr()) {
+      residency_set_->remove(residency_object_);
+      residency_set_ = nullptr;
+      residency_object_ = {};
+    }
   }
 
 private:

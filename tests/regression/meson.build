@@ -1,5 +1,6 @@
 project('dxmt-regression', 'cpp', default_options: ['cpp_std=c++20', 'warning_level=2'])
 
+fs = import('fs')
 inc = include_directories('../../src/util', '../../src/winemetal',
                           '../../include/native/windows', '../../include/native/directx')
 threads = dependency('threads')
@@ -36,6 +37,12 @@ test('pipeline-prewarm-catalog', executable('pipeline-prewarm-catalog', 'pipelin
      include_directories: inc, dependencies: threads), timeout: 30)
 test('pixel-format-view-defer', executable('pixel-format-view-defer', 'pixel_format_view_defer.cpp',
      include_directories: inc))
+exportable_fence_inc = [inc]
+if not fs.is_file(meson.current_source_dir() / '../../include/native/directx/d3d11.h')
+  exportable_fence_inc += [include_directories('stubs')]
+endif
+test('exportable-fence', executable('exportable-fence', 'exportable_fence.cpp',
+     include_directories: exportable_fence_inc))
 if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',

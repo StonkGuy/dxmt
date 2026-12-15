@@ -158,6 +158,7 @@ private:
   BufferAllocation(BufferAllocation &&) = delete;
 
   WMT::Reference<WMT::Buffer> obj_;
+  WMT::Device device_;
   WMTBufferInfo info_;
   uint32_t version_ = 0;
   Flags<BufferAllocationFlag> flags_;

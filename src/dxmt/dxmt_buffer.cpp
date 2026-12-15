@@ -17,19 +17,41 @@
  */
 
 #include "dxmt_buffer.hpp"
+#include "dxmt_buffer_pool.hpp"
 #include "dxmt_format.hpp"
 #include "thread.hpp"
 #include "util_likely.hpp"
 #include "util_math.hpp"
 #include "wsi_platform.hpp"
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 namespace dxmt {
 
+namespace {
+
+bool
+BufferPoolEnabled() {
+  const char *env = std::getenv("DXMT_BUFFER_POOL");
+  return !env || std::strcmp(env, "0") != 0;
+}
+
+/* Immortal singleton: BufferAllocation::free() can run during process teardown
+ * after winemetal has shut down, so never destroy pooled Metal buffers at exit. */
+BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex> &
+GlobalBufferPool() {
+  static auto *pool = new BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex>(BufferPoolEnabled());
+  return *pool;
+}
+
+} // namespace
+
 std::atomic_uint64_t global_buffer_seq = {0};
 
 BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
+    device_(device),
     info_(info),
     flags_(flags) {
   // (sub)allocate a minimum of 256B buffer so that texture can be created
@@ -45,9 +67,12 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
     info_.memory.set(placed_buffer);
   }
-  obj_ = device.newBuffer(info_);
-  gpuAddress_ = info_.gpu_address;
-  mappedMemory_ = info_.memory.get_accessible_or_null();
+  if (flags_.test(BufferAllocationFlag::CpuPlaced) ||
+      !GlobalBufferPool().acquire(device_.handle, info_.length, info_.options, obj_, gpuAddress_, mappedMemory_)) {
+    obj_ = device.newBuffer(info_);
+    gpuAddress_ = info_.gpu_address;
+    mappedMemory_ = info_.memory.get_accessible_or_null();
+  }
 };
 
 BufferAllocation::BufferAllocation(
@@ -72,6 +97,10 @@ BufferAllocation::BufferAllocation(
 
 void
 BufferAllocation::free() {
+  if (obj_ && device_ && !placed_buffer && !flags_.test(BufferAllocationFlag::AllocatedOnHeap)) {
+    cached_view_.clear();
+    GlobalBufferPool().release(device_.handle, info_.length, info_.options, std::move(obj_), gpuAddress_, mappedMemory_);
+  }
   if (placed_buffer) {
     wsi::aligned_free(placed_buffer);
     placed_buffer = nullptr;

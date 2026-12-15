@@ -14,6 +14,7 @@
 #include "../../src/dxmt/dxmt_context.hpp"
 #include "../../src/dxmt/dxmt_counter.hpp"
 #include "../../src/dxmt/dxmt_deptrack.hpp"
+#include "../../src/util/config/config.hpp"
 #include "../../src/util/log/log.hpp"
 #include "airconv_public.h"
 
@@ -44,6 +45,33 @@ namespace dxmt {
 
 void
 Logger::err(const std::string &) {}
+
+Config::Config() = default;
+Config::~Config() = default;
+
+Config &
+Config::getInstance() {
+  static Config instance;
+  return instance;
+}
+
+std::string
+Config::getOptionValue(const char *) const {
+  return "";
+}
+
+bool
+Config::parseOptionValue(const std::string &value, bool &result) {
+  if (value == "True") {
+    result = true;
+    return true;
+  }
+  if (value == "False") {
+    result = false;
+    return true;
+  }
+  return false;
+}
 
 uint32_t
 MTLGetTexelSize(WMTPixelFormat) {

@@ -2621,19 +2621,15 @@ public:
         if (InitialCount != ~0u) {
           UpdateUAVCounter(pUAV, InitialCount);
         }
-        if (!replaced)
+        if (!replaced) {
+          if (InitialCount != ~0u && pUAV->hasCounter()) {
+            UAVs.set_dirty(Slot);
+            EmitBindUnorderedAccessView<PipelineStage::Compute>(Slot, pUAV);
+          }
           continue;
-        entry.View = pUAV;
-        if (auto buffer = pUAV->buffer()) {
-          EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
-                  slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
-            enc.bindOutputBuffer<PipelineStage::Compute>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
-          });
-        } else {
-          EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId()](ArgumentEncodingContext &enc) mutable {
-            enc.bindOutputTexture<PipelineStage::Compute>(Slot, forward_rc(texture), viewId);
-          });
         }
+        entry.View = pUAV;
+        EmitBindUnorderedAccessView<PipelineStage::Compute>(Slot, pUAV);
         ResolveSRVHazard<PipelineStage::Compute>(pUAV);
       } else {
         if (UAVs.unbind(Slot)) {
@@ -2993,24 +2989,22 @@ public:
           if (InitialCount != ~0u) {
             UpdateUAVCounter(pUAV, InitialCount);
           }
-          if (!replaced)
+          if (!replaced) {
+            if (InitialCount != ~0u && pUAV->hasCounter()) {
+              MarkOutputMergerUAVSlotDirty(Slot);
+              EmitBindUnorderedAccessView<PipelineStage::Pixel>(Slot, pUAV);
+            }
             continue;
-          entry.View = pUAV;
-          if (auto buffer = pUAV->buffer()) {
-            EmitST([=, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
-                    slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
-              enc.bindOutputBuffer<PipelineStage::Pixel>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
-            });
-          } else {
-            EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId()](ArgumentEncodingContext &enc) mutable {
-              enc.bindOutputTexture<PipelineStage::Pixel>(Slot, forward_rc(texture), viewId);
-            });
           }
+          entry.View = pUAV;
+          MarkNonPixelUAVSlotDirty(Slot);
+          EmitBindUnorderedAccessView<PipelineStage::Pixel>(Slot, pUAV);
 
           OMResolveSRVHazard(pUAV);
           ResolveIAHazard(pUAV);
         } else {
           if (UAVs.unbind(Slot)) {
+            MarkNonPixelUAVSlotDirty(Slot);
             EmitST([=](ArgumentEncodingContext &enc) {
               enc.bindOutputBuffer<PipelineStage::Pixel>(Slot, {}, 0, {}, {});
             });
@@ -3400,13 +3394,25 @@ public:
     auto &UAVBindingSet = stage == PipelineStage::Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
 
     auto managed_shader = ShaderStage.Shader->GetManagedShader();
+    if (!managed_shader) {
+      return;
+    }
     const MTL_SHADER_REFLECTION *reflection = &managed_shader->reflection();
 
     bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
     bool dirty_sampler = ShaderStage.Samplers.any_dirty_masked(reflection->SamplerSlotMask);
     bool dirty_srv = ShaderStage.SRVs.any_dirty_masked(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
     bool uav_bound = UAVBindingSet.any_bound_masked(reflection->UAVSlotMask);
-    if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !uav_bound)
+    bool dirty_uav = false;
+    if constexpr (stage == PipelineStage::Pixel || stage == PipelineStage::Compute) {
+      dirty_uav = UAVBindingSet.any_dirty_masked(reflection->UAVSlotMask);
+    } else {
+      dirty_uav = (non_pixel_uav_dirty_mask_[unsigned(stage)] & reflection->UAVSlotMask) != 0;
+    }
+    if (!optimize_state_updates_ && !dirty_uav) {
+      dirty_uav = uav_bound;
+    }
+    if (!dirty_cbuffer && !dirty_sampler && !dirty_srv && !dirty_uav && !uav_bound)
       return;
 
     if (reflection->NumConstantBuffers && dirty_cbuffer) {
@@ -3418,16 +3424,24 @@ public:
       ShaderStage.ConstantBuffers.clear_dirty_mask(reflection->ConstantBufferSlotMask);
     }
 
-    if (reflection->NumArguments && (dirty_sampler || dirty_srv || uav_bound)) {
-      auto ArgumentTableQwords = reflection->ArgumentTableQwords;
-      auto offset = PreAllocateArgumentBuffer(ArgumentTableQwords << 3, 32);
-      EmitST([=, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
-        enc.encodeShaderResources<stage, kind>(reflection, arg, offset);
-      });
-      ShaderStage.Samplers.clear_dirty_mask(reflection->SamplerSlotMask);
-      ShaderStage.SRVs.clear_dirty_mask(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
-      if (stage == PipelineStage::Pixel || stage == PipelineStage::Compute) {
-        UAVBindingSet.clear_dirty_mask(reflection->UAVSlotMask);
+    if (reflection->NumArguments) {
+      if (dirty_sampler || dirty_srv || dirty_uav) {
+        auto ArgumentTableQwords = reflection->ArgumentTableQwords;
+        auto offset = PreAllocateArgumentBuffer(ArgumentTableQwords << 3, 32);
+        EmitST([=, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
+          enc.encodeShaderResources<stage, kind>(reflection, arg, offset);
+        });
+        ShaderStage.Samplers.clear_dirty_mask(reflection->SamplerSlotMask);
+        ShaderStage.SRVs.clear_dirty_mask(reflection->SRVSlotMaskHi, reflection->SRVSlotMaskLo);
+        if constexpr (stage == PipelineStage::Pixel || stage == PipelineStage::Compute) {
+          UAVBindingSet.clear_dirty_mask(reflection->UAVSlotMask);
+        } else {
+          non_pixel_uav_dirty_mask_[unsigned(stage)] &= ~reflection->UAVSlotMask;
+        }
+      } else if (uav_bound) {
+        EmitST([reflection, arg = managed_shader->arguments_info()](ArgumentEncodingContext &enc) {
+          enc.trackShaderUAVs<stage>(reflection, arg);
+        });
       }
     }
   }
@@ -3506,8 +3520,11 @@ public:
         }
         if constexpr (stage == PipelineStage::Compute) {
           state_.ComputeStageUAV.UAVs.set_dirty();
-        } else {
+        } else if constexpr (stage == PipelineStage::Pixel) {
           state_.OutputMerger.UAVs.set_dirty();
+        } else if (auto managed = ShaderStage.Shader->GetManagedShader();
+                   managed && managed->reflection().UAVSlotMask) {
+          non_pixel_uav_dirty_mask_[unsigned(stage)] = ~0ull;
         }
       } else {
         D3D11_ASSERT(0 && "unexpected shader object");
@@ -3777,6 +3794,47 @@ public:
     }
   }
 
+  /**
+   * Emits a state command binding a UAV buffer (with counter) or texture to the encoding context.
+   */
+  template <PipelineStage Stage>
+  void
+  EmitBindUnorderedAccessView(unsigned Slot, D3D11UnorderedAccessView *pUAV) {
+    if (auto buffer = pUAV->buffer()) {
+      EmitST([Slot, buffer = std::move(buffer), viewId = pUAV->viewId(), counter = pUAV->counter(),
+              slice = pUAV->bufferSlice()](ArgumentEncodingContext &enc) mutable {
+        enc.bindOutputBuffer<Stage>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
+      });
+    } else {
+      EmitST([Slot, texture = pUAV->texture(), viewId = pUAV->viewId()](ArgumentEncodingContext &enc) mutable {
+        enc.bindOutputTexture<Stage>(Slot, forward_rc(texture), viewId);
+      });
+    }
+  }
+
+  /**
+   * Marks an OM UAV slot dirty for pre-raster graphics stages independently of Pixel's clear_dirty_mask.
+   */
+  void
+  MarkNonPixelUAVSlotDirty(unsigned slot) {
+    if (slot >= D3D11_1_UAV_SLOT_COUNT)
+      return;
+    uint64_t bit = 1ull << slot;
+    non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Vertex)] |= bit;
+    non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Geometry)] |= bit;
+    non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Hull)] |= bit;
+    non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Domain)] |= bit;
+  }
+
+  /**
+   * Marks an OM UAV slot dirty for both Pixel and pre-raster graphics stages.
+   */
+  void
+  MarkOutputMergerUAVSlotDirty(unsigned slot) {
+    state_.OutputMerger.UAVs.set_dirty(slot);
+    MarkNonPixelUAVSlotDirty(slot);
+  }
+
   void
   UpdateUAVCounter(D3D11UnorderedAccessView *uav, uint32_t value) {
     if (!uav->hasCounter())
@@ -3786,6 +3844,14 @@ public:
         return;
       enc.queue().counter_pool.updateCounter(counter, value);
     });
+    for (const auto &[slot, bound] : state_.ComputeStageUAV.UAVs) {
+      if (bound.RawPointer == uav)
+        state_.ComputeStageUAV.UAVs.set_dirty(slot);
+    }
+    for (const auto &[slot, bound] : state_.OutputMerger.UAVs) {
+      if (bound.RawPointer == uav)
+        MarkOutputMergerUAVSlotDirty(slot);
+    }
   }
 
 #pragma endregion
@@ -4567,6 +4633,7 @@ public:
         state_.StreamOutput.Targets.set_dirty();
     }
     state_.OutputMerger.UAVs.set_dirty();
+    non_pixel_uav_dirty_mask_.fill(~0ull);
     dirty_state.set(
         DirtyState::BlendFactorAndStencilRef, DirtyState::RasterizerState, DirtyState::DepthStencilState,
         DirtyState::Viewport, DirtyState::Scissors
@@ -4891,6 +4958,9 @@ public:
       state_.ShaderStages[PipelineStage::Domain].ConstantBuffers.set_dirty();
       state_.ShaderStages[PipelineStage::Domain].SRVs.set_dirty();
       state_.ShaderStages[PipelineStage::Domain].Samplers.set_dirty();
+      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Vertex)] = ~0ull;
+      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Hull)] = ~0ull;
+      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Domain)] = ~0ull;
       previous_render_pipeline_state = CommandBufferState::TessellationRenderPipelineReady;
     }
 
@@ -4932,6 +5002,8 @@ public:
       state_.ShaderStages[PipelineStage::Geometry].ConstantBuffers.set_dirty();
       state_.ShaderStages[PipelineStage::Geometry].SRVs.set_dirty();
       state_.ShaderStages[PipelineStage::Geometry].Samplers.set_dirty();
+      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Vertex)] = ~0ull;
+      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Geometry)] = ~0ull;
       previous_render_pipeline_state = CommandBufferState::GeometryRenderPipelineReady;
     }
 
@@ -4983,6 +5055,7 @@ public:
       state_.ShaderStages[PipelineStage::Vertex].ConstantBuffers.set_dirty();
       state_.ShaderStages[PipelineStage::Vertex].SRVs.set_dirty();
       state_.ShaderStages[PipelineStage::Vertex].Samplers.set_dirty();
+      non_pixel_uav_dirty_mask_[unsigned(PipelineStage::Vertex)] = ~0ull;
       previous_render_pipeline_state = CommandBufferState::RenderPipelineReady;
     }
 
@@ -5327,6 +5400,7 @@ protected:
   uint64_t max_object_threadgroups_;
   bool optimize_state_updates_;
   bool skip_copy_on_clear_deferred_pfv_;
+  std::array<uint64_t, 5> non_pixel_uav_dirty_mask_ = {};
 
 public:
   MTLD3D11DeviceContextImplBase(MTLD3D11Device *pDevice, ContextInternalState &ctx_state, ContextInternalState::device_mutex_t &mutex) :

@@ -302,6 +302,81 @@ TextureMetadata(uint32_t array_length, float min_lod) {
   return ((uint64_t)array_length << 32) | (uint64_t)std::bit_cast<uint32_t>(min_lod);
 }
 
+template <PipelineStage stage, PipelineKind kind, bool encode>
+static void
+processShaderUAVArgument(
+    ArgumentEncodingContext &ctx, const MTL_SM50_SHADER_ARGUMENT &arg,
+    const UnorderedAccessViewBinding &uav, uint64_t *encoded_buffer
+) {
+  int access_flags = ((arg.Flags >> 10) & 3) | ResourceAccess::UAV;
+
+  if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
+    if (uav.buffer.ptr()) {
+      auto [uav_alloc, offset] = ctx.access<stage>(uav.buffer, uav.slice.byteOffset, uav.slice.byteLength, access_flags);
+      if constexpr (encode) {
+        bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
+        encoded_buffer[arg.StructurePtrOffset] = uav_alloc->gpuAddress() + offset + uav.slice.byteOffset;
+        encoded_buffer[arg.StructurePtrOffset + 1] = uav.slice.byteLength;
+        ctx.makeResident<stage, kind>(uav.buffer.ptr(), read, write);
+      } else {
+        (void)uav_alloc;
+        (void)offset;
+      }
+    } else if constexpr (encode) {
+      encoded_buffer[arg.StructurePtrOffset] = 0;
+      encoded_buffer[arg.StructurePtrOffset + 1] = 0;
+    }
+  } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
+    if (uav.buffer.ptr()) {
+      assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
+      auto [view, offset] = ctx.access<stage>(uav.buffer, uav.viewId, access_flags);
+      if constexpr (encode) {
+        bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
+        encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
+        encoded_buffer[arg.StructurePtrOffset + 1] =
+            ((uint64_t)uav.slice.elementCount << 32) | (uint64_t)(uav.slice.firstElement + offset);
+        ctx.makeResident<stage, kind>(uav.buffer.ptr(), uav.viewId, read, write);
+      } else {
+        (void)view;
+        (void)offset;
+      }
+    } else if (uav.texture.ptr()) {
+      assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
+      auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
+      auto &view = ctx.access<stage>(uav.texture, viewIdChecked, access_flags);
+      if constexpr (encode) {
+        bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
+        encoded_buffer[arg.StructurePtrOffset] = view.gpuResourceID;
+        encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(uav.texture->arrayLength(viewIdChecked), 0);
+        ctx.makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
+      } else {
+        (void)view;
+      }
+    } else if constexpr (encode) {
+      encoded_buffer[arg.StructurePtrOffset] = 0;
+      encoded_buffer[arg.StructurePtrOffset + 1] = 0;
+    }
+  }
+  if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER) {
+    if (uav.counter) {
+      auto [counter_alloc, offset] = ctx.access<stage>(uav.counter);
+      if constexpr (encode) {
+        encoded_buffer[arg.StructurePtrOffset + 2] = counter_alloc->gpuAddress() + offset;
+        ctx.makeResident<stage, kind>(uav.counter.ptr());
+      } else {
+        (void)counter_alloc;
+        (void)offset;
+      }
+    } else if constexpr (encode) {
+      /*
+       * potentially cause gpu pagefault, even providing a dummy buffer doesn't improve since the returned
+       * counter value is likely to be used as an index to another read/write operation.
+       */
+      encoded_buffer[arg.StructurePtrOffset + 2] = 0;
+    }
+  }
+}
+
 template <PipelineStage stage, PipelineKind kind>
 void
 ArgumentEncodingContext::encodeShaderResources(
@@ -372,52 +447,7 @@ ArgumentEncodingContext::encodeShaderResources(
       break;
     }
     case SM50BindingType::UAV: {
-      auto &uav = UAVBindingSet[arg.SM50BindingSlot];
-      bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
-      int access_flags =  ((arg.Flags >> 10) & 3) | ResourceAccess::UAV;
-
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_BUFFER) {
-        if (uav.buffer.ptr()) {
-          auto [uav_alloc, offset] = access<stage>(uav.buffer, uav.slice.byteOffset, uav.slice.byteLength, access_flags);
-          encoded_buffer[arg.StructurePtrOffset] = uav_alloc->gpuAddress() + offset + uav.slice.byteOffset;
-          encoded_buffer[arg.StructurePtrOffset + 1] = uav.slice.byteLength;
-          makeResident<stage, kind>(uav.buffer.ptr(), read, write);
-        } else {
-          encoded_buffer[arg.StructurePtrOffset] = 0;
-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-        }
-      } else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE) {
-        if (uav.buffer.ptr()) {
-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET);
-          auto [view, offset] = access<stage>(uav.buffer, uav.viewId, access_flags);
-          encoded_buffer[arg.StructurePtrOffset] = view.gpu_resource_id;
-          encoded_buffer[arg.StructurePtrOffset + 1] =
-              ((uint64_t)uav.slice.elementCount << 32) | (uint64_t)(uav.slice.firstElement + offset);
-          makeResident<stage, kind>(uav.buffer.ptr(), uav.viewId, read, write);
-        } else if (uav.texture.ptr()) {
-          assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
-          auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
-          encoded_buffer[arg.StructurePtrOffset] = access<stage>(uav.texture, viewIdChecked, access_flags).gpuResourceID;
-          encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(uav.texture->arrayLength(viewIdChecked), 0);
-          makeResident<stage, kind>(uav.texture.ptr(), viewIdChecked, read, write);
-        } else {
-          encoded_buffer[arg.StructurePtrOffset] = 0;
-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
-        }
-      }
-      if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER) {
-        if (uav.counter) {
-          auto [counter_alloc, offset] = access<stage>(uav.counter);
-          encoded_buffer[arg.StructurePtrOffset + 2] = counter_alloc->gpuAddress() + offset;
-          makeResident<stage, kind>(uav.counter.ptr());
-        } else {
-          /*
-           * potentially cause gpu pagefault, even providing a dummy buffer doesn't improve since the returned
-           * counter value is likely to be used as an index to another read/write operation.
-           */
-          encoded_buffer[arg.StructurePtrOffset + 2] = 0;
-        }
-      }
+      processShaderUAVArgument<stage, kind, true>(*this, arg, UAVBindingSet[arg.SM50BindingSlot], encoded_buffer);
       break;
     }
     }
@@ -451,6 +481,43 @@ ArgumentEncodingContext::encodeShaderResources(
     } else {
       assert(0 && "Not implemented or unreachable");
     }
+  }
+}
+
+template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Vertex>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Pixel>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Hull>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Domain>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Geometry>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+template void ArgumentEncodingContext::trackShaderUAVs<PipelineStage::Compute>(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+);
+
+template <PipelineStage stage>
+void
+ArgumentEncodingContext::trackShaderUAVs(
+    const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+) {
+  auto BindingCount = reflection->NumArguments;
+  auto &UAVBindingSet = stage == PipelineStage::Compute ? cs_uav_ : om_uav_;
+
+  for (unsigned i = 0; i < BindingCount; i++) {
+    auto &arg = arguments[i];
+    if (arg.Type != SM50BindingType::UAV)
+      continue;
+    processShaderUAVArgument<stage, PipelineKind::Ordinary, false>(
+        *this, arg, UAVBindingSet[arg.SM50BindingSlot], nullptr
+    );
   }
 }
 

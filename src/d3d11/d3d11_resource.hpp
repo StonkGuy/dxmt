@@ -216,6 +216,10 @@ public:
     auto &texture = resource_->texture();
     if (!texture || !texture->current())
       return E_FAIL;
+    // a texture with deferred pixel-format-view usage can be renamed on the encode thread (multisampled typeless
+    // render targets only; no consumer takes those)
+    if (texture->defersPixelFormatView())
+      return E_INVALIDARG;
     HRESULT hr = context_->FlushForExport(pSharedEvent, pSignalValue);
     if (FAILED(hr))
       return hr;

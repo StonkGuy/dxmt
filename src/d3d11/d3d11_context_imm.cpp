@@ -644,6 +644,8 @@ public:
   void
   Commit() override {
     promote_flush = false;
+    // promotions emitted so far are in the committed chunk; don't keep their textures alive
+    pixel_format_view_promotions_.clear();
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
     ctx_state.cmd_queue.CommitCurrentChunk();
     ctx_state.has_dirty_op_since_last_event = false;

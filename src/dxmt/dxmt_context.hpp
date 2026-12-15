@@ -727,6 +727,13 @@ public:
       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
   );
   void resolveTexture(Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view);
+
+  /**
+   * Gives a texture created with deferred pixel-format-view usage (see `Texture::deferPixelFormatView()`) an
+   * allocation that has the usage: copies the current allocation into a new one and renames. Must be encoded outside
+   * any encoder and before the first use of the view that needs it. No-op once promoted.
+   */
+  void promotePixelFormatView(Rc<Texture> &&texture);
   void discardTexture(Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource);
   bool isTextureDiscarded(Rc<Texture> const &texture, uint64_t viewId, unsigned planeBit) const;
 

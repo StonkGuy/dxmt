@@ -532,6 +532,39 @@ ArgumentEncodingContext::resolveTexture(
 };
 
 void
+ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture) {
+  assert(!encoder_current);
+  if (!texture->pixelFormatViewPending())
+    return;
+  auto old_allocation = texture->current();
+  if (!old_allocation || (old_allocation->usage() & WMTTextureUsagePixelFormatView)) {
+    texture->markPixelFormatViewPromoted();
+    return;
+  }
+  auto flags = old_allocation->flags();
+  flags.clr(TextureAllocationFlag::AllocatedOnHeap);
+  flags.set(TextureAllocationFlag::PixelFormatView);
+  auto new_allocation = texture->allocate(flags);
+
+  startBlitPass();
+  retainAllocation(old_allocation);
+  for (auto &tracker : old_allocation->fenceTrackers)
+    track<PipelineStage::Compute>(tracker, ResourceAccess::Read);
+  auto &cmd = encodeBlitCommand<wmtcmd_blit_copy_texture>();
+  cmd.type = WMTBlitCommandCopyTexture;
+  cmd.src = old_allocation->texture().handle;
+  cmd.dst = new_allocation->texture().handle;
+  texture->rename(std::move(new_allocation));
+  auto allocation = texture->current();
+  retainAllocation(allocation);
+  for (auto &tracker : allocation->fenceTrackers)
+    track<PipelineStage::Compute>(tracker, ResourceAccess::Write);
+  endPass();
+
+  texture->markPixelFormatViewPromoted();
+}
+
+void
 ArgumentEncodingContext::discardTexture(
     Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource
 ) {

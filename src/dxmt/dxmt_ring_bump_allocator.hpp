@@ -6,6 +6,7 @@
 #include "thread.hpp"
 #include "util_math.hpp"
 #include "wsi_platform.hpp"
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <queue>

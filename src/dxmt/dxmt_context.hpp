@@ -543,6 +543,13 @@ public:
       const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments,
       uint64_t argument_buffer_offset
   );
+  /**
+   * Records UAV access tracking for intrapass barriers without re-encoding shader argument buffers.
+   */
+  template <PipelineStage stage>
+  void trackShaderUAVs(
+      const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+  );
   template <PipelineKind kind> void encodeStreamOutputBuffers(uint64_t offset);
 
   void retainAllocation(Allocation* allocation);

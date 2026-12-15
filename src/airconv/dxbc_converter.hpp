@@ -9,6 +9,7 @@
 #include <variant>
 #include <vector>
 
+#include "llvm/ADT/SmallVector.h"
 #include "DXBCParser/DXBCUtils.h"
 #include "air_signature.hpp"
 #include "air_type.hpp"
@@ -123,6 +124,7 @@ struct context;
 struct register_file {
   llvm::Value *ptr_int4 = nullptr;
   llvm::Value *ptr_float4 = nullptr;
+  llvm::SmallVector<llvm::AllocaInst *, 64> temp_allocas{};
 };
 
 struct indexable_register_file {

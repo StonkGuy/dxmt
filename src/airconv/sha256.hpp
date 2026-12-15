@@ -18,8 +18,14 @@ http://csrc.nist.gov/publications/fips/fips180-2/fips180-2withchangenotice.pdf
 #define __METALLIB_SHA256_HPP__
 
 /*************************** HEADER FILES ***************************/
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#endif
 
 /****************************** MACROS ******************************/
 #define SHA256_BLOCK_SIZE 32 // SHA256 outputs a 32 byte digest
@@ -49,8 +55,10 @@ static_assert(sizeof(sha256_hash) == SHA256_BLOCK_SIZE, "invalid hash size");
 #define SHA256_SIG1(x)                                                         \
   (SHA256_ROTRIGHT(x, 17) ^ SHA256_ROTRIGHT(x, 19) ^ ((x) >> 10))
 
-/**************************** VARIABLES *****************************/
-static constexpr const uint32_t k[64]{
+/*********************** FUNCTION DEFINITIONS ***********************/
+namespace sha256_detail {
+
+inline constexpr uint32_t k[64]{
     0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1,
     0x923F82A4, 0xAB1C5ED5, 0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3,
     0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174, 0xE49B69C1, 0xEFBE4786,
@@ -63,9 +71,35 @@ static constexpr const uint32_t k[64]{
     0x5B9CCA4F, 0x682E6FF3, 0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208,
     0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2};
 
-/*********************** FUNCTION DEFINITIONS ***********************/
-static inline sha256_hash compute_sha256_hash(const uint8_t *data,
-                                              const size_t size) {
+inline uint32_t load_be32(const uint8_t *p) {
+  uint32_t v;
+  std::memcpy(&v, p, sizeof(v));
+  if constexpr (std::endian::native == std::endian::little) {
+#if defined(__clang__) || defined(__GNUC__)
+    return __builtin_bswap32(v);
+#else
+    return ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) |
+           ((v & 0x00FF0000u) >> 8u) | ((v & 0xFF000000u) >> 24u);
+#endif
+  } else {
+    return v;
+  }
+}
+
+inline void store_be32(uint8_t *p, uint32_t v) {
+  if constexpr (std::endian::native == std::endian::little) {
+#if defined(__clang__) || defined(__GNUC__)
+    v = __builtin_bswap32(v);
+#else
+    v = ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) |
+        ((v & 0x00FF0000u) >> 8u) | ((v & 0xFF000000u) >> 24u);
+#endif
+  }
+  std::memcpy(p, &v, sizeof(v));
+}
+
+inline sha256_hash compute_sha256_hash_portable(const uint8_t *data,
+                                                const size_t size) {
   // init
   struct {
     uint8_t data[64];
@@ -76,13 +110,11 @@ static inline sha256_hash compute_sha256_hash(const uint8_t *data,
   } ctx;
 
   // transform
-  const auto sha256_transform = [&ctx]() {
-    uint32_t a, b, c, d, e, f, g, h, i, j, t1, t2, m[64];
+  const auto sha256_transform = [&ctx](const uint8_t *block) {
+    uint32_t a, b, c, d, e, f, g, h, i, t1, t2, m[64];
 
-    for (i = 0, j = 0; i < 16; ++i, j += 4) {
-      m[i] = (uint32_t(ctx.data[j]) << 24u) |
-             (uint32_t(ctx.data[j + 1]) << 16u) |
-             (uint32_t(ctx.data[j + 2]) << 8u) | uint32_t(ctx.data[j + 3]);
+    for (i = 0; i < 16; ++i) {
+      m[i] = load_be32(block + i * 4);
     }
     for (; i < 64; ++i) {
       m[i] =
@@ -121,15 +153,18 @@ static inline sha256_hash compute_sha256_hash(const uint8_t *data,
     ctx.state[7] += h;
   };
 
-  // update
-  for (size_t i = 0; i < size; ++i) {
-    ctx.data[ctx.datalen] = data[i];
-    ++ctx.datalen;
-    if (ctx.datalen == 64) {
-      sha256_transform();
-      ctx.bitlen += 512;
-      ctx.datalen = 0;
-    }
+  // update in 64-byte blocks
+  size_t remaining = size;
+  const uint8_t *ptr = data;
+  while (remaining >= 64) {
+    sha256_transform(ptr);
+    ptr += 64;
+    remaining -= 64;
+    ctx.bitlen += 512;
+  }
+  if (remaining > 0) {
+    std::memcpy(ctx.data, ptr, remaining);
+    ctx.datalen = uint32_t(remaining);
   }
 
   // final
@@ -138,20 +173,20 @@ static inline sha256_hash compute_sha256_hash(const uint8_t *data,
   // Pad whatever data is left in the buffer.
   if (ctx.datalen < 56) {
     ctx.data[pad_idx++] = 0x80;
-    while (pad_idx < 56) {
-      ctx.data[pad_idx++] = 0x00;
+    if (pad_idx < 56) {
+      std::memset(ctx.data + pad_idx, 0, 56 - pad_idx);
     }
   } else {
     ctx.data[pad_idx++] = 0x80;
-    while (pad_idx < 64) {
-      ctx.data[pad_idx++] = 0x00;
+    if (pad_idx < 64) {
+      std::memset(ctx.data + pad_idx, 0, 64 - pad_idx);
     }
-    sha256_transform();
-    memset(ctx.data, 0, 56);
+    sha256_transform(ctx.data);
+    std::memset(ctx.data, 0, 56);
   }
 
   // Append to the padding the total message's length in bits and transform.
-  ctx.bitlen += ctx.datalen * 8;
+  ctx.bitlen += uint64_t(ctx.datalen) * 8;
   ctx.data[63] = uint8_t(ctx.bitlen & 0xFFull);
   ctx.data[62] = uint8_t((ctx.bitlen >> 8ull) & 0xFFull);
   ctx.data[61] = uint8_t((ctx.bitlen >> 16ull) & 0xFFull);
@@ -160,24 +195,47 @@ static inline sha256_hash compute_sha256_hash(const uint8_t *data,
   ctx.data[58] = uint8_t((ctx.bitlen >> 40ull) & 0xFFull);
   ctx.data[57] = uint8_t((ctx.bitlen >> 48ull) & 0xFFull);
   ctx.data[56] = uint8_t((ctx.bitlen >> 56ull) & 0xFFull);
-  sha256_transform();
+  sha256_transform(ctx.data);
 
   // Since this implementation uses little endian byte ordering and SHA uses
   // big endian, reverse all the bytes when copying the final state to the
   // output hash.
   sha256_hash ret;
-  for (uint32_t i = 0; i < 4; ++i) {
-    ret.hash[i] = (ctx.state[0] >> (24 - i * 8)) & 0x000000FF;
-    ret.hash[i + 4] = (ctx.state[1] >> (24 - i * 8)) & 0x000000FF;
-    ret.hash[i + 8] = (ctx.state[2] >> (24 - i * 8)) & 0x000000FF;
-    ret.hash[i + 12] = (ctx.state[3] >> (24 - i * 8)) & 0x000000FF;
-    ret.hash[i + 16] = (ctx.state[4] >> (24 - i * 8)) & 0x000000FF;
-    ret.hash[i + 20] = (ctx.state[5] >> (24 - i * 8)) & 0x000000FF;
-    ret.hash[i + 24] = (ctx.state[6] >> (24 - i * 8)) & 0x000000FF;
-    ret.hash[i + 28] = (ctx.state[7] >> (24 - i * 8)) & 0x000000FF;
+  for (uint32_t i = 0; i < 8; ++i) {
+    store_be32(ret.hash + i * 4, ctx.state[i]);
   }
 
   return ret;
+}
+
+} // namespace sha256_detail
+
+inline sha256_hash compute_sha256_hash(const uint8_t *data,
+                                       const size_t size) {
+#ifdef __APPLE__
+  sha256_hash ret;
+  const uint8_t *safe_data = data ? data : reinterpret_cast<const uint8_t *>("");
+  if (size <= static_cast<size_t>(std::numeric_limits<CC_LONG>::max())) {
+    CC_SHA256(safe_data, static_cast<CC_LONG>(size), ret.hash);
+    return ret;
+  }
+  CC_SHA256_CTX ctx;
+  CC_SHA256_Init(&ctx);
+  size_t remaining = size;
+  const uint8_t *ptr = safe_data;
+  constexpr size_t kMaxChunk = std::numeric_limits<CC_LONG>::max();
+  while (remaining > 0) {
+    CC_LONG chunk =
+        static_cast<CC_LONG>(remaining > kMaxChunk ? kMaxChunk : remaining);
+    CC_SHA256_Update(&ctx, ptr, chunk);
+    ptr += chunk;
+    remaining -= chunk;
+  }
+  CC_SHA256_Final(ret.hash, &ctx);
+  return ret;
+#else
+  return sha256_detail::compute_sha256_hash_portable(data, size);
+#endif
 }
 
 // cleanup

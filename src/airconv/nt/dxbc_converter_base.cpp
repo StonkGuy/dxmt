@@ -21,6 +21,7 @@
 #include "air_builder.hpp"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Value.h"
@@ -204,32 +205,40 @@ Converter::LoadOperand(const SrcOperandInput &SrcOp, mask_t Mask) {
   return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
 }
 
+static llvm::AllocaInst *
+GetOrCreateTempAlloca(
+    io_binding_map &Res, llvm::Function *Fn, llvm::Type *TyInt, uint32_t RegId, uint32_t Comp, uint32_t Phase
+) {
+  if (Phase != ~0u)
+    assert(Phase < Res.phases.size());
+  auto &RegFile = Phase != ~0u ? Res.phases[Phase].temp : Res.temp;
+  size_t Index = size_t(RegId) * 4 + Comp;
+  if (Index >= RegFile.temp_allocas.size()) {
+    size_t OldSize = RegFile.temp_allocas.size();
+    size_t NewSize = (size_t(RegId) + 1) * 4;
+    RegFile.temp_allocas.resize(NewSize);
+    auto &EntryBB = Fn->getEntryBlock();
+    llvm::IRBuilder<> EntryBuilder(&EntryBB, EntryBB.getFirstInsertionPt());
+    for (size_t i = OldSize; i < NewSize; i++) {
+      RegFile.temp_allocas[i] = EntryBuilder.CreateAlloca(TyInt);
+    }
+  }
+  return RegFile.temp_allocas[Index];
+}
+
 llvm::Value *
 Converter::LoadOperand(const SrcOperandTemp &SrcOp, mask_t Mask) {
-
-  auto Handle = res.temp.ptr_int4;
-
-  if (SrcOp.phase != ~0u) {
-    Handle = res.phases[SrcOp.phase].temp.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
   auto TyInt = air.getIntTy();
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateShl(ir.getInt32(SrcOp.regid), 2), ir.getInt32(Comp))}
-    );
+    auto Ptr = GetOrCreateTempAlloca(res, ctx.function, TyInt, SrcOp.regid, (uint32_t)Comp, SrcOp.phase);
     auto ValueInt = ir.CreateLoad(TyInt, Ptr);
     return ApplySrcModifier(SrcOp._, ValueInt, Mask);
   }
 
   llvm::Value *ValueIntVec4 = llvm::PoisonValue::get(air.getIntTy(4));
   for (auto [DstComp, _] : EnumerateComponents(MemoryAccessMask(Mask, SrcOp._.swizzle))) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateShl(ir.getInt32(SrcOp.regid), 2), ir.getInt32(DstComp))}
-    );
+    auto Ptr = GetOrCreateTempAlloca(res, ctx.function, TyInt, SrcOp.regid, DstComp, SrcOp.phase);
     ValueIntVec4 = ir.CreateInsertElement(ValueIntVec4, ir.CreateLoad(TyInt, Ptr), DstComp);
   }
   return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
@@ -703,19 +712,10 @@ Converter::StoreOperandHull(const DstOperandIndexableOutput &DstOp, llvm::Value 
 void
 Converter::StoreOperand(const DstOperandTemp &DstOp, llvm::Value *Value) {
   auto ValueInt = ZExtAndBitcastToInt32(Value);
-
-  auto Handle = res.temp.ptr_int4;
-
-  if (DstOp.phase != ~0u) {
-    Handle = res.phases[DstOp.phase].temp.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
+  auto TyInt = air.getIntTy();
 
   for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
-    auto Ptr = ir.CreateInBoundsGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateShl(ir.getInt32(DstOp.regid), 2), ir.getInt32(DstComp))}
-    );
+    auto Ptr = GetOrCreateTempAlloca(res, ctx.function, TyInt, DstOp.regid, DstComp, DstOp.phase);
     ir.CreateStore(ExtractElement(ValueInt, SrcComp), Ptr);
   }
 }

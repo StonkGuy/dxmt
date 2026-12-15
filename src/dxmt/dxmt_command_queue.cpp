@@ -251,7 +251,7 @@ CommandQueue::WaitForFinishThread() {
           ERR("Device error at frame ", chunk.frame_, ": ", cmdbuf.error().description().getUTF8String());
         },
         [&](auto &log) { ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String()); });
-    signaled_event_seq.chunkFinished(chunk.chunk_event_id, failed);
+    signaled_event_seq.chunkFinished(chunk.chunk_event_id, failed, event);
 
     if (chunk.signal_frame_latency_fence_ != ~0ull)
       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);

@@ -43,6 +43,8 @@ if not fs.is_file(meson.current_source_dir() / '../../include/native/directx/d3d
 endif
 test('exportable-fence', executable('exportable-fence', 'exportable_fence.cpp',
      include_directories: exportable_fence_inc))
+test('airconv-sha256-sig', executable('airconv-sha256-sig', 'airconv_sha256_sig.cpp',
+     include_directories: [exportable_fence_inc, include_directories('../../src/airconv'), include_directories('../../libs/DXBCParser')]))
 test('context-state-dirty', executable('context-state-dirty', 'context_state_dirty.cpp',
      include_directories: inc))
 test('linear-texture-buffer-pool', executable('linear-texture-buffer-pool',

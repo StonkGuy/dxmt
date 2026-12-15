@@ -144,29 +144,30 @@ void setup_tgsm(
   }
 }
 
+static void init_temp_allocas(
+  register_file &temp, uint32_t temp_register_count,
+  llvm::Type *int_ty, llvm::IRBuilder<> &builder
+) {
+  const uint32_t total = 4 * temp_register_count;
+  temp.temp_allocas.resize(total);
+  for (uint32_t i = 0; i < total; i++) {
+    temp.temp_allocas[i] = builder.CreateAlloca(int_ty);
+  }
+}
+
 void setup_temp_register(
   const ShaderInfo *shader_info, io_binding_map &resource_map,
   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
 ) {
-  resource_map.temp.ptr_int4 = builder.CreateAlloca(
-    llvm::ArrayType::get(types._int, 4 * shader_info->tempRegisterCount)
-  );
-  resource_map.temp.ptr_float4 = builder.CreateBitCast(
-    resource_map.temp.ptr_int4,
-    llvm::ArrayType::get(types._float, 4 * shader_info->tempRegisterCount)
-      ->getPointerTo()
+  init_temp_allocas(
+    resource_map.temp, shader_info->tempRegisterCount, types._int, builder
   );
   for (auto &phase : shader_info->phases) {
     resource_map.phases.push_back({});
     auto &phase_temp = resource_map.phases.back();
 
-    phase_temp.temp.ptr_int4 = builder.CreateAlloca(
-      llvm::ArrayType::get(types._int, 4 * phase.tempRegisterCount)
-    );
-    phase_temp.temp.ptr_float4 = builder.CreateBitCast(
-      phase_temp.temp.ptr_int4,
-      llvm::ArrayType::get(types._float, 4 * phase.tempRegisterCount)
-        ->getPointerTo()
+    init_temp_allocas(
+      phase_temp.temp, phase.tempRegisterCount, types._int, builder
     );
 
     for (auto &[idx, info] : phase.indexableTempRegisterCounts) {
@@ -1323,7 +1324,9 @@ AIRCONV_API int SM50Compile(
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
 
-  runOptimizationPasses(*pModule);
+  runOptimizationPasses(
+    *pModule, shader_info.use_msad || shader_info.use_samplepos
+  );
 
   // Serialize AIR
   auto compiled = new SM50CompiledBitcodeInternal();
@@ -1383,7 +1386,7 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
     linkSamplePos(*pModule);
   linkTessellation(*pModule);
 
-  runOptimizationPasses(*pModule);
+  runOptimizationPasses(*pModule, true);
 
   // Serialize AIR
   auto compiled = new SM50CompiledBitcodeInternal();
@@ -1444,7 +1447,7 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
     linkSamplePos(*pModule);
   linkTessellation(*pModule);
   
-  runOptimizationPasses(*pModule);
+  runOptimizationPasses(*pModule, true);
 
   // Serialize AIR
   auto compiled = new SM50CompiledBitcodeInternal();
@@ -1503,7 +1506,9 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
 
-  runOptimizationPasses(*pModule);
+  runOptimizationPasses(
+    *pModule, shader_info.use_msad || shader_info.use_samplepos
+  );
 
   // Serialize AIR
   auto compiled = new SM50CompiledBitcodeInternal();
@@ -1563,7 +1568,9 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
   
-  runOptimizationPasses(*pModule);
+  runOptimizationPasses(
+    *pModule, shader_info.use_msad || shader_info.use_samplepos
+  );
 
   // Serialize AIR
   auto compiled = new SM50CompiledBitcodeInternal();

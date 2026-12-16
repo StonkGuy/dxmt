@@ -1,6 +1,7 @@
 #pragma once
 
 #include "winemetal.h"
+#include <type_traits>
 
 namespace dxmt {
 
@@ -28,13 +29,15 @@ IsSameAttachmentSubresource(const ViewRef &a, const ViewRef &b) {
          a->key.array_end == b->key.array_end;
 }
 
-template <typename ViewRef>
+template <typename AttViewRef, typename ContainerViewRef>
 inline bool
-IsAttachmentContainedInView(const ViewRef &att, const ViewRef &container) {
+IsAttachmentContainedInView(const AttViewRef &att, const ContainerViewRef &container) {
   if (!att || !container)
     return false;
-  if (att == container)
-    return true;
+  if constexpr (std::is_same_v<AttViewRef, ContainerViewRef>) {
+    if (att == container)
+      return true;
+  }
   return att->allocation == container->allocation &&
          container->key.mip_start <= att->key.mip_start &&
          container->key.mip_end >= att->key.mip_end &&
@@ -150,6 +153,33 @@ OptimizeRenderToDiscardStoreActions(RenderData *render, const DiscardData *disca
       }
     }
   }
+}
+
+/**
+ * When a DiscardView/DiscardResource follows a Clear encoder covering the
+ * discarded subresource and planes, clear the redundant Clear planes and return
+ * true when the entire Clear encoder has been superseded.
+ */
+template <typename ClearData, typename DiscardData>
+inline bool
+OptimizeClearToDiscard(ClearData *clear, const DiscardData *discard) {
+  if (!discard->attachment || !discard->discard_planes || !clear->attachment)
+    return false;
+  if (!IsAttachmentContainedInView(clear->attachment, discard->attachment))
+    return false;
+  if (clear->clear_dsv) {
+    clear->clear_dsv &= ~discard->discard_planes;
+    if (clear->clear_dsv == 0) {
+      clear->attachment = nullptr;
+      return true;
+    }
+    return false;
+  }
+  if (discard->discard_planes & 1) {
+    clear->attachment = nullptr;
+    return true;
+  }
+  return false;
 }
 
 } // namespace dxmt

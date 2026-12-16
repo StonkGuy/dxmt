@@ -1306,7 +1306,8 @@ public:
     if (auto tex = common->texture()) {
       if (tex->textureType() == WMTTextureType3D)
         return;
-      InvalidateCurrentPass(true);
+      if (IsTextureBoundToCurrentPass(tex.ptr()))
+        InvalidateCurrentPass(true);
       EmitOP([texture = std::move(tex)](ArgumentEncodingContext &enc) mutable {
         auto full_view = texture->fullView;
         enc.discardTexture(forward_rc(texture), full_view, 3, true);
@@ -1343,11 +1344,13 @@ public:
         return;
       if (!coversFullArea(rtv->description().Width, rtv->description().Height))
         return;
-      PromotePixelFormatView(tex.ptr(), CanSkipCopyForRTV(rtv));
-      InvalidateCurrentPass(true);
-      EmitOP([texture = std::move(tex), view = rtv->viewId()](ArgumentEncodingContext &enc) mutable {
+      if (IsTextureBoundToCurrentPass(tex.ptr()))
+        InvalidateCurrentPass(true);
+      bool skip_copy = CanSkipCopyForRTV(rtv);
+      EmitOP([texture = tex, view = rtv->viewId()](ArgumentEncodingContext &enc) mutable {
         enc.discardTexture(forward_rc(texture), view, 1, false);
       });
+      PromotePixelFormatView(tex.ptr(), skip_copy);
       return;
     }
 
@@ -1361,7 +1364,8 @@ public:
       unsigned planes = DepthStencilPlanarFlags(dsv->pixelFormat());
       if (!planes)
         return;
-      InvalidateCurrentPass(true);
+      if (IsTextureBoundToCurrentPass(tex.ptr()))
+        InvalidateCurrentPass(true);
       EmitOP([texture = std::move(tex), view = dsv->viewId(), planes](ArgumentEncodingContext &enc) mutable {
         enc.discardTexture(forward_rc(texture), view, planes, false);
       });
@@ -1375,7 +1379,8 @@ public:
         return;
       if (!coversFullArea(tex->width(uav->viewId()), tex->height(uav->viewId())))
         return;
-      InvalidateCurrentPass(true);
+      if (IsTextureBoundToCurrentPass(tex.ptr()))
+        InvalidateCurrentPass(true);
       EmitOP([texture = std::move(tex), view = uav->viewId()](ArgumentEncodingContext &enc) mutable {
         enc.discardTexture(forward_rc(texture), view, 1, false);
       });
@@ -2959,7 +2964,6 @@ public:
           auto rtv = static_cast<D3D11RenderTargetView *>(ppRenderTargetViews[rtv_index]);
           if (BoundRTVs[rtv_index].ptr() == rtv)
             continue;
-          PromotePixelFormatView(rtv->texturePtr());
           BoundRTVs[rtv_index] = rtv;
           should_invalidate_pass = true;
           OMResolveSRVHazard(rtv);
@@ -5436,6 +5440,31 @@ public:
   Emits `ArgumentEncodingContext::promotePixelFormatView` once per command stream for a texture whose deferred
   pixel-format-view usage became necessary (see `Texture::deferPixelFormatView()`), before any use of the view.
   */
+  bool
+  IsTextureBoundToCurrentPass(Texture *texture) const noexcept {
+    if (!texture || cmdbuf_state == CommandBufferState::Idle)
+      return false;
+    if (cmdbuf_state == CommandBufferState::ComputeEncoderActive ||
+        cmdbuf_state == CommandBufferState::ComputePipelineReady) {
+      for (const auto &[slot, entry] : state_.ComputeStageUAV.UAVs) {
+        if (entry.View && entry.View->texturePtr() == texture)
+          return true;
+      }
+      return false;
+    }
+    for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; ++i) {
+      if (state_.OutputMerger.RTVs[i] && state_.OutputMerger.RTVs[i]->texturePtr() == texture)
+        return true;
+    }
+    if (state_.OutputMerger.DSV && state_.OutputMerger.DSV->texturePtr() == texture)
+      return true;
+    for (const auto &[slot, entry] : state_.OutputMerger.UAVs) {
+      if (entry.View && entry.View->texturePtr() == texture)
+        return true;
+    }
+    return false;
+  }
+
   void
   PromotePixelFormatView(Texture *texture, bool skip_copy = false) {
     if (likely(!texture || !texture->pixelFormatViewPending()))

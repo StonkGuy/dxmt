@@ -247,8 +247,16 @@ struct ResolveEncoderData : EncoderData {
   TextureViewRef dst;
 };
 
+struct DiscardTarget {
+  TextureAllocation *allocation = nullptr;
+  TextureViewKey key{};
+
+  const DiscardTarget *operator->() const noexcept { return this; }
+  explicit operator bool() const noexcept { return allocation != nullptr; }
+};
+
 struct DiscardEncoderData : EncoderData {
-  TextureViewRef attachment;
+  DiscardTarget attachment;
   unsigned discard_planes;
   bool full_resource;
 };

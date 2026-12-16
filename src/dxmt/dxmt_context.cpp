@@ -859,6 +859,11 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip
   auto new_allocation = texture->allocate(flags);
 
   if (skip_copy) {
+    const size_t n = std::min(old_allocation->fenceTrackers.size(), new_allocation->fenceTrackers.size());
+    for (size_t i = 0; i < n; ++i) {
+      if (uint8_t planes = old_allocation->fenceTrackers[i].discardedPlanes())
+        new_allocation->fenceTrackers[i].markDiscarded(planes);
+    }
     texture->rename(std::move(new_allocation));
     texture->markPixelFormatViewPromoted();
     return;
@@ -886,7 +891,6 @@ void
 ArgumentEncodingContext::discardTexture(
     Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource
 ) {
-  assert(!encoder_current);
   if (!texture || !viewId || !planeMask)
     return;
   if (texture->textureType() == WMTTextureType3D)
@@ -908,14 +912,17 @@ ArgumentEncodingContext::discardTexture(
   retainAllocation(allocation);
   auto encoder_info = allocate<DiscardEncoderData>();
   encoder_info->type = EncoderType::Discard;
+  encoder_info->next = nullptr;
   encoder_info->id = ~0ull;
   encoder_info->fence_wait = {};
   encoder_info->fence_update = {};
-  encoder_info->attachment = texture->view(viewId, allocation);
+  encoder_info->attachment = DiscardTarget{allocation, view};
   encoder_info->discard_planes = planeMask;
   encoder_info->full_resource = fullResource;
-  encoder_current = encoder_info;
-  endPass();
+  // Append to completed encoders directly without ending an unrelated active encoder.
+  encoder_last->next = encoder_info;
+  encoder_last = encoder_info;
+  encoder_count_++;
 }
 
 bool
@@ -1882,10 +1889,20 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
   if (former->type == EncoderType::Discard)
     return DXMT_ENCODER_LIST_OP_SWAP;
   if (latter->type == EncoderType::Discard) {
+    auto discard = reinterpret_cast<DiscardEncoderData *>(latter);
     if (former->type == EncoderType::Render) {
       auto render = reinterpret_cast<RenderEncoderData *>(former);
-      auto discard = reinterpret_cast<DiscardEncoderData *>(latter);
       OptimizeRenderToDiscardStoreActions(render, discard);
+    } else if (former->type == EncoderType::Clear) {
+      auto clear = reinterpret_cast<ClearEncoderData *>(former);
+      if (clear->fence_wait.empty() && clear->fence_update.empty() &&
+          OptimizeClearToDiscard(clear, discard)) {
+        currentFrameStatistics().clear_pass_optimized++;
+        clear->~ClearEncoderData();
+        clear->next = nullptr;
+        clear->type = EncoderType::Null;
+        return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+      }
     }
     return DXMT_ENCODER_LIST_OP_SWAP;
   }

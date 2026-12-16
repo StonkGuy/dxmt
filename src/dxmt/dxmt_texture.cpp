@@ -195,11 +195,8 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
           !(allocation->usage() & WMTTextureUsagePixelFormatView) &&
           TextureViewNeedsPixelFormatView(allocation->descriptor->pixelFormat(), descriptor.format)
       )) {
-    // Deferred pixel-format-view texture: this view only becomes valid on the promoted allocation, so don't create
-    // an invalid Metal view on this one. Using it before promotion is a bug.
-    static std::atomic<bool> reported = false;
-    if (!reported.exchange(true))
-      ERR("TextureView: view format ", descriptor.format, " requested before pixel-format-view promotion");
+    // Deferred pixel-format-view texture: prepareAllocationViews() pre-creates all view slots eagerly;
+    // leave this slot null on unpromoted allocations without logging until/unless actually bound.
     return;
   }
   auto parent = allocation->texture();
@@ -486,7 +483,13 @@ Texture::view(TextureViewKey key, TextureAllocation* allocation) {
   if (unlikely(allocation->version_ != version_)) {
     prepareAllocationViews(allocation);
   }
-  return *allocation->cached_view_[key.index];
+  auto &v = *allocation->cached_view_[key.index];
+  if (unlikely(!v.texture && defer_pixel_format_view_ && !(allocation->usage() & WMTTextureUsagePixelFormatView))) {
+    static std::atomic<bool> reported = false;
+    if (!reported.exchange(true))
+      ERR("Texture::view: format-reinterpreting view used before pixel-format-view promotion");
+  }
+  return v;
 }
 
 TextureViewKey Texture::checkViewUseArray(TextureViewKey key, bool isArray) {

@@ -286,6 +286,11 @@ public:
     return mask != 0 && (discardedMask & mask) == mask;
   }
 
+  uint8_t
+  discardedPlanes() const noexcept {
+    return static_cast<uint8_t>(discardedMask);
+  }
+
   void
   clearDiscarded() {
     discardedMask = 0;

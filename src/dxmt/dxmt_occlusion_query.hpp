@@ -91,8 +91,10 @@ public:
   }
   void
   decRef() {
-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+      std::atomic_thread_fence(std::memory_order_acquire);
       delete this;
+    }
   }
 
   void
@@ -206,8 +208,10 @@ public:
 
   void
   decRef() {
-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+      std::atomic_thread_fence(std::memory_order_acquire);
       delete this;
+    }
   }
 
   static uint64_t
@@ -223,7 +227,7 @@ public:
   bool
   acquire(uint64_t min_bytes, Entry &out) {
     std::lock_guard<dxmt::mutex> lock(mutex_);
-    if (!open_)
+    if (!open_.load(std::memory_order_acquire))
       return false;
     // Prefer the smallest cached buffer that fits min_bytes.
     size_t best = entries_.size();
@@ -245,13 +249,17 @@ public:
 
   void
   recycle(Entry &&entry, uint64_t used_bytes) {
+    if (!open_.load(std::memory_order_acquire) || entry.capacity == 0 || entry.capacity > kMaxPooledBytes) {
+      destroyEntry(entry);
+      return;
+    }
     if (entry.mapped_memory && used_bytes > 0) {
       std::memset(entry.mapped_memory, 0, used_bytes < entry.capacity ? used_bytes : entry.capacity);
     }
     std::vector<Entry> dropped;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
-      if (!open_ || entry.capacity == 0 || entry.capacity > kMaxPooledBytes) {
+      if (!open_.load(std::memory_order_acquire)) {
         dropped.push_back(std::move(entry));
       } else {
         total_bytes_ += entry.capacity;
@@ -272,7 +280,7 @@ public:
     std::vector<Entry> drained;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
-      open_ = false;
+      open_.store(false, std::memory_order_release);
       drained.swap(entries_);
       total_bytes_ = 0;
     }
@@ -293,7 +301,7 @@ private:
 
   std::atomic<uint32_t> refcount_ = {0u};
   dxmt::mutex mutex_;
-  bool open_ = true;
+  std::atomic<bool> open_{true};
   uint64_t total_bytes_ = 0;
   std::vector<Entry> entries_;
   void (*free_placed_)(void *);
@@ -327,6 +335,8 @@ public:
             visibility_result_heap_info.length = alloc_len;
 #ifdef __i386__
             placed_memory_ = wsi::aligned_malloc(alloc_len, DXMT_PAGE_SIZE);
+            if (placed_memory_)
+              std::memset(placed_memory_, 0, alloc_len);
             visibility_result_heap_info.memory.set(placed_memory_);
 #endif
             visibility_result_heap = device.newBuffer(visibility_result_heap_info);
@@ -335,13 +345,14 @@ public:
         }
       }
   ~VisibilityResultReadback() {
+    void *mapped = visibility_result_heap_info.memory.get_accessible_or_null();
     for (auto query : queries) {
-      query->issue(seq_id, (uint64_t *)visibility_result_heap_info.memory.get(), num_results);
+      query->issue(seq_id, static_cast<uint64_t *>(mapped), num_results);
     }
     if (pool_.ptr() && visibility_result_heap) {
       VisibilityBufferPool::Entry entry;
       entry.buffer = std::move(visibility_result_heap);
-      entry.mapped_memory = visibility_result_heap_info.memory.get();
+      entry.mapped_memory = mapped;
       entry.placed_memory = placed_memory_;
       entry.capacity = pooled_capacity_;
       placed_memory_ = nullptr;
@@ -382,8 +393,10 @@ public:
   }
   void
   decRef() {
-    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+    if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+      std::atomic_thread_fence(std::memory_order_acquire);
       delete this;
+    }
   }
 
   bool

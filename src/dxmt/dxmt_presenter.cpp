@@ -119,12 +119,13 @@ Presenter::synchronizeLayerProperties() {
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()
   );
 
-  if (display_setting_throttle_.shouldQuery(now_ms)) {
+  uint64_t query_gen = 0;
+  if (display_setting_throttle_.shouldQuery(now_ms, &query_gen)) {
     display_setting_version = 0;
     WMTQueryDisplaySettingForLayer(
         layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
     );
-    display_setting_throttle_.markQueried(now_ms);
+    display_setting_throttle_.markQueried(now_ms, query_gen);
   }
 
   if (display_setting_version != display_setting_version_) {

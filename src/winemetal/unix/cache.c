@@ -49,6 +49,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
     NSString *dbPath = resolve_cache_dir(path, true);
     if (!dbPath) {
       NSLog(@"[CacheReader] Failed to resolve cache path");
+      [self release];
       return nil;
     }
     NSString *tableName = [NSString stringWithFormat:@"cache_%llu", version];
@@ -56,6 +57,8 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
         SQLITE_OK) {
       NSLog(@"[CacheReader] Failed to open DB: %s", sqlite3_errmsg(_db));
       sqlite3_close(_db);
+      _db = NULL;
+      [self release];
       return nil;
     }
 
@@ -63,6 +66,8 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
     if (sqlite3_prepare_v2(_db, sqlGet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
       NSLog(@"[CacheReader] Failed to prepare SELECT: %s", sqlite3_errmsg(_db));
       sqlite3_close(_db);
+      _db = NULL;
+      [self release];
       return nil;
     }
     pthread_mutex_init(&_lock, NULL);
@@ -113,6 +118,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
     NSString *dbPath = resolve_cache_dir(path, true);
     if (!dbPath) {
       NSLog(@"[CacheWriter] Failed to resolve cache path");
+      [self release];
       return nil;
     }
 
@@ -120,6 +126,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
     int fd = open([lockPath fileSystemRepresentation], O_RDWR | O_CREAT, 0666);
     if (fd < 0) {
       NSLog(@"[CacheWriter] Failed to open file for locking %@", lockPath);
+      [self release];
       return nil;
     }
     flock(fd, LOCK_EX);
@@ -129,8 +136,11 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL
         ) != SQLITE_OK) {
       NSLog(@"[CacheWriter] Failed to open DB: %s", sqlite3_errmsg(_db));
+      sqlite3_close(_db);
+      _db = NULL;
       flock(fd, LOCK_UN);
       close(fd);
+      [self release];
       return nil;
     }
 
@@ -156,6 +166,8 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
     if (sqlite3_prepare_v2(_db, sqlSet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
       NSLog(@"[CacheWriter] Failed to prepare INSERT: %s", sqlite3_errmsg(_db));
       sqlite3_close(_db);
+      _db = NULL;
+      [self release];
       return nil;
     }
   }

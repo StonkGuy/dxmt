@@ -212,7 +212,7 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
 
 TextureAllocation::TextureAllocation(
     Texture *descriptor, WMT::Device device, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer,
-    uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, bool placed_buffer,
+    uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, void *placed_buffer,
     const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
 ) :
     descriptor(descriptor),
@@ -261,7 +261,7 @@ void
 TextureAllocation::free(){
   cached_view_.clear();
   if (buffer_ && device_ &&
-      LinearTextureBufferPoolable(flags_, placed_buffer_, PoolLinearTextureBuffers())) {
+      LinearTextureBufferPoolable(flags_, placed_buffer_ != nullptr, PoolLinearTextureBuffers())) {
     obj_ = nullptr;
     auto [residency_set, residency_object, residency_bytes] = takeResidency();
     GlobalBufferPool().release(
@@ -275,7 +275,8 @@ TextureAllocation::free(){
 #ifdef __i386__
   if (placed_buffer_) {
     buffer_ = nullptr;
-    wsi::aligned_free(mappedMemory);
+    wsi::aligned_free(placed_buffer_);
+    placed_buffer_ = nullptr;
   }
 #endif
   delete this;
@@ -394,29 +395,30 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
     buffer_info.length = bytes_per_image_;
     buffer_info.options = options;
     buffer_info.memory.set(nullptr);
-    bool placed_buffer = false;
+    void *placed_buffer = nullptr;
 #ifdef __i386__
-    placed_buffer = true;
-    buffer_info.memory.set(wsi::aligned_malloc(bytes_per_image_, DXMT_PAGE_SIZE));
+    placed_buffer = wsi::aligned_malloc(bytes_per_image_, DXMT_PAGE_SIZE);
+    buffer_info.memory.set(placed_buffer);
 #endif
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address = 0;
     void *mapped = nullptr;
+    uint64_t buffer_length = buffer_info.length;
     Rc<ResidencySetTracker> residency_set;
     WMT::Allocation residency_object;
     uint64_t residency_bytes = 0;
-    bool poolable = LinearTextureBufferPoolable(flags, placed_buffer, PoolLinearTextureBuffers());
+    bool poolable = LinearTextureBufferPoolable(flags, placed_buffer != nullptr, PoolLinearTextureBuffers());
     if (!poolable ||
         !GlobalBufferPool().acquire(
             device_.handle, buffer_info.length, buffer_info.options, buffer, gpu_address, mapped, residency_set,
-            residency_object, &residency_bytes
+            residency_object, &residency_bytes, true, &buffer_length
         )) {
       buffer = device_.newBuffer(buffer_info);
       gpu_address = buffer_info.gpu_address;
       mapped = buffer_info.memory.get_accessible_or_null();
     }
     auto *allocation = new TextureAllocation(
-        this, device_, std::move(buffer), mapped, gpu_address, buffer_info.length, buffer_info.options,
+        this, device_, std::move(buffer), mapped, gpu_address, buffer_length, buffer_info.options,
         placed_buffer, info, bytes_per_row_, flags
     );
     if (residency_set.ptr())

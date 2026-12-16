@@ -117,6 +117,11 @@ public:
     return info_.length;
   }
 
+  uint64_t
+  backingLength() const noexcept {
+    return backing_length_;
+  }
+
   void
   useSuballocation(uint32_t suballocation) noexcept {
     current_suballocation_ = suballocation;
@@ -167,6 +172,7 @@ private:
   WMT::Reference<WMT::Buffer> obj_;
   WMT::Device device_;
   WMTBufferInfo info_;
+  uint64_t backing_length_ = 0;
   uint32_t version_ = 0;
   Flags<BufferAllocationFlag> flags_;
   small_vector<std::unique_ptr<BufferView>, 1> cached_view_;

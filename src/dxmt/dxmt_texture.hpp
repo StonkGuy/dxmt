@@ -188,7 +188,7 @@ public:
 private:
   TextureAllocation(
       Texture *descriptor, WMT::Device device, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer,
-      uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, bool placed_buffer,
+      uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options, void *placed_buffer,
       const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
   );
   TextureAllocation(
@@ -207,7 +207,7 @@ private:
   uint64_t buffer_length_ = 0;
   uint64_t buffer_options_ = 0;
   uint64_t buffer_gpu_address_ = 0;
-  bool placed_buffer_ = false;
+  void *placed_buffer_ = nullptr;
   uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
   uint64_t estimated_bytes_ = 0;

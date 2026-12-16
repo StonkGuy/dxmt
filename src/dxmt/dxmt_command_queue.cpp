@@ -18,6 +18,7 @@
  */
 
 #include "dxmt_command_queue.hpp"
+#include "dxmt_buffer_pool.hpp"
 #include "dxmt_command_buffer_finish.hpp"
 #include "Metal.hpp"
 #include "dxmt_statistics.hpp"
@@ -144,8 +145,12 @@ CommandQueue::~CommandQueue() {
   };
   if (visibility_pool_.ptr())
     visibility_pool_->shutdown();
-  if (residency_set.ptr())
+  counter_pool.clear();
+  argument_encoding_ctx.setResidencySet(nullptr);
+  if (residency_set.ptr()) {
+    GlobalBufferPool().detachResidencySet(residency_set.ptr());
     residency_set->commit();
+  }
   event_listener_thread.join();
   TRACE("Destructed command queue");
 }

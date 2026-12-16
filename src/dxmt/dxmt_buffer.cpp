@@ -73,13 +73,14 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
     info_.memory.set(placed_buffer);
   }
+  backing_length_ = info_.length;
   Rc<ResidencySetTracker> residency_set;
   WMT::Allocation residency_object;
   uint64_t residency_bytes = 0;
   if (flags_.test(BufferAllocationFlag::CpuPlaced) ||
       !GlobalBufferPool().acquire(
           device_.handle, info_.length, info_.options, obj_, gpuAddress_, mappedMemory_, residency_set,
-          residency_object, &residency_bytes, !flags_.test(BufferAllocationFlag::NoZeroInit)
+          residency_object, &residency_bytes, !flags_.test(BufferAllocationFlag::NoZeroInit), &backing_length_
       )) {
     obj_ = device.newBuffer(info_);
     gpuAddress_ = info_.gpu_address;
@@ -94,6 +95,7 @@ BufferAllocation::BufferAllocation(
     uint64_t heap_offset
 ) :
     info_(info),
+    backing_length_(info.length),
     flags_(flags) {
   info_.length = info_.length;
   suballocation_size_ = info_.length;
@@ -115,7 +117,7 @@ BufferAllocation::free() {
     cached_view_.clear();
     auto [residency_set, residency_object, residency_bytes] = takeResidency();
     GlobalBufferPool().release(
-        device_.handle, info_.length, info_.options, std::move(obj_), gpuAddress_, mappedMemory_,
+        device_.handle, backing_length_, info_.options, std::move(obj_), gpuAddress_, mappedMemory_,
         std::move(residency_set), residency_object, residency_bytes
     );
   } else {

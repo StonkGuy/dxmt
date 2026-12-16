@@ -569,7 +569,7 @@ public:
       return false;
     if (likely(allocation->isResidentIn(residency_set_)))
       return true;
-    return allocation->tryUseResidencySet(residency_set_, allocation->buffer(), allocation->length());
+    return allocation->tryUseResidencySet(residency_set_, allocation->buffer(), allocation->backingLength());
   }
 
   bool

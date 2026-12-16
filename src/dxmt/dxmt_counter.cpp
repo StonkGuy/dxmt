@@ -98,6 +98,14 @@ CounterPool::updateCounter(const Rc<Counter> &counter, uint32_t new_value) {
 }
 
 void
+CounterPool::clear() {
+  std::lock_guard<dxmt::mutex> lock(mutex_);
+  counter_sets_.clear();
+  buffer_ = nullptr;
+  next_set_index_ = 0;
+}
+
+void
 Counter::incRef() {
   refcount_.fetch_add(1u, std::memory_order_acquire);
 };

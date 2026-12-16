@@ -97,10 +97,12 @@ public:
   bool
   acquire(
       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
-      void *&out_mapped, bool zero_fill = true
+      void *&out_mapped, bool zero_fill = true, uint64_t *out_actual_length = nullptr
   ) {
     detail::BufferPoolResidency<ResidencyTracker> residency;
-    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill))
+    if (!acquireImpl(
+            device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill, out_actual_length
+        ))
       return false;
     if constexpr (!std::is_void_v<ResidencyTracker>) {
       if (residency.set.ptr()) {
@@ -117,16 +119,52 @@ public:
   acquire(
       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
       void *&out_mapped, Rc<T> &out_residency_set, WMT::Allocation &out_residency_object,
-      uint64_t *out_residency_bytes = nullptr, bool zero_fill = true
+      uint64_t *out_residency_bytes = nullptr, bool zero_fill = true, uint64_t *out_actual_length = nullptr
   ) {
     detail::BufferPoolResidency<ResidencyTracker> residency;
-    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill))
+    if (!acquireImpl(
+            device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill, out_actual_length
+        ))
       return false;
     out_residency_set = std::move(residency.set);
     out_residency_object = residency.object;
     if (out_residency_bytes)
       *out_residency_bytes = residency.bytes;
     return true;
+  }
+
+  template <typename T = ResidencyTracker>
+    requires(!std::is_void_v<T>)
+  void
+  detachResidencySet(const T *target) {
+    if (!target)
+      return;
+    struct Detached {
+      BufferRef buffer;
+      Rc<T> set;
+      WMT::Allocation object;
+      uint64_t bytes;
+    };
+    std::vector<Detached> detached;
+    {
+      std::lock_guard<Mutex> lock(mutex_);
+      for (auto &e : entries_) {
+        if (e.residency.set.ptr() == target) {
+          BufferRef pinned{};
+          if constexpr (std::is_copy_constructible_v<BufferRef>)
+            pinned = e.buffer;
+          detached.push_back(Detached{
+              std::move(pinned), std::move(e.residency.set), e.residency.object, e.residency.bytes
+          });
+          e.residency.object = {};
+          e.residency.bytes = 0;
+        }
+      }
+    }
+    for (auto &d : detached) {
+      d.set->remove(d.object, d.bytes);
+      d.set = nullptr;
+    }
   }
 
   void
@@ -166,27 +204,42 @@ private:
   bool
   acquireImpl(
       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
-      void *&out_mapped, detail::BufferPoolResidency<ResidencyTracker> &out_residency, bool zero_fill
+      void *&out_mapped, detail::BufferPoolResidency<ResidencyTracker> &out_residency, bool zero_fill,
+      uint64_t *out_actual_length
   ) {
     if (!enabled_ || length == 0 || length > max_entry_bytes_)
       return false;
     {
       std::lock_guard<Mutex> lock(mutex_);
-      size_t i = entries_.size();
-      for (; i > 0; --i) {
-        auto &e = entries_[i - 1];
-        if (e.device_key == device_key && e.length == length && e.options == options)
+      const uint64_t max_slack_length =
+          length <= (UINT64_MAX - (length >> 2)) ? (length + (length >> 2)) : UINT64_MAX;
+      size_t best_idx = 0;
+      uint64_t best_length = UINT64_MAX;
+      for (size_t i = entries_.size(); i > 0; --i) {
+        const auto &e = entries_[i - 1];
+        if (e.device_key != device_key || e.options != options)
+          continue;
+        if (e.length == length) {
+          best_idx = i;
+          best_length = e.length;
           break;
+        }
+        if (e.length > length && e.length <= max_slack_length && e.length < best_length) {
+          best_idx = i;
+          best_length = e.length;
+        }
       }
-      if (i == 0)
+      if (best_idx == 0)
         return false;
-      auto &e = entries_[i - 1];
+      auto &e = entries_[best_idx - 1];
       out_buf = std::move(e.buffer);
       out_gpu_addr = e.gpu_address;
       out_mapped = e.mapped_memory;
       out_residency = std::move(e.residency);
+      if (out_actual_length)
+        *out_actual_length = e.length;
       total_bytes_ -= static_cast<size_t>(e.length);
-      entries_.erase(entries_.begin() + (i - 1));
+      entries_.erase(entries_.begin() + (best_idx - 1));
     }
     /* outside the lock: a large fill must not block other threads' allocations */
     if (zero_fill)

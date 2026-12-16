@@ -3,6 +3,7 @@
 #include "sha1/sha1_util.hpp"
 #include "thread.hpp"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +15,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace dxmt {
@@ -145,6 +148,11 @@ public:
     if (computeChecksum(loaded.data(), loaded.size()) != hdr.checksum)
       return false;
 
+    for (const auto &r : loaded) {
+      if (r.num_color_attachments > 8 || r.sample_count == 0)
+        return false;
+    }
+
     for (const auto &r : loaded)
       addRecipeLocked(r, /*from_disk=*/true);
     return true;
@@ -214,16 +222,23 @@ public:
     std::lock_guard<dxmt::mutex> write_lock(write_mutex_);
     std::string path;
     std::vector<PipelineRecipe> snapshot;
+    uint32_t flushed_dirty = 0;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
       if (path_.empty() || dirty_count_ == 0)
         return false;
       path = path_;
       snapshot = recipes_;
+      flushed_dirty = dirty_count_;
       dirty_count_ = 0;
       flush_requested_ = false;
     }
-    return writeSnapshot(path, snapshot);
+    if (!writeSnapshot(path, snapshot)) {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      dirty_count_ += flushed_dirty;
+      return false;
+    }
+    return true;
   }
 
   size_t
@@ -236,23 +251,31 @@ private:
   void
   writerLoop() {
     for (;;) {
-      std::string path;
-      std::vector<PipelineRecipe> snapshot;
       {
         std::unique_lock<dxmt::mutex> lock(mutex_);
         writer_cv_.wait(lock, [this]() { return stop_writer_ || flush_requested_; });
         if (stop_writer_ && dirty_count_ == 0)
           break;
+      }
+      // Match flush()'s lock order (write_mutex_ -> mutex_) so concurrent
+      // flush() calls never interleave and get overwritten by an older snapshot.
+      std::lock_guard<dxmt::mutex> write_lock(write_mutex_);
+      std::string path;
+      std::vector<PipelineRecipe> snapshot;
+      uint32_t flushed_dirty = 0;
+      {
+        std::lock_guard<dxmt::mutex> lock(mutex_);
         flush_requested_ = false;
         if (!path_.empty() && dirty_count_ > 0) {
           path = path_;
           snapshot = recipes_;
+          flushed_dirty = dirty_count_;
           dirty_count_ = 0;
         }
       }
-      if (!path.empty()) {
-        std::lock_guard<dxmt::mutex> write_lock(write_mutex_);
-        (void)writeSnapshot(path, snapshot);
+      if (!path.empty() && !writeSnapshot(path, snapshot)) {
+        std::lock_guard<dxmt::mutex> lock(mutex_);
+        dirty_count_ += flushed_dirty;
       }
       std::lock_guard<dxmt::mutex> lock(mutex_);
       if (stop_writer_ && dirty_count_ == 0)
@@ -271,7 +294,14 @@ private:
     hdr.recipe_count = static_cast<uint32_t>(snapshot.size());
     hdr.checksum = computeChecksum(snapshot.data(), snapshot.size());
 
-    std::string tmp = path + ".tmp";
+    static std::atomic<uint64_t> s_tmp_seq{0};
+#ifdef _WIN32
+    uint32_t pid = GetCurrentProcessId();
+#else
+    uint32_t pid = static_cast<uint32_t>(::getpid());
+#endif
+    std::string tmp = path + ".tmp." + std::to_string(pid) + "." +
+                      std::to_string(s_tmp_seq.fetch_add(1, std::memory_order_relaxed));
     FILE *f = std::fopen(tmp.c_str(), "wb");
     if (!f)
       return false;
@@ -312,6 +342,8 @@ private:
 
   bool
   addRecipeLocked(const PipelineRecipe &r, bool from_disk) {
+    if (r.num_color_attachments > 8)
+      return false;
     if (!seen_.insert(r).second)
       return false;
     size_t idx = recipes_.size();

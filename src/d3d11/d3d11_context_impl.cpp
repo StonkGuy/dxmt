@@ -5042,6 +5042,8 @@ public:
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
+    pipelineDesc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
+    pipelineDesc.GSStripTopology = false;
 
     const size_t cache_hash =
         std::hash<MTL_GRAPHICS_PIPELINE_DESC>{}(pipelineDesc) ^

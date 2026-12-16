@@ -332,10 +332,11 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       r.has_il = 1;
       r.il_sha1 = pDesc->InputLayout->sha1();
     }
-    r.num_color_attachments = static_cast<uint8_t>(pDesc->NumColorAttachments);
+    const unsigned num_color = std::min<unsigned>(pDesc->NumColorAttachments, 8u);
+    r.num_color_attachments = static_cast<uint8_t>(num_color);
     r.sample_count = pDesc->SampleCount;
     r.rasterization_enabled = pDesc->RasterizationEnabled ? 1 : 0;
-    for (unsigned i = 0; i < pDesc->NumColorAttachments; ++i)
+    for (unsigned i = 0; i < num_color; ++i)
       r.color_formats[i] = static_cast<uint32_t>(pDesc->ColorAttachmentFormats[i]);
     r.depth_stencil_format = static_cast<uint32_t>(pDesc->DepthStencilFormat);
     r.topology_class = static_cast<uint32_t>(pDesc->TopologyClass);
@@ -346,19 +347,23 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     pDesc->BlendState->GetDesc1(&bd);
     r.independent_blend_enable = bd.IndependentBlendEnable ? 1 : 0;
     r.alpha_to_coverage_enable = bd.AlphaToCoverageEnable ? 1 : 0;
-    unsigned n_rt = bd.IndependentBlendEnable ? pDesc->NumColorAttachments : 1;
-    for (unsigned i = 0; i < n_rt && i < 8; ++i) {
+    unsigned n_rt = bd.IndependentBlendEnable ? 8u : 1u;
+    for (unsigned i = 0; i < n_rt; ++i) {
       const auto &src = bd.RenderTarget[i];
       auto &dst = r.blend_targets[i];
       dst.blend_enable = src.BlendEnable ? 1 : 0;
       dst.logic_op_enable = src.LogicOpEnable ? 1 : 0;
-      dst.src_blend = static_cast<uint8_t>(src.SrcBlend);
-      dst.dest_blend = static_cast<uint8_t>(src.DestBlend);
-      dst.blend_op = static_cast<uint8_t>(src.BlendOp);
-      dst.src_blend_alpha = static_cast<uint8_t>(src.SrcBlendAlpha);
-      dst.dest_blend_alpha = static_cast<uint8_t>(src.DestBlendAlpha);
-      dst.blend_op_alpha = static_cast<uint8_t>(src.BlendOpAlpha);
-      dst.logic_op = static_cast<uint8_t>(src.LogicOp);
+      if (dst.blend_enable) {
+        dst.src_blend = static_cast<uint8_t>(src.SrcBlend);
+        dst.dest_blend = static_cast<uint8_t>(src.DestBlend);
+        dst.blend_op = static_cast<uint8_t>(src.BlendOp);
+        dst.src_blend_alpha = static_cast<uint8_t>(src.SrcBlendAlpha);
+        dst.dest_blend_alpha = static_cast<uint8_t>(src.DestBlendAlpha);
+        dst.blend_op_alpha = static_cast<uint8_t>(src.BlendOpAlpha);
+      }
+      if (dst.logic_op_enable) {
+        dst.logic_op = static_cast<uint8_t>(src.LogicOp);
+      }
       dst.write_mask = src.RenderTargetWriteMask;
     }
     return true;
@@ -369,6 +374,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!prewarm_enabled_ || recipes.empty())
       return;
     for (const auto &r : recipes) {
+      if (r.num_color_attachments > 8 || r.sample_count == 0)
+        continue;
       ManagedShader vs = nullptr;
       ManagedShader ps = nullptr;
       ManagedInputLayout il = nullptr;
@@ -396,19 +403,23 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       D3D11_BLEND_DESC1 bd = kDefaultBlendDesc;
       bd.IndependentBlendEnable = r.independent_blend_enable ? TRUE : FALSE;
       bd.AlphaToCoverageEnable = r.alpha_to_coverage_enable ? TRUE : FALSE;
-      unsigned n_rt = bd.IndependentBlendEnable ? r.num_color_attachments : 1;
-      for (unsigned i = 0; i < n_rt && i < 8; ++i) {
+      unsigned n_rt = bd.IndependentBlendEnable ? 8u : 1u;
+      for (unsigned i = 0; i < n_rt; ++i) {
         const auto &src = r.blend_targets[i];
         auto &dst = bd.RenderTarget[i];
         dst.BlendEnable = src.blend_enable ? TRUE : FALSE;
         dst.LogicOpEnable = src.logic_op_enable ? TRUE : FALSE;
-        dst.SrcBlend = static_cast<D3D11_BLEND>(src.src_blend);
-        dst.DestBlend = static_cast<D3D11_BLEND>(src.dest_blend);
-        dst.BlendOp = static_cast<D3D11_BLEND_OP>(src.blend_op);
-        dst.SrcBlendAlpha = static_cast<D3D11_BLEND>(src.src_blend_alpha);
-        dst.DestBlendAlpha = static_cast<D3D11_BLEND>(src.dest_blend_alpha);
-        dst.BlendOpAlpha = static_cast<D3D11_BLEND_OP>(src.blend_op_alpha);
-        dst.LogicOp = static_cast<D3D11_LOGIC_OP>(src.logic_op);
+        if (src.blend_enable) {
+          dst.SrcBlend = static_cast<D3D11_BLEND>(src.src_blend);
+          dst.DestBlend = static_cast<D3D11_BLEND>(src.dest_blend);
+          dst.BlendOp = static_cast<D3D11_BLEND_OP>(src.blend_op);
+          dst.SrcBlendAlpha = static_cast<D3D11_BLEND>(src.src_blend_alpha);
+          dst.DestBlendAlpha = static_cast<D3D11_BLEND>(src.dest_blend_alpha);
+          dst.BlendOpAlpha = static_cast<D3D11_BLEND_OP>(src.blend_op_alpha);
+        }
+        if (src.logic_op_enable) {
+          dst.LogicOp = static_cast<D3D11_LOGIC_OP>(src.logic_op);
+        }
         dst.RenderTargetWriteMask = src.write_mask;
       }
       Com<IMTLD3D11BlendState> bs;
@@ -421,12 +432,14 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       desc.BlendState = bs.ptr();
       desc.InputLayout = il;
       desc.NumColorAttachments = r.num_color_attachments;
-      for (unsigned i = 0; i < r.num_color_attachments && i < 8; ++i)
+      for (unsigned i = 0; i < r.num_color_attachments; ++i)
         desc.ColorAttachmentFormats[i] = static_cast<WMTPixelFormat>(r.color_formats[i]);
       desc.DepthStencilFormat = static_cast<WMTPixelFormat>(r.depth_stencil_format);
       desc.TopologyClass = static_cast<WMTPrimitiveTopologyClass>(r.topology_class);
       desc.RasterizationEnabled = r.rasterization_enabled != 0;
       desc.SampleCount = r.sample_count;
+      desc.GSStripTopology = false;
+      desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
       desc.SampleMask = r.sample_mask;
       desc.GSPassthrough = r.gs_passthrough;
 
@@ -594,14 +607,22 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
                            MTLCompiledGraphicsPipeline **ppPipeline,
                            bool low_priority = false) override {
+    // Ordinary graphics pipelines never inspect IndexBufferFormat or
+    // GSStripTopology; normalize them so runtime draws share cache keys with
+    // prewarmed recipes and across index formats.
+    MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
+    desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
+    desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
+    desc.GSStripTopology = false;
+
     bool inserted = false;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
-      if (auto iter = pipelines_.find(*pDesc); iter != pipelines_.end()) {
+      if (auto iter = pipelines_.find(desc); iter != pipelines_.end()) {
         *ppPipeline = iter->second.get();
         return;
       }
-      auto res = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc, low_priority)});
+      auto res = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, low_priority)});
       inserted = res.second;
       if (!inserted) {
         D3D11_ASSERT(0 && "duplicated graphics pipeline");
@@ -615,7 +636,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     }
     if (inserted && prewarm_enabled_) {
       PipelineRecipe recipe;
-      if (buildRecipeFromDesc(pDesc, recipe))
+      if (buildRecipeFromDesc(&desc, recipe))
         catalog_.record(recipe);
     }
   }

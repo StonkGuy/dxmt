@@ -6,6 +6,7 @@
 #include "d3d11_shader.hpp"
 #include "d3d11_state_object.hpp"
 #include "util_hash.hpp"
+#include <algorithm>
 
 struct MTL_GRAPHICS_PIPELINE_DESC {
   ManagedShader VertexShader;
@@ -66,8 +67,9 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.SampleMask);
     state.add((size_t)v.GSPassthrough);
     state.add((size_t)v.SampleCount);
-    state.add((size_t)v.NumColorAttachments);
-    for (unsigned i = 0; i < v.NumColorAttachments; i++) {
+    const unsigned num_color = std::min<unsigned>(v.NumColorAttachments, 8u);
+    state.add((size_t)num_color);
+    for (unsigned i = 0; i < num_color; i++) {
       state.add(v.ColorAttachmentFormats[i]);
     }
     return state;
@@ -76,9 +78,11 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
 template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
   bool operator()(const MTL_GRAPHICS_PIPELINE_DESC &x,
                   const MTL_GRAPHICS_PIPELINE_DESC &y) const {
-    if (x.NumColorAttachments != y.NumColorAttachments)
+    const unsigned num_color_x = std::min<unsigned>(x.NumColorAttachments, 8u);
+    const unsigned num_color_y = std::min<unsigned>(y.NumColorAttachments, 8u);
+    if (num_color_x != num_color_y)
       return false;
-    for (unsigned i = 0; i < x.NumColorAttachments; i++) {
+    for (unsigned i = 0; i < num_color_x; i++) {
       if (x.ColorAttachmentFormats[i] != y.ColorAttachmentFormats[i])
         return false;
     }
@@ -91,7 +95,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
       if (x_.AlphaToCoverageEnable != y_.AlphaToCoverageEnable)
         return false;
       uint32_t num_blend_target =
-          x_.IndependentBlendEnable ? x.NumColorAttachments : 1;
+          x_.IndependentBlendEnable ? num_color_x : 1;
       for (unsigned i = 0; i < num_blend_target; i++) {
         auto &blend_target_x = x_.RenderTarget[i];
         auto &blend_target_y = y_.RenderTarget[i];

@@ -198,7 +198,11 @@ constexpr D3D11_RENDER_TARGET_BLEND_DESC1 kDefaultRenderTargetBlendDesc = {
 constexpr D3D11_BLEND_DESC1 kDefaultBlendDesc = {
     .AlphaToCoverageEnable = FALSE,
     .IndependentBlendEnable = FALSE,
-    .RenderTarget = {kDefaultRenderTargetBlendDesc}};
+    .RenderTarget = {
+        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc,
+        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc,
+        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc,
+        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc}};
 
 constexpr D3D11_SAMPLER_DESC kDefaultSamplerDesc = {
     .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,

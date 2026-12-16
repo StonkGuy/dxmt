@@ -5081,6 +5081,10 @@ public:
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
+    pipelineDesc.NumColorAttachments = std::min<UINT>(pipelineDesc.NumColorAttachments, 8u);
+    pipelineDesc.HullShader = nullptr;
+    pipelineDesc.DomainShader = nullptr;
+    pipelineDesc.GeometryShader = nullptr;
     pipelineDesc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
     pipelineDesc.GSStripTopology = false;
 

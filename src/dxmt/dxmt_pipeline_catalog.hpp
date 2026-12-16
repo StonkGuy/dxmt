@@ -273,12 +273,13 @@ private:
           dirty_count_ = 0;
         }
       }
-      if (!path.empty() && !writeSnapshot(path, snapshot)) {
+      bool write_failed = !path.empty() && !writeSnapshot(path, snapshot);
+      if (write_failed) {
         std::lock_guard<dxmt::mutex> lock(mutex_);
         dirty_count_ += flushed_dirty;
       }
       std::lock_guard<dxmt::mutex> lock(mutex_);
-      if (stop_writer_ && dirty_count_ == 0)
+      if (stop_writer_ && (dirty_count_ == 0 || write_failed))
         break;
     }
   }

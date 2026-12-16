@@ -67,6 +67,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.GSStripTopology);
     state.add((size_t)v.SampleMask);
     state.add((size_t)v.GSPassthrough);
+    state.add((size_t)v.RasterizationEnabled);
     state.add((size_t)v.SampleCount);
     state.add((size_t)num_color);
     for (unsigned i = 0; i < num_color; i++) {

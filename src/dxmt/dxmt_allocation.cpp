@@ -26,7 +26,7 @@ namespace dxmt {
 
 void
 Allocation::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
+  refcount_.fetch_add(1u, std::memory_order_relaxed);
 };
 
 void

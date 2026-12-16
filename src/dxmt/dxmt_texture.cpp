@@ -171,13 +171,15 @@ EstimateTextureBytes(const WMTTextureInfo &info) {
 
 void
 TextureView::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
+  refcount_.fetch_add(1u, std::memory_order_relaxed);
 };
 
 void
 TextureView::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+    std::atomic_thread_fence(std::memory_order_acquire);
     delete this;
+  }
 };
 
 TextureView::TextureView(TextureAllocation *allocation) :
@@ -418,8 +420,12 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
         this, device_, std::move(buffer), mapped, gpu_address, buffer_length, buffer_info.options,
         placed_buffer, info, bytes_per_row_, flags
     );
-    if (residency_set.ptr())
-      allocation->initResidency(std::move(residency_set), residency_object, residency_bytes);
+    if (residency_set.ptr()) {
+      if (allocation->residencyHint() == ResidencyHint::TransientUpload)
+        residency_set->remove(residency_object, residency_bytes);
+      else
+        allocation->initResidency(std::move(residency_set), residency_object, residency_bytes);
+    }
     return allocation;
   }
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);

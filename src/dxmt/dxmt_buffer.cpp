@@ -58,13 +58,17 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
   info_.length = std::max(info_.length, 256ull);
   suballocation_size_ = info_.length;
   constexpr uint64_t kMaxSuballocBufferBytes = 256 * 1024;
-  constexpr uint64_t kMaxSuballocSlabBytes = 1024 * 1024;
+  constexpr uint64_t kMaxSuballocSlabBytes = 256 * 1024;
   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= kMaxSuballocBufferBytes) {
     suballocation_size_ = align(info_.length, 16);
     const uint64_t min_slab =
         flags_.test(BufferAllocationFlag::SuballocLargeSlab) ? (64ull * 1024) : (16ull * 1024);
-    uint64_t slab_bytes = std::max<uint64_t>(min_slab, align(suballocation_size_ * 4, DXMT_PAGE_SIZE));
-    slab_bytes = std::min<uint64_t>(slab_bytes, kMaxSuballocSlabBytes);
+    const uint64_t multiplier = (suballocation_size_ <= 16ull * 1024) ? 4u : 2u;
+    uint64_t slab_bytes = std::max<uint64_t>(min_slab, align(suballocation_size_ * multiplier, DXMT_PAGE_SIZE));
+    slab_bytes = std::max<uint64_t>(
+        std::min<uint64_t>(slab_bytes, kMaxSuballocSlabBytes),
+        align(suballocation_size_, DXMT_PAGE_SIZE)
+    );
     suballocation_count_ = slab_bytes / suballocation_size_;
     info_.length = slab_bytes;
   }
@@ -88,7 +92,10 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
     gpuAddress_ = info_.gpu_address;
     mappedMemory_ = info_.memory.get_accessible_or_null();
   } else if (residency_set.ptr()) {
-    initResidency(std::move(residency_set), residency_object, residency_bytes);
+    if (residencyHint() == ResidencyHint::TransientUpload)
+      residency_set->remove(residency_object, residency_bytes);
+    else
+      initResidency(std::move(residency_set), residency_object, residency_bytes);
   }
 };
 

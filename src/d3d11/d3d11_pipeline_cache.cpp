@@ -743,6 +743,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     // prewarmed recipes and across index formats.
     MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
     desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
+    desc.HullShader = nullptr;
+    desc.DomainShader = nullptr;
+    desc.GeometryShader = nullptr;
     desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
     desc.GSStripTopology = false;
 
@@ -794,19 +797,21 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   void GetGeometryPipeline(
       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
       MTLCompiledGeometryPipeline **ppPipeline) override {
+    MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
+    desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
     {
       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_gs_);
-      if (auto iter = pipelines_gs_.find(*pDesc); iter != pipelines_gs_.end()) {
+      if (auto iter = pipelines_gs_.find(desc); iter != pipelines_gs_.end()) {
         *ppPipeline = iter->second.get();
         return;
       }
     }
     std::unique_lock<dxmt::shared_mutex> lock(mutex_gs_);
-    if (auto iter = pipelines_gs_.find(*pDesc); iter != pipelines_gs_.end()) {
+    if (auto iter = pipelines_gs_.find(desc); iter != pipelines_gs_.end()) {
       *ppPipeline = iter->second.get();
       return;
     }
-    auto [iter, inserted] = pipelines_gs_.insert({*pDesc, CreateGeometryPipeline(device, pDesc, &archive_manager_)});
+    auto [iter, inserted] = pipelines_gs_.insert({desc, CreateGeometryPipeline(device, &desc, &archive_manager_)});
     if (!inserted) {
       D3D11_ASSERT(0 && "duplicated geometry pipeline");
     } else {
@@ -818,19 +823,22 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
                                    MTLCompiledTessellationMeshPipeline *
                                        *ppPipeline) override {
+    MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
+    desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
+    desc.GSStripTopology = false;
     {
       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_ts_);
-      if (auto iter = pipelines_ts_.find(*pDesc); iter != pipelines_ts_.end()) {
+      if (auto iter = pipelines_ts_.find(desc); iter != pipelines_ts_.end()) {
         *ppPipeline = iter->second.get();
         return;
       }
     }
     std::unique_lock<dxmt::shared_mutex> lock(mutex_ts_);
-    if (auto iter = pipelines_ts_.find(*pDesc); iter != pipelines_ts_.end()) {
+    if (auto iter = pipelines_ts_.find(desc); iter != pipelines_ts_.end()) {
       *ppPipeline = iter->second.get();
       return;
     }
-    auto [iter, inserted] = pipelines_ts_.insert({*pDesc, CreateTessellationMeshPipeline(device, pDesc, &archive_manager_)});
+    auto [iter, inserted] = pipelines_ts_.insert({desc, CreateTessellationMeshPipeline(device, &desc, &archive_manager_)});
     if (!inserted) {
       D3D11_ASSERT(0 && "duplicated tessellation pipeline");
     } else {

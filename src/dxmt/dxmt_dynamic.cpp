@@ -9,13 +9,15 @@ DynamicBuffer::DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags) 
 
 void
 DynamicBuffer::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
+  refcount_.fetch_add(1u, std::memory_order_relaxed);
 };
 
 void
 DynamicBuffer::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+    std::atomic_thread_fence(std::memory_order_acquire);
     delete this;
+  }
 };
 
 Rc<BufferAllocation>
@@ -82,13 +84,15 @@ DynamicLinearTexture::DynamicLinearTexture(Texture *texture, Flags<TextureAlloca
 
 void
 DynamicLinearTexture::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
+  refcount_.fetch_add(1u, std::memory_order_relaxed);
 };
 
 void
 DynamicLinearTexture::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+    std::atomic_thread_fence(std::memory_order_acquire);
     delete this;
+  }
 };
 
 Rc<TextureAllocation>

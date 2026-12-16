@@ -84,10 +84,14 @@ public:
       }
       return false;
     }
+    if (residency_set_.ptr()) {
+      residency_set_->remove(residency_object_, residency_bytes_);
+      residency_set_ = nullptr;
+      residency_object_ = {};
+      residency_bytes_ = 0;
+    }
     if (!residency_set->tryAdd(object, bytes))
       return false;
-    if (residency_set_.ptr())
-      residency_set_->remove(residency_object_, residency_bytes_);
     residency_set_ = residency_set;
     residency_object_ = object;
     residency_bytes_ = bytes;

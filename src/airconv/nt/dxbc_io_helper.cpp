@@ -5,6 +5,8 @@
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
+#include <algorithm>
+#include <array>
 
 namespace dxmt::dxbc {
 
@@ -381,6 +383,17 @@ IOHelper::PopulateOutputStreamOutput(
     uint32_t base_instance_arg_index, uint32_t instance_id_arg_index,
     uint32_t stream_output_table_arg_index
 ) {
+  std::array<uint64_t, 4> slot_max_write_end = {};
+  std::array<bool, 4> slot_active = {};
+  for (unsigned i = 0; i < vertex_so->num_elements; i++) {
+    auto &element = vertex_so->elements[i];
+    if (element.reg_id == 0xffffffff || element.output_slot >= 4)
+      continue;
+    slot_active[element.output_slot] = true;
+    slot_max_write_end[element.output_slot] = std::max<uint64_t>(
+        slot_max_write_end[element.output_slot], static_cast<uint64_t>(element.offset) + 4u
+    );
+  }
   auto base_vertex = function->getArg(base_vertex_arg_index);
   auto vertex_id = function->getArg(vertex_id_arg_index);
   auto base_instance = function->getArg(base_instance_arg_index);
@@ -390,37 +403,48 @@ IOHelper::PopulateOutputStreamOutput(
       function->getArg(stream_output_table_arg_index),
       so_entries_type->getPointerTo((uint32_t)air::AddressSpace::constant)
   );
-  auto slot0_entry = ir.CreateLoad(so_entries_type, ir.CreateConstInBoundsGEP1_32(so_entries_type, so_entries, 0));
-  auto slot0 = ir.CreateExtractValue(slot0_entry, {0});
-  auto vpi_ptr = ir.CreateExtractValue(slot0_entry, {1});
-  auto vertices_per_instance = ir.CreateTrunc(ir.CreatePtrToInt(vpi_ptr, types._long), types._int);
   auto adjusted_vertex_id = ir.CreateSub(vertex_id, base_vertex);
   auto adjusted_instance_id = ir.CreateSub(instance_id, base_instance);
-  auto linear_vertex_id = ir.CreateAdd(
-      ir.CreateMul(adjusted_instance_id, vertices_per_instance), adjusted_vertex_id
-  );
   auto output_regs = ir.CreateBitOrPointerCast(io.output.ptr_int4, llvm::PointerType::get(types._int, 0));
 
-  auto current = ir.GetInsertBlock();
-  auto so_write = llvm::BasicBlock::Create(ir.getContext(), "so_write", current->getParent());
-  auto so_done = llvm::BasicBlock::Create(ir.getContext(), "so_done", current->getParent());
-  ir.CreateCondBr(ir.CreateIsNull(slot0), so_done, so_write);
-
-  ir.SetInsertPoint(so_write);
-  for (unsigned i = 0; i < vertex_so->num_elements; i++) {
-    auto &element = vertex_so->elements[i];
-    if (element.reg_id == 0xffffffff)
+  for (unsigned slot = 0; slot < 4; slot++) {
+    if (!slot_active[slot] || vertex_so->strides[slot] == 0)
       continue;
-    auto ptr = ir.CreateConstGEP1_32(types._int, output_regs, (unsigned)(element.reg_id * 4 + element.component));
-    auto target_offset = ir.CreateAdd(
-        ir.CreateMul(linear_vertex_id, air.getInt(vertex_so->strides[element.output_slot /* expected to be 0 */])),
-        air.getInt(element.offset)
+    uint64_t stride = vertex_so->strides[slot];
+    uint64_t max_write_end = std::max<uint64_t>(stride, slot_max_write_end[slot]);
+    auto slot_entry = ir.CreateLoad(so_entries_type, ir.CreateConstInBoundsGEP1_32(so_entries_type, so_entries, slot));
+    auto slot_ptr = ir.CreateExtractValue(slot_entry, {0});
+    auto remaining_bytes = ir.CreateZExt(ir.CreateExtractValue(slot_entry, {1}), types._long);
+    auto vertices_per_instance = ir.CreateExtractValue(slot_entry, {2});
+    auto linear_vertex_id = ir.CreateAdd(
+        ir.CreateMul(ir.CreateZExt(adjusted_instance_id, types._long), ir.CreateZExt(vertices_per_instance, types._long)),
+        ir.CreateZExt(adjusted_vertex_id, types._long)
     );
-    auto target_ptr = ir.CreateGEP(types._int, slot0, {ir.CreateLShr(target_offset, 2)});
-    ir.CreateStore(ir.CreateLoad(types._int, ptr), target_ptr, true);
+    auto vertex_base = ir.CreateMul(linear_vertex_id, ir.getInt64(stride));
+    auto write_end = ir.CreateAdd(vertex_base, ir.getInt64(max_write_end));
+    auto skip = ir.CreateOr(
+        ir.CreateOr(ir.CreateIsNull(slot_ptr), ir.CreateICmpULT(write_end, vertex_base)),
+        ir.CreateICmpUGT(write_end, remaining_bytes)
+    );
+
+    auto current = ir.GetInsertBlock();
+    auto so_write = llvm::BasicBlock::Create(ir.getContext(), "so_write", current->getParent());
+    auto so_done = llvm::BasicBlock::Create(ir.getContext(), "so_done", current->getParent());
+    ir.CreateCondBr(skip, so_done, so_write);
+
+    ir.SetInsertPoint(so_write);
+    for (unsigned i = 0; i < vertex_so->num_elements; i++) {
+      auto &element = vertex_so->elements[i];
+      if (element.reg_id == 0xffffffff || element.output_slot != slot)
+        continue;
+      auto ptr = ir.CreateConstGEP1_32(types._int, output_regs, (unsigned)(element.reg_id * 4 + element.component));
+      auto target_offset = ir.CreateAdd(vertex_base, ir.getInt64(element.offset));
+      auto target_ptr = ir.CreateGEP(types._int, slot_ptr, {ir.CreateLShr(target_offset, 2)});
+      ir.CreateStore(ir.CreateLoad(types._int, ptr), target_ptr, false);
+    }
+    ir.CreateBr(so_done);
+    ir.SetInsertPoint(so_done);
   }
-  ir.CreateBr(so_done);
-  ir.SetInsertPoint(so_done);
   return StructRet;
 }
 

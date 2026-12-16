@@ -390,8 +390,10 @@ ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset
 }
 struct SO_BUFFER_ENTRY {
   uint64_t buffer_handle;
-  uint64_t counter_handle;
+  uint32_t remaining_bytes;
+  uint32_t vertices_per_instance;
 };
+static_assert(sizeof(SO_BUFFER_ENTRY) == 16);
 
 template <>
 void
@@ -402,14 +404,17 @@ ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Ordinary>(uint6
   for (unsigned slot = 0; slot < kStreamOutputSlots; slot++) {
     auto &state = so_[slot];
     auto &buffer = state.buffer;
-    if (!buffer.ptr()) {
+    if (!buffer.ptr() || state.offset >= buffer->length()) {
       entries[slot].buffer_handle = 0;
-      entries[slot].counter_handle = 0;
+      entries[slot].remaining_bytes = 0;
+      entries[slot].vertices_per_instance = so_vertices_per_instance_;
       continue;
     }
     auto [buffer_alloc, buffer_offset] = access<PipelineStage::Vertex>(buffer, state.offset, 0, ResourceAccess::Write);
+    uint64_t valid_len = buffer->length() - state.offset;
     entries[slot].buffer_handle = buffer_alloc->gpuAddress() + buffer_offset + state.offset;
-    entries[slot].counter_handle = slot == 0 ? static_cast<uint64_t>(so_vertices_per_instance_) : 0ull;
+    entries[slot].remaining_bytes = static_cast<uint32_t>(std::min<uint64_t>(valid_len, UINT32_MAX));
+    entries[slot].vertices_per_instance = so_vertices_per_instance_;
     makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(buffer.ptr(), false, true);
   };
   {

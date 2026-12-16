@@ -223,10 +223,21 @@ public:
     return viewDescriptors_[view.index].format;
   }
 
+  uint32_t
+  streamOutputOffset() const noexcept {
+    return so_write_offset_;
+  }
+
+  void
+  setStreamOutputOffset(uint32_t offset) noexcept {
+    so_write_offset_ = offset;
+  }
+
 private:
   void prepareAllocationViews(BufferAllocation *allocation);
 
   uint64_t length_;
+  uint32_t so_write_offset_ = 0;
 
   Rc<BufferAllocation> current_;
   uint32_t version_ = 0;

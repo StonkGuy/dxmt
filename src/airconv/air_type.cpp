@@ -64,7 +64,8 @@ AirType::AirType(LLVMContext &context) : context(context) {
     context,
     {
       _int->getPointerTo((uint32_t)AddressSpace::device),
-      _int->getPointerTo((uint32_t)AddressSpace::device),
+      _int, // remaining_bytes
+      _int, // vertices_per_instance
     },
     "dxmt_stream_output_buffer_entry"
   );

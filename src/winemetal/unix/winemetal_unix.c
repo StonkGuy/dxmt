@@ -2040,6 +2040,10 @@ thunk_SM50DestroyBitcode(void *args) {
 static NTSTATUS
 thunk_SM50GetErrorMessage(void *args) {
   struct sm50_get_error_message_params *params = args;
+  if (!params->error || !params->buffer || params->buffer_size == 0) {
+    params->ret_size = 0;
+    return STATUS_SUCCESS;
+  }
 
   params->ret_size = SM50GetErrorMessage(params->error, params->buffer, params->buffer_size);
 
@@ -2365,6 +2369,10 @@ thunk32_SM50GetCompiledBitcode(void *args) {
 static NTSTATUS
 thunk32_SM50GetErrorMessage(void *args) {
   struct sm50_get_error_message_params32 *params = args;
+  if (!params->error || !params->buffer || params->buffer_size == 0) {
+    params->ret_size = 0;
+    return STATUS_SUCCESS;
+  }
 
   params->ret_size = SM50GetErrorMessage(params->error, UInt32ToPtr(params->buffer), params->buffer_size);
 

@@ -188,11 +188,8 @@ HRESULT ExtractMTLStreamOutputElements(
   uint32_t element_count = 0;
   CSignatureParser parser;
   HRESULT hr = DXBCGetOutputSignature(pShaderBytecode, &parser);
-  if (FAILED(hr) || parser.GetNumParameters() == 0) {
-    hr = DXBCGetInputSignature(pShaderBytecode, &parser);
-    if (FAILED(hr)) {
-      return hr;
-    }
+  if (FAILED(hr)) {
+    return hr;
   }
   const D3D11_SIGNATURE_PARAMETER *pParameters;
   auto numParameters = parser.GetParameters(&pParameters);
@@ -207,11 +204,7 @@ HRESULT ExtractMTLStreamOutputElements(
           entry.OutputSlot);
       return E_INVALIDARG;
     }
-    // FIXME: support more than 1 output slot
-    if (entry.OutputSlot != 0) {
-      ERR("CreateEmulatedVertexStreamOutputShader: only slot 0 supported");
-      return E_INVALIDARG;
-    }
+
     if ((entry.ComponentCount - entry.StartComponent) < 0 ||
         (entry.ComponentCount + entry.StartComponent) > 4) {
       ERR("CreateEmulatedVertexStreamOutputShader: invalid components");

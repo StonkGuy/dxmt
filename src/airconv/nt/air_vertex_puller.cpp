@@ -92,6 +92,9 @@ VertexPuller::PullVec4(
   using namespace llvm;
 
   uint32_t fmt_size = attributeFormatSize(format);
+  if (fmt_size == 0) {
+    return ConstantAggregateZero::get(FixedVectorType::get(ir.getFloatTy(), 4));
+  }
   auto current = ir.GetInsertBlock();
 
   auto pull_vertex = BasicBlock::Create(ir.getContext(), "vertex_pull_start", current->getParent());
@@ -100,9 +103,7 @@ VertexPuller::PullVec4(
   llvm::Value *offset_64 =
       ByteOffset->getType()->isIntegerTy(64) ? ByteOffset : ir.CreateZExt(ByteOffset, ir.getInt64Ty());
   llvm::Value *skip_pull = ir.CreateIsNull(BaseAddress);
-  if (fmt_size == 0) {
-    skip_pull = ir.getTrue();
-  } else if (BufferLength) {
+  if (BufferLength) {
     auto length_64 = ir.CreateZExt(BufferLength, ir.getInt64Ty());
     auto end_64 = ir.CreateAdd(offset_64, ir.getInt64(fmt_size));
     skip_pull = ir.CreateOr(skip_pull, ir.CreateICmpUGT(end_64, length_64));

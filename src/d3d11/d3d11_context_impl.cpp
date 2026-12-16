@@ -1437,6 +1437,7 @@ public:
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    PrepareStreamOutputDraw(IndexCount);
     DrawCallStatus status = PreDraw<true>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -1466,6 +1467,7 @@ public:
       cmd.base_instance = 0;
       cmd.instance_count = 1;
     });
+    AppendStreamOutput(IndexCount, 0);
   }
 
   void
@@ -1504,7 +1506,7 @@ public:
       cmd.instance_count = InstanceCount;
       cmd.base_instance = StartInstanceLocation;
     });
-    AppendStreamOutput(VertexCountPerInstance * InstanceCount, StartVertexLocation);
+    AppendStreamOutput(static_cast<uint64_t>(VertexCountPerInstance) * InstanceCount, StartVertexLocation);
   }
 
   void
@@ -1521,6 +1523,7 @@ public:
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    PrepareStreamOutputDraw(IndexCountPerInstance);
     DrawCallStatus status = PreDraw<true>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -1556,6 +1559,7 @@ public:
       cmd.base_instance = StartInstanceLocation;
       cmd.instance_count = InstanceCount;
     });
+    AppendStreamOutput(static_cast<uint64_t>(IndexCountPerInstance) * InstanceCount, 0);
   }
 
   void
@@ -2379,6 +2383,7 @@ public:
         auto &entry = state_.StreamOutput.Targets.bind(slot, {pBuffer}, replaced);
         if (!replaced) {
           auto offset = pOffsets ? (pOffsets[slot] == ~0u ? entry.Offset : pOffsets[slot]) : 0u;
+          pBuffer->buffer()->setStreamOutputOffset(offset);
           if (offset != entry.Offset) {
             state_.StreamOutput.Targets.set_dirty(slot);
             entry.Offset = offset;
@@ -2389,7 +2394,8 @@ public:
           continue;
         }
         entry.Buffer = pBuffer;
-        entry.Offset = (pOffsets && pOffsets[slot] != ~0u) ? pOffsets[slot] : 0u;
+        entry.Offset = pOffsets ? (pOffsets[slot] == ~0u ? pBuffer->buffer()->streamOutputOffset() : pOffsets[slot]) : 0u;
+        pBuffer->buffer()->setStreamOutputOffset(entry.Offset);
         SOResolveSRVHazard(pBuffer);
         ResolveIAHazard(pBuffer);
         /**
@@ -4723,7 +4729,7 @@ public:
         dsv_info.PixelFormat = state_.OutputMerger.DSV->pixelFormat();
         dsv_info.ReadOnlyFlags =  state_.OutputMerger.DSV->readonlyFlags();
       } else if (effective_render_target == 0) {
-        bool has_so = state_.StreamOutput.Targets.test_bound(0) &&
+        bool has_so = state_.StreamOutput.Targets.any_bound() &&
             com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()) != nullptr;
         if (!state_.OutputMerger.UAVs.any_bound()) {
           if (!has_so) {
@@ -5296,11 +5302,14 @@ public:
 
   void
   PrepareStreamOutputDraw(uint32_t vertices_per_instance) {
-    if (likely(!state_.StreamOutput.Targets.test_bound(0)))
+    if (likely(!state_.StreamOutput.Targets.any_bound()))
       return;
     if (state_.StreamOutput.VerticesPerInstance != vertices_per_instance) {
       state_.StreamOutput.VerticesPerInstance = vertices_per_instance;
-      state_.StreamOutput.Targets.set_dirty(0);
+      for (unsigned slot = 0; slot < D3D11_SO_BUFFER_SLOT_COUNT; slot++) {
+        if (state_.StreamOutput.Targets.test_bound(slot))
+          state_.StreamOutput.Targets.set_dirty(slot);
+      }
       EmitST([vertices_per_instance](ArgumentEncodingContext &enc) {
         enc.setStreamOutputVerticesPerInstance(vertices_per_instance);
       });
@@ -5308,10 +5317,9 @@ public:
   }
 
   void
-  AppendStreamOutput(uint32_t total_vertices, uint32_t start_vertex) {
-    if (likely(!state_.StreamOutput.Targets.test_bound(0)))
-      return;
-    if (state_.InputAssembler.Topology != D3D_PRIMITIVE_TOPOLOGY_POINTLIST || start_vertex != 0)
+  AppendStreamOutput(uint64_t total_vertices, uint32_t start_vertex) {
+    (void)start_vertex;
+    if (likely(!state_.StreamOutput.Targets.any_bound()))
       return;
     auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr());
     if (!so_layout)
@@ -5319,12 +5327,24 @@ public:
     MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC *elements = nullptr;
     uint32_t strides[4] = {};
     so_layout->GetStreamOutputElements(&elements, strides);
-    if (!strides[0])
-      return;
-    state_.StreamOutput.Targets[0].Offset += total_vertices * strides[0];
-    uint32_t new_offset = state_.StreamOutput.Targets[0].Offset;
-    state_.StreamOutput.Targets.set_dirty(0);
-    EmitST([new_offset](ArgumentEncodingContext &enc) { enc.bindStreamOutputBufferOffset(0, new_offset); });
+    for (unsigned slot = 0; slot < D3D11_SO_BUFFER_SLOT_COUNT; slot++) {
+      if (!state_.StreamOutput.Targets.test_bound(slot) || !strides[slot])
+        continue;
+      auto &entry = state_.StreamOutput.Targets[slot];
+      if (!entry.Buffer)
+        continue;
+      uint64_t buf_len = entry.Buffer->buffer()->length();
+      uint64_t advance = total_vertices * static_cast<uint64_t>(strides[slot]);
+      uint64_t cur = entry.Offset;
+      uint64_t next = cur + advance;
+      if (next < cur || next > buf_len)
+        next = buf_len;
+      uint32_t new_offset = static_cast<uint32_t>(std::min<uint64_t>(next, UINT32_MAX));
+      entry.Offset = new_offset;
+      entry.Buffer->buffer()->setStreamOutputOffset(new_offset);
+      state_.StreamOutput.Targets.set_dirty(slot);
+      EmitST([slot, new_offset](ArgumentEncodingContext &enc) { enc.bindStreamOutputBufferOffset(slot, new_offset); });
+    }
   }
 
   void

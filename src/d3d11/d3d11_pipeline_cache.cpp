@@ -129,8 +129,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
         sm50_error_t err = nullptr;
         MTL_SHADER_REFLECTION dummy_refl{};
         if (SM50Initialize(bytecode_.data(), bytecode_.size(), &shader, &dummy_refl, &err)) {
-          ERR("Failed to re-initialize shader: ", SM50GetErrorMessageString(err));
-          SM50FreeError(err);
+          ERR("Failed to re-initialize shader: ", err ? SM50GetErrorMessageString(err) : "<null>");
+          if (err)
+            SM50FreeError(err);
           return {};
         }
       }
@@ -398,12 +399,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
         return result->second.get();
       }
     }
-    sm50_error_t err;
-    sm50_shader_t sm50;
+    sm50_error_t err = nullptr;
+    sm50_shader_t sm50 = nullptr;
     MTL_SHADER_REFLECTION reflection;
     if (SM50Initialize(pBytecode, BytecodeLength, &sm50, &reflection, &err)) {
-      ERR("Failed to initialize shader: ", SM50GetErrorMessageString(err));
-      SM50FreeError(err);
+      ERR("Failed to initialize shader: ", err ? SM50GetErrorMessageString(err) : "<null>");
+      if (err)
+        SM50FreeError(err);
       return nullptr;
     }
     auto shader = std::make_unique<CachedSM50Shader>(this, sm50, pBytecode, BytecodeLength, sha1, reflection);

@@ -16,6 +16,7 @@
 #include <bit>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "dxil_converter.hpp"
@@ -848,8 +849,13 @@ llvm::Error convertDXBC(
 };
 } // namespace dxmt::dxbc
 
-bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
+static bool CheckGSBBIsPassThroughImpl(
+  dxmt::dxbc::BasicBlock *bb, uint32_t &emit_count,
+  std::unordered_set<dxmt::dxbc::BasicBlock *> &visited
+) {
   using namespace dxmt::dxbc;
+  if (!bb || !visited.insert(bb).second)
+    return false;
   if (bb->instructions.any(patterns{
         [](InstNop &) { return false; },
         [](InstMov &mov) {
@@ -876,21 +882,31 @@ bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
           }
           return true;
         },
-        [](InstEmit &) { return false; }, [](InstCut &) { return false; },
+        [&](InstEmit &) {
+          ++emit_count;
+          return emit_count > 1;
+        },
+        [](InstCut &) { return false; },
         [](auto &) { return true; }
       }))
     return false;
 
   return std::visit(
     patterns{
-      [](dxmt::dxbc::BasicBlockReturn) { return true; },
-      [](dxmt::dxbc::BasicBlockUnconditionalBranch uncond) {
-        return CheckGSBBIsPassThrough(uncond.target);
+      [&](dxmt::dxbc::BasicBlockReturn) { return emit_count == 1; },
+      [&](dxmt::dxbc::BasicBlockUnconditionalBranch uncond) {
+        return CheckGSBBIsPassThroughImpl(uncond.target, emit_count, visited);
       },
       [](auto) { return false; }
     },
     bb->target
   );
+}
+
+bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
+  uint32_t emit_count = 0;
+  std::unordered_set<dxmt::dxbc::BasicBlock *> visited;
+  return CheckGSBBIsPassThroughImpl(bb, emit_count, visited);
 }
 
 bool CheckGSSignatureIsPassThrough(
@@ -1309,6 +1325,9 @@ AIRCONV_API int SM50Initialize(
     if (sm50_shader->shader_type == microsoft::D3D10_SB_GEOMETRY_SHADER) {
       if (binding_cbuffer_mask || binding_sampler_mask || binding_uav_mask || binding_srv_hi_mask ||
           binding_srv_lo_mask ||
+          sm50_shader->gs_instance_count != 1 ||
+          sm50_shader->gs_input_primitive != microsoft::D3D10_SB_PRIMITIVE_POINT ||
+          sm50_shader->gs_output_topology != microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST ||
           !(CheckGSBBIsPassThrough(sm50_shader->entry()) &&
             CheckGSSignatureIsPassThrough(inputParser, outputParser, pRefl->GeometryShader.Data))) {
         pRefl->GeometryShader.GSPassThrough = ~0u;
@@ -1668,6 +1687,8 @@ AIRCONV_API void SM50DestroyBitcode(sm50_bitcode_t pBitcode) {
 }
 
 AIRCONV_API size_t SM50GetErrorMessage(sm50_error_t pError, char *pBuffer, size_t BufferSize) {
+  if (!pError || !pBuffer || BufferSize == 0)
+    return 0;
   auto pInternal = (dxmt::dxbc::SM50ErrorInternal *)pError;
   auto str_len = std::min(pInternal->buf.size(), BufferSize - 1);
   memcpy(pBuffer, pInternal->buf.data(), str_len);

@@ -1064,6 +1064,7 @@ ArgumentEncodingContext::startRenderPass(
   encoder_info->render_target_count = render_target_count;
   auto [gpu_buffer_contents, gpu_buffer_, offset] = queue_.AllocateArgumentBuffer(seq_id_, encoder_argbuf_size);
   encoder_info->allocated_argbuf = gpu_buffer_;
+  encoder_info->tail_argbuf = gpu_buffer_;
   encoder_info->allocated_argbuf_offset = offset;
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
   encoder_current = encoder_info;
@@ -1088,6 +1089,7 @@ ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
   encoder_info->cmd_tail = (wmtcmd_base *)&encoder_info->cmd_head;
   auto [gpu_buffer_contents, gpu_buffer_, offset] = queue_.AllocateArgumentBuffer(seq_id_, encoder_argbuf_size);
   encoder_info->allocated_argbuf = gpu_buffer_;
+  encoder_info->tail_argbuf = gpu_buffer_;
   encoder_info->allocated_argbuf_offset = offset;
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
   encoder_current = encoder_info;
@@ -1309,6 +1311,62 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         if (checkEncoderRelation(encoders[j], encoders[i]) == DXMT_ENCODER_LIST_OP_SYNCHRONIZE)
           break;
       }
+    }
+  }
+
+  if (encoder_count > 1) {
+    EncoderData *prev = nullptr;
+    for (unsigned idx = 0; idx < encoder_count; idx++) {
+      EncoderData *cur = encoders[idx];
+      if (cur->type == EncoderType::Null)
+        continue;
+      if (prev && prev->type == cur->type && !hasDataDependency(cur, prev)) {
+        if (cur->type == EncoderType::Blit) {
+          auto b0 = static_cast<BlitEncoderData *>(prev);
+          auto b1 = static_cast<BlitEncoderData *>(cur);
+          PrependCommandList(b0->cmd_head, b0->cmd_tail, b1->cmd_head, b1->cmd_tail);
+          b1->fence_update.merge(b0->fence_update);
+          b1->fence_wait.merge(b0->fence_wait);
+          b1->fence_wait.subtract(b0->fence_update);
+          b0->~BlitEncoderData();
+          b0->next = nullptr;
+          b0->type = EncoderType::Null;
+          prev = cur;
+          continue;
+        }
+        if (cur->type == EncoderType::Compute) {
+          auto c0 = static_cast<ComputeEncoderData *>(prev);
+          auto c1 = static_cast<ComputeEncoderData *>(cur);
+          bool c0_has_cmds = c0->cmd_head.next.get() != nullptr;
+          bool c1_has_cmds = c1->cmd_head.next.get() != nullptr;
+          if (c0_has_cmds) {
+            if (c1_has_cmds && c0->tail_argbuf != c1->allocated_argbuf) {
+              auto splice_compute_buf = [&](uint8_t index) {
+                auto &cmd = appendCommand<wmtcmd_compute_setbuffer>(c0);
+                cmd.type = WMTComputeCommandSetBuffer;
+                cmd.buffer = c1->allocated_argbuf;
+                cmd.offset = 0;
+                cmd.index = index;
+              };
+              splice_compute_buf(SM50_BINDING_INDEX_CONSTANT_BUFFER);
+              splice_compute_buf(SM50_BINDING_INDEX_ARGUMENT_TABLE);
+            }
+            PrependCommandList(c0->cmd_head, c0->cmd_tail, c1->cmd_head, c1->cmd_tail);
+            c1->allocated_argbuf = c0->allocated_argbuf;
+            if (!c1_has_cmds)
+              c1->tail_argbuf = c0->tail_argbuf;
+          }
+          c1->fence_update.merge(c0->fence_update);
+          c1->fence_wait.merge(c0->fence_wait);
+          c1->fence_wait.subtract(c0->fence_update);
+          c0->~ComputeEncoderData();
+          c0->next = nullptr;
+          c0->type = EncoderType::Null;
+          prev = cur;
+          continue;
+        }
+      }
+      prev = cur;
     }
   }
 
@@ -1931,7 +1989,42 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       r1->stencil.load_action = r0->stencil.load_action;
       r1->stencil.clear_stencil = r0->stencil.clear_stencil;
 
-      PrependCommandList(r0->cmd_head, r0->cmd_tail, r1->cmd_head, r1->cmd_tail);
+      bool r0_has_cmds = r0->cmd_head.next.get() != nullptr;
+      bool r1_has_cmds = r1->cmd_head.next.get() != nullptr;
+      if (r0_has_cmds) {
+        if (r1_has_cmds && r0->tail_argbuf != r1->allocated_argbuf) {
+          auto splice_render_buf = [&](WMTRenderCommandType type, uint8_t index) {
+            auto &cmd = appendCommand<wmtcmd_render_setbuffer>(r0);
+            cmd.type = type;
+            cmd.buffer = r1->allocated_argbuf;
+            cmd.offset = 0;
+            cmd.index = index;
+          };
+          splice_render_buf(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_VERTEX_BUFFER);
+          splice_render_buf(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+          splice_render_buf(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+          if (r1->use_emulated_so)
+            splice_render_buf(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_STREAM_OUTPUT0);
+          splice_render_buf(WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+          splice_render_buf(WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+          if (r1->use_geometry || r1->use_tessellation) {
+            splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_VERTEX_BUFFER);
+            splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+            if (r1->use_tessellation) {
+              splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
+              splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE2);
+            }
+            splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+            splice_render_buf(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+            splice_render_buf(WMTRenderCommandSetMeshBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+            splice_render_buf(WMTRenderCommandSetMeshBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+          }
+        }
+        PrependCommandList(r0->cmd_head, r0->cmd_tail, r1->cmd_head, r1->cmd_tail);
+        r1->allocated_argbuf = r0->allocated_argbuf;
+        if (!r1_has_cmds)
+          r1->tail_argbuf = r0->tail_argbuf;
+      }
       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
       r1->use_geometry = r0->use_geometry || r1->use_geometry;
       r1->use_emulated_so = r0->use_emulated_so || r1->use_emulated_so;
@@ -2011,13 +2104,7 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     return false;
   if (r0->render_target_array_length != r1->render_target_array_length)
     return false;
-  /**
-  In case two encoder has different argument buffer
-  It can be further optimized by inserting extra setBuffer() calls
-  but let's just simplify it, as it's a rather rare case.
-  */
-  if (r0->allocated_argbuf != r1->allocated_argbuf)
-    return false;
+
   if (r0->dsv_planar_flags & 1) {
     if (r0->depth.attachment != r1->depth.attachment)
       return false;

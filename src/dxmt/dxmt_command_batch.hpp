@@ -60,8 +60,9 @@ private:
  * encoder's command list while maintaining latter's cmd_tail invariant even
  * when latter had no commands of its own.
  */
+template <typename NopCmd>
 inline void
-PrependCommandList(wmtcmd_render_nop &former_head, wmtcmd_base *&former_tail, wmtcmd_render_nop &latter_head,
+PrependCommandList(NopCmd &former_head, wmtcmd_base *&former_tail, NopCmd &latter_head,
                    wmtcmd_base *&latter_tail) {
   if (reinterpret_cast<void *>(former_tail) == &former_head)
     return;

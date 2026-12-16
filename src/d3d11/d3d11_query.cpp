@@ -10,6 +10,7 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
 
   Rc<VisibilityResultQuery> query_ = new VisibilityResultQuery();
   uint64_t accumulated_value_ = 0;
+  uint32_t stall_counter_ = 0;
 
   virtual UINT STDMETHODCALLTYPE
   GetDataSize() override {
@@ -29,9 +30,19 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
       }
       query_ = new VisibilityResultQuery();
       state_ = QueryState::Signaled;
+      stall_counter_ = 0;
       return S_OK;
     }
     return S_FALSE;
+  }
+
+  virtual bool
+  CheckStall() override {
+    if (stall_counter_ < kEventStallThreshold) {
+      stall_counter_++;
+      return false;
+    }
+    return true;
   }
 
   virtual VisibilityResultQuery *
@@ -67,6 +78,7 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
 
   virtual void DoDeferredQuery(VisibilityResultQuery *deferred_query) override{
     accumulated_value_ = 0;
+    stall_counter_ = 0;
     state_ = QueryState::Issued;
     query_ = deferred_query;
   };
@@ -88,6 +100,7 @@ class MTLD3D11TimestampQueryImpl : public MTLD3DQueryBase<MTLD3D11TimestampQuery
 
   Rc<TimestampQuery> query_ = new TimestampQuery();
   uint64_t latest_value_ = 0;
+  uint32_t stall_counter_ = 0;
 
   virtual UINT STDMETHODCALLTYPE
   GetDataSize() override {
@@ -100,9 +113,19 @@ class MTLD3D11TimestampQueryImpl : public MTLD3DQueryBase<MTLD3D11TimestampQuery
       *((uint64_t *)data) = latest_value_;
       query_ = new TimestampQuery();
       state_ = QueryState::Signaled;
+      stall_counter_ = 0;
       return S_OK;
     }
     return S_FALSE;
+  }
+
+  virtual bool
+  CheckStall() override {
+    if (stall_counter_ < kEventStallThreshold) {
+      stall_counter_++;
+      return false;
+    }
+    return true;
   }
 
   virtual TimestampQuery *
@@ -111,6 +134,7 @@ class MTLD3D11TimestampQueryImpl : public MTLD3DQueryBase<MTLD3D11TimestampQuery
       // discard previous query
       query_ = new TimestampQuery();
     }
+    stall_counter_ = 0;
     state_ = QueryState::Issued;
     return query_.ptr();
   };

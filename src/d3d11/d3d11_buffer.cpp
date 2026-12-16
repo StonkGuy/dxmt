@@ -83,19 +83,28 @@ public:
   D3D11Buffer(const tag_buffer::DESC1 *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, MTLD3D11Device *device) :
       TResourceBase<tag_buffer>(*pDesc, device) {
     buffer_ = new Buffer(pDesc->ByteWidth, device->GetMTLDevice());
+    bool shared_small_default =
+        pDesc->Usage == D3D11_USAGE_DEFAULT &&
+        !(pDesc->BindFlags & kD3D11OutputBindFlags) &&
+        device->GetMTLDevice().hasUnifiedMemory() &&
+        ((pDesc->BindFlags & D3D11_BIND_CONSTANT_BUFFER) || pDesc->ByteWidth <= 65536);
     Flags<BufferAllocationFlag> flags;
-    if (!m_parent->IsTraced() && pDesc->Usage == D3D11_USAGE_DYNAMIC && !CpuCachedDynamicResources())
+    if (!m_parent->IsTraced() && (pDesc->Usage == D3D11_USAGE_DYNAMIC || shared_small_default) &&
+        !CpuCachedDynamicResources())
       flags.set(BufferAllocationFlag::CpuWriteCombined);
     // if (pDesc->Usage != D3D11_USAGE_DEFAULT)
     if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
       flags.set(BufferAllocationFlag::GpuReadonly);
     if (pDesc->Usage != D3D11_USAGE_DYNAMIC) {
-      if (pInitialData)
+      if (shared_small_default) {
+        flags.set(BufferAllocationFlag::SuballocateFromOnePage);
+      } else if (pInitialData) {
         flags.set(BufferAllocationFlag::GpuManaged);
-      else if (pDesc->BindFlags & kD3D11OutputBindFlags)
+      } else if (pDesc->BindFlags & kD3D11OutputBindFlags) {
         flags.set(BufferAllocationFlag::GpuPrivate);
-      else
+      } else {
         flags.set(BufferAllocationFlag::GpuManaged);
+      }
     } else {
       flags.set(BufferAllocationFlag::SuballocateFromOnePage);
       flags.set(BufferAllocationFlag::TransientUpload);

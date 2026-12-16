@@ -42,6 +42,7 @@ enum class BufferAllocationFlag : uint32_t {
   CpuPlaced = 6,
   AllocatedOnHeap = 7,
   TransientUpload = 8,
+  NoZeroInit = 9,
 };
 
 struct BufferViewKey {

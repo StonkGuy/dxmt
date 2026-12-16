@@ -380,7 +380,6 @@ public:
         EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
           enc.signalEvent(event_id);
         });
-        promote_flush = true;
         ctx_state.has_dirty_op_since_last_event = false;
       } else {
         static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
@@ -393,7 +392,6 @@ public:
         EmitOP([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
           enc.sampleTimestamp(std::move(query));
         });
-        promote_flush = true;
       }
       break;
     }
@@ -403,7 +401,6 @@ public:
         EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
           enc.endVisibilityResultQuery(std::move(query));
         });
-      promote_flush = true;
       break;
     }
     case D3D11_QUERY_PIPELINE_STATISTICS:
@@ -461,19 +458,28 @@ public:
     case D3D11_QUERY_OCCLUSION: {
       uint64_t null_data;
       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
+      auto *query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
+      hr = query->GetData(data_ptr);
+      if (hr == S_FALSE && query->CheckStall())
+        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
       break;
     }
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
       BOOL null_data;
       BOOL *data_ptr = pData ? (BOOL *)pData : &null_data;
-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
+      auto *query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
+      hr = query->GetData(data_ptr);
+      if (hr == S_FALSE && query->CheckStall())
+        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
       break;
     }
     case D3D11_QUERY_TIMESTAMP: {
       uint64_t null_data;
       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
-      hr = static_cast<MTLD3D11TimestampQuery *>(pAsync)->GetData(data_ptr);
+      auto *query = static_cast<MTLD3D11TimestampQuery *>(pAsync);
+      hr = query->GetData(data_ptr);
+      if (hr == S_FALSE && query->CheckStall())
+        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
       break;
     }
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {

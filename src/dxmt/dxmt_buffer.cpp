@@ -57,10 +57,14 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
   // (sub)allocate a minimum of 256B buffer so that texture can be created
   info_.length = std::max(info_.length, 256ull);
   suballocation_size_ = info_.length;
-  if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= DXMT_PAGE_SIZE) {
+  constexpr uint64_t kMaxSuballocBufferBytes = 256 * 1024;
+  constexpr uint64_t kMaxSuballocSlabBytes = 1024 * 1024;
+  if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= kMaxSuballocBufferBytes) {
     suballocation_size_ = align(info_.length, 16);
-    suballocation_count_ = DXMT_PAGE_SIZE / suballocation_size_;
-    info_.length = DXMT_PAGE_SIZE;
+    uint64_t slab_bytes = std::max<uint64_t>(DXMT_PAGE_SIZE, align(suballocation_size_ * 4, DXMT_PAGE_SIZE));
+    slab_bytes = std::min<uint64_t>(slab_bytes, kMaxSuballocSlabBytes);
+    suballocation_count_ = slab_bytes / suballocation_size_;
+    info_.length = slab_bytes;
   }
   fenceTrackers.resize(suballocation_count_);
   if (flags_.test(BufferAllocationFlag::TransientUpload))
@@ -75,7 +79,7 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
   if (flags_.test(BufferAllocationFlag::CpuPlaced) ||
       !GlobalBufferPool().acquire(
           device_.handle, info_.length, info_.options, obj_, gpuAddress_, mappedMemory_, residency_set,
-          residency_object, &residency_bytes
+          residency_object, &residency_bytes, !flags_.test(BufferAllocationFlag::NoZeroInit)
       )) {
     obj_ = device.newBuffer(info_);
     gpuAddress_ = info_.gpu_address;

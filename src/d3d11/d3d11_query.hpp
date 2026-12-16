@@ -163,6 +163,7 @@ private:
 class MTLD3D11OcclusionQuery : public ID3D11Query1 {
 public:
   virtual HRESULT GetData(void *data) = 0;
+  virtual bool CheckStall() = 0;
   virtual VisibilityResultQuery *Begin() = 0;
   virtual VisibilityResultQuery *End() = 0;
   virtual void DoDeferredQuery(VisibilityResultQuery *deferred_query) = 0;
@@ -175,6 +176,7 @@ HRESULT CreateOcclusionQuery(MTLD3D11Device *pDevice,
 class MTLD3D11TimestampQuery : public ID3D11Query1 {
 public:
   virtual HRESULT GetData(void *data) = 0;
+  virtual bool CheckStall() = 0;
   virtual TimestampQuery *End() = 0;
 };
 

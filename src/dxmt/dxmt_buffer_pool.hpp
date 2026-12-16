@@ -97,10 +97,10 @@ public:
   bool
   acquire(
       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
-      void *&out_mapped
+      void *&out_mapped, bool zero_fill = true
   ) {
     detail::BufferPoolResidency<ResidencyTracker> residency;
-    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency))
+    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill))
       return false;
     if constexpr (!std::is_void_v<ResidencyTracker>) {
       if (residency.set.ptr()) {
@@ -117,10 +117,10 @@ public:
   acquire(
       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
       void *&out_mapped, Rc<T> &out_residency_set, WMT::Allocation &out_residency_object,
-      uint64_t *out_residency_bytes = nullptr
+      uint64_t *out_residency_bytes = nullptr, bool zero_fill = true
   ) {
     detail::BufferPoolResidency<ResidencyTracker> residency;
-    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency))
+    if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency, zero_fill))
       return false;
     out_residency_set = std::move(residency.set);
     out_residency_object = residency.object;
@@ -166,7 +166,7 @@ private:
   bool
   acquireImpl(
       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
-      void *&out_mapped, detail::BufferPoolResidency<ResidencyTracker> &out_residency
+      void *&out_mapped, detail::BufferPoolResidency<ResidencyTracker> &out_residency, bool zero_fill
   ) {
     if (!enabled_ || length == 0 || length > max_entry_bytes_)
       return false;
@@ -189,7 +189,8 @@ private:
       entries_.erase(entries_.begin() + (i - 1));
     }
     /* outside the lock: a large fill must not block other threads' allocations */
-    std::memset(out_mapped, 0, static_cast<size_t>(length));
+    if (zero_fill)
+      std::memset(out_mapped, 0, static_cast<size_t>(length));
     return true;
   }
 

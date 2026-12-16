@@ -340,11 +340,9 @@ public:
     switch (desc.Query) {
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
-      promote_flush = true;
       ctx_state.current_cmdlist->issued_event_query.push_back(static_cast<MTLD3D11EventQuery *>(pAsync));
       break;
     case D3D11_QUERY_TIMESTAMP: {
-      promote_flush = true;
       ctx_state.current_cmdlist->issued_timestamp_query.push_back(static_cast<MTLD3D11TimestampQuery *>(pAsync));
       break;
     }
@@ -358,7 +356,6 @@ public:
         WARN("DeferredContext: An occclusion query End() is called without corresponding Begin()");
         return;
       }
-      promote_flush = true;
       EmitST([query_id = building_query->second.second](ArgumentEncodingContext &enc) mutable {
         enc.endVisibilityResultQuery(enc.currentDeferredVisibilityQuery(query_id));
       });

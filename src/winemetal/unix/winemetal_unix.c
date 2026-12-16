@@ -1,5 +1,7 @@
 #include <stdatomic.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <stdlib.h>
 #import <Cocoa/Cocoa.h>
 #import <ColorSync/ColorSync.h>
 #import <CoreFoundation/CFRunLoop.h>
@@ -431,62 +433,140 @@ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
   return STATUS_SUCCESS;
 }
 
+struct wmt_tls_render_pass_desc {
+  MTLRenderPassDescriptor *desc;
+};
+
+static pthread_key_t wmt_render_pass_desc_key;
+static pthread_once_t wmt_render_pass_desc_once = PTHREAD_ONCE_INIT;
+
+static void
+wmt_destroy_tls_render_pass_desc(void *ptr) {
+  struct wmt_tls_render_pass_desc *state = (struct wmt_tls_render_pass_desc *)ptr;
+  if (state) {
+    [state->desc release];
+    free(state);
+  }
+}
+
+static void
+wmt_init_render_pass_desc_key(void) {
+  pthread_key_create(&wmt_render_pass_desc_key, wmt_destroy_tls_render_pass_desc);
+}
+
+static MTLRenderPassDescriptor *
+wmt_acquire_tls_render_pass_desc(BOOL *out_owned) {
+  pthread_once(&wmt_render_pass_desc_once, wmt_init_render_pass_desc_key);
+  struct wmt_tls_render_pass_desc *state =
+      (struct wmt_tls_render_pass_desc *)pthread_getspecific(wmt_render_pass_desc_key);
+  if (!state) {
+    state = (struct wmt_tls_render_pass_desc *)calloc(1, sizeof(*state));
+    if (!state) {
+      *out_owned = YES;
+      return [[MTLRenderPassDescriptor alloc] init];
+    }
+    state->desc = [[MTLRenderPassDescriptor alloc] init];
+    pthread_setspecific(wmt_render_pass_desc_key, state);
+  }
+  *out_owned = NO;
+  return state->desc;
+}
+
 static NTSTATUS
 _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
-  MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
+  BOOL owned = NO;
+  MTLRenderPassDescriptor *descriptor = wmt_acquire_tls_render_pass_desc(&owned);
+  uint8_t active_colors = 0;
+  uint8_t active_resolves = 0;
   for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].clearColor = MTLClearColorMake(
+    if (!info->colors[i].texture && !info->colors[i].resolve_texture)
+      continue;
+    active_colors |= (uint8_t)(1u << i);
+    MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
+    att.clearColor = MTLClearColorMake(
         info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
         info->colors[i].clear_color.a
     );
-    descriptor.colorAttachments[i].level = info->colors[i].level;
-    descriptor.colorAttachments[i].slice = info->colors[i].slice;
-    descriptor.colorAttachments[i].depthPlane = info->colors[i].depth_plane;
-    descriptor.colorAttachments[i].texture = (id<MTLTexture>)info->colors[i].texture;
-    descriptor.colorAttachments[i].loadAction = (MTLLoadAction)info->colors[i].load_action;
-    descriptor.colorAttachments[i].storeAction = (MTLStoreAction)info->colors[i].store_action;
-    descriptor.colorAttachments[i].resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
-    descriptor.colorAttachments[i].resolveLevel = info->colors[i].resolve_level;
-    descriptor.colorAttachments[i].resolveSlice = info->colors[i].resolve_slice;
-    descriptor.colorAttachments[i].resolveDepthPlane = info->colors[i].resolve_depth_plane;
+    att.level = info->colors[i].level;
+    att.slice = info->colors[i].slice;
+    att.depthPlane = info->colors[i].depth_plane;
+    att.texture = (id<MTLTexture>)info->colors[i].texture;
+    att.loadAction = (MTLLoadAction)info->colors[i].load_action;
+    att.storeAction = (MTLStoreAction)info->colors[i].store_action;
+    if (info->colors[i].resolve_texture) {
+      active_resolves |= (uint8_t)(1u << i);
+      att.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
+      att.resolveLevel = info->colors[i].resolve_level;
+      att.resolveSlice = info->colors[i].resolve_slice;
+      att.resolveDepthPlane = info->colors[i].resolve_depth_plane;
+    }
   }
 
-  if (info->depth.texture) {
-    descriptor.depthAttachment.clearDepth = info->depth.clear_depth;
-    descriptor.depthAttachment.depthPlane = info->depth.depth_plane;
-    descriptor.depthAttachment.level = info->depth.level;
-    descriptor.depthAttachment.slice = info->depth.slice;
-    descriptor.depthAttachment.texture = (id<MTLTexture>)info->depth.texture;
-    descriptor.depthAttachment.loadAction = (MTLLoadAction)info->depth.load_action;
-    descriptor.depthAttachment.storeAction = (MTLStoreAction)info->depth.store_action;
+  BOOL has_depth = info->depth.texture != 0;
+  if (has_depth) {
+    MTLRenderPassDepthAttachmentDescriptor *depth = descriptor.depthAttachment;
+    depth.clearDepth = info->depth.clear_depth;
+    depth.depthPlane = info->depth.depth_plane;
+    depth.level = info->depth.level;
+    depth.slice = info->depth.slice;
+    depth.texture = (id<MTLTexture>)info->depth.texture;
+    depth.loadAction = (MTLLoadAction)info->depth.load_action;
+    depth.storeAction = (MTLStoreAction)info->depth.store_action;
   }
 
-  if (info->stencil.texture) {
-    descriptor.stencilAttachment.clearStencil = info->stencil.clear_stencil;
-    descriptor.stencilAttachment.depthPlane = info->stencil.depth_plane;
-    descriptor.stencilAttachment.level = info->stencil.level;
-    descriptor.stencilAttachment.slice = info->stencil.slice;
-    descriptor.stencilAttachment.texture = (id<MTLTexture>)info->stencil.texture;
-    descriptor.stencilAttachment.loadAction = (MTLLoadAction)info->stencil.load_action;
-    descriptor.stencilAttachment.storeAction = (MTLStoreAction)info->stencil.store_action;
+  BOOL has_stencil = info->stencil.texture != 0;
+  if (has_stencil) {
+    MTLRenderPassStencilAttachmentDescriptor *stencil = descriptor.stencilAttachment;
+    stencil.clearStencil = info->stencil.clear_stencil;
+    stencil.depthPlane = info->stencil.depth_plane;
+    stencil.level = info->stencil.level;
+    stencil.slice = info->stencil.slice;
+    stencil.texture = (id<MTLTexture>)info->stencil.texture;
+    stencil.loadAction = (MTLLoadAction)info->stencil.load_action;
+    stencil.storeAction = (MTLStoreAction)info->stencil.store_action;
   }
 
   descriptor.defaultRasterSampleCount = info->default_raster_sample_count;
   descriptor.renderTargetArrayLength = info->render_target_array_length;
   descriptor.renderTargetHeight = info->render_target_height;
   descriptor.renderTargetWidth = info->render_target_width;
-  descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
+  BOOL has_vis = info->visibility_buffer != 0;
+  if (has_vis)
+    descriptor.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
 
-  if (info->tile_height && info->tile_width) {
+  BOOL has_tile = info->tile_height && info->tile_width;
+  if (has_tile) {
     descriptor.tileWidth = info->tile_width;
     descriptor.tileHeight = info->tile_height;
   }
 
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
 
-  [descriptor release];
+  if (owned) {
+    [descriptor release];
+  } else {
+    unsigned m = active_colors;
+    while (m) {
+      unsigned i = (unsigned)__builtin_ctz(m);
+      m &= m - 1;
+      MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
+      att.texture = nil;
+      if (active_resolves & (1u << i))
+        att.resolveTexture = nil;
+    }
+    if (has_depth)
+      descriptor.depthAttachment.texture = nil;
+    if (has_stencil)
+      descriptor.stencilAttachment.texture = nil;
+    if (has_vis)
+      descriptor.visibilityResultBuffer = nil;
+    if (has_tile) {
+      descriptor.tileWidth = 0;
+      descriptor.tileHeight = 0;
+    }
+  }
   return STATUS_SUCCESS;
 }
 

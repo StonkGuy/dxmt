@@ -197,6 +197,7 @@ struct RenderEncoderData : EncoderData {
   wmtcmd_render_nop cmd_head;
   wmtcmd_base *cmd_tail;
   WMT::Buffer allocated_argbuf;
+  WMT::Buffer tail_argbuf;
   uint64_t allocated_argbuf_offset;
   uint64_t encoder_id_vertex;
   FenceSet fence_wait_vertex;
@@ -217,6 +218,7 @@ struct ComputeEncoderData : EncoderData {
   wmtcmd_compute_nop cmd_head;
   wmtcmd_base *cmd_tail;
   WMT::Buffer allocated_argbuf;
+  WMT::Buffer tail_argbuf;
   uint64_t allocated_argbuf_offset;
   void *allocated_argbuf_mapping;
 };
@@ -643,6 +645,17 @@ public:
     if (CheckResourceResidency(view.residency, encoder_id, requested)) {
       makeResident<stage, kind>(view.texture, requested);
     };
+  }
+
+  template <typename cmd_struct, typename EncoderT>
+  cmd_struct &
+  appendCommand(EncoderT *encoder) {
+    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
+    *storage = {};
+    encoder->cmd_tail->next.set(storage);
+    encoder->cmd_tail = (wmtcmd_base *)storage;
+    storage->next.set(nullptr);
+    return *storage;
   }
 
   template <typename cmd_struct>

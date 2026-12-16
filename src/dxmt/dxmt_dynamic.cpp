@@ -34,8 +34,11 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id) {
     fifo.pop();
     break;
   }
-  if (!ret.ptr())
-    ret = buffer->allocate(flags_);
+  if (!ret.ptr()) {
+    auto alloc_flags = flags_;
+    alloc_flags.set(BufferAllocationFlag::NoZeroInit);
+    ret = buffer->allocate(alloc_flags);
+  }
   return ret;
 }
 

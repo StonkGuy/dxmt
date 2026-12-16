@@ -42,6 +42,7 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
       stall_counter_++;
       return false;
     }
+    stall_counter_ = 0;
     return true;
   }
 
@@ -49,11 +50,13 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
   Begin() override {
     if (state_ == QueryState::Signaled) {
       state_ = QueryState::Building;
+      stall_counter_ = 0;
       return query_.ptr();
     }
     if (state_ == QueryState::Issued) {
       // discard previous issued query
       state_ = QueryState::Building;
+      stall_counter_ = 0;
       query_ = new VisibilityResultQuery();
       return query_.ptr();
     }
@@ -72,6 +75,7 @@ class OcclusionQuery : public MTLD3DQueryBase<MTLD3D11OcclusionQuery> {
       // FIXME: it's effectively ignoring End() after End()
       return nullptr;
     }
+    stall_counter_ = 0;
     state_ = QueryState::Issued;
     return query_.ptr();
   };
@@ -125,6 +129,7 @@ class MTLD3D11TimestampQueryImpl : public MTLD3DQueryBase<MTLD3D11TimestampQuery
       stall_counter_++;
       return false;
     }
+    stall_counter_ = 0;
     return true;
   }
 

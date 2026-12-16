@@ -42,6 +42,7 @@ public:
       pending_removals_ = 0;
       pending_removal_bytes_ = 0;
       idle_ticks_ = 0;
+      cb_ticks_without_flush_ = 0;
       resident_bytes_ = 0;
     }
     if (set_) {
@@ -52,7 +53,7 @@ public:
 
   void
   incRef() {
-    refcount_.fetch_add(1u, std::memory_order_acquire);
+    refcount_.fetch_add(1u, std::memory_order_relaxed);
   }
 
   void
@@ -70,10 +71,11 @@ public:
     std::lock_guard<dxmt::mutex> lock(mutex_);
     if (budget_.max_alloc_bytes && bytes > budget_.max_alloc_bytes)
       return false;
-    if (budget_.max_total_bytes && resident_bytes_ + bytes > budget_.max_total_bytes)
+    if (budget_.max_total_bytes &&
+        (bytes > budget_.max_total_bytes || resident_bytes_ > budget_.max_total_bytes - bytes))
       return false;
     pending_add_.push_back(allocation);
-    resident_bytes_ += bytes;
+    resident_bytes_ = satAdd(resident_bytes_, bytes);
     return true;
   }
 
@@ -83,7 +85,7 @@ public:
       return;
     std::lock_guard<dxmt::mutex> lock(mutex_);
     pending_add_.push_back(allocation);
-    resident_bytes_ += bytes;
+    resident_bytes_ = satAdd(resident_bytes_, bytes);
   }
 
   void
@@ -117,7 +119,7 @@ public:
       }
       resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
       ++pending_removals_;
-      pending_removal_bytes_ += bytes;
+      pending_removal_bytes_ = satAdd(pending_removal_bytes_, bytes);
       should_commit =
           pending_removals_ >= kMaxDeferredRemovals ||
           (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes);
@@ -126,6 +128,7 @@ public:
         pending_removals_ = 0;
         pending_removal_bytes_ = 0;
         idle_ticks_ = 0;
+        cb_ticks_without_flush_ = 0;
       }
     }
     // Unlink synchronously while the Metal object is still alive, outside mutex_.
@@ -143,12 +146,15 @@ public:
     std::vector<WMT::Allocation> adds;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
-      if (pending_add_.empty() && pending_removals_ == 0)
+      if (pending_add_.empty() && pending_removals_ == 0) {
+        cb_ticks_without_flush_ = 0;
         return;
+      }
       adds.swap(pending_add_);
       pending_removals_ = 0;
       pending_removal_bytes_ = 0;
       idle_ticks_ = 0;
+      cb_ticks_without_flush_ = 0;
     }
     if (!adds.empty())
       set_.addAllocations(adds.data(), adds.size());
@@ -163,15 +169,19 @@ public:
     std::vector<WMT::Allocation> adds;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (pending_removals_ == 0)
+        cb_ticks_without_flush_ = 0;
       bool removal_flush =
           pending_removals_ >= kMaxDeferredRemovals ||
-          (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes);
+          (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes) ||
+          (pending_removals_ > 0 && ++cb_ticks_without_flush_ >= kMaxDeferredRemovals);
       if (pending_add_.empty() && !removal_flush)
         return;
       adds.swap(pending_add_);
       pending_removals_ = 0;
       pending_removal_bytes_ = 0;
       idle_ticks_ = 0;
+      cb_ticks_without_flush_ = 0;
     }
     if (!adds.empty())
       set_.addAllocations(adds.data(), adds.size());
@@ -188,18 +198,20 @@ public:
       std::lock_guard<dxmt::mutex> lock(mutex_);
       if (pending_add_.empty() && pending_removals_ == 0) {
         idle_ticks_ = 0;
+        cb_ticks_without_flush_ = 0;
         return;
       }
       bool removal_flush =
           pending_removals_ >= kMaxDeferredRemovals ||
           (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes) ||
-          ++idle_ticks_ >= kIdleFlushInterval;
+          (pending_removals_ > 0 && ++idle_ticks_ >= kIdleFlushInterval);
       if (pending_add_.empty() && !removal_flush)
         return;
       adds.swap(pending_add_);
       pending_removals_ = 0;
       pending_removal_bytes_ = 0;
       idle_ticks_ = 0;
+      cb_ticks_without_flush_ = 0;
     }
     if (!adds.empty())
       set_.addAllocations(adds.data(), adds.size());
@@ -234,7 +246,13 @@ private:
   uint32_t pending_removals_ = 0;
   uint64_t pending_removal_bytes_ = 0;
   uint64_t resident_bytes_ = 0;
+  static uint64_t
+  satAdd(uint64_t a, uint64_t b) noexcept {
+    return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
+  }
+
   uint32_t idle_ticks_ = 0;
+  uint32_t cb_ticks_without_flush_ = 0;
 };
 
 enum DXMT_RESOURCE_RESIDENCY : uint32_t {

@@ -492,7 +492,7 @@ public:
       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
       auto *query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
       hr = query->GetData(data_ptr);
-      if (hr == S_FALSE && query->CheckStall())
+      if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && query->CheckStall())
         GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
       break;
     }
@@ -501,7 +501,7 @@ public:
       BOOL *data_ptr = pData ? (BOOL *)pData : &null_data;
       auto *query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
       hr = query->GetData(data_ptr);
-      if (hr == S_FALSE && query->CheckStall())
+      if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && query->CheckStall())
         GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
       break;
     }
@@ -510,7 +510,7 @@ public:
       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
       auto *query = static_cast<MTLD3D11TimestampQuery *>(pAsync);
       hr = query->GetData(data_ptr);
-      if (hr == S_FALSE && query->CheckStall())
+      if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && query->CheckStall())
         GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
       break;
     }

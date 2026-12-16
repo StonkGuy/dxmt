@@ -11,7 +11,15 @@
 
 namespace dxmt {
 
+using LowPriorityCompileHook = void (*)(bool);
+
+inline std::atomic<LowPriorityCompileHook> g_low_priority_compile_hook{nullptr};
 inline thread_local bool g_low_priority_compile_thread = false;
+
+inline void
+SetLowPriorityCompileHook(LowPriorityCompileHook hook) noexcept {
+  g_low_priority_compile_hook.store(hook, std::memory_order_release);
+}
 
 inline bool
 IsLowPriorityCompileThread() noexcept {
@@ -20,17 +28,25 @@ IsLowPriorityCompileThread() noexcept {
 
 class ScopedLowPriorityCompile {
 public:
-  explicit ScopedLowPriorityCompile(bool low_priority) : prev_(g_low_priority_compile_thread) {
+  explicit ScopedLowPriorityCompile(bool low_priority) :
+      prev_(g_low_priority_compile_thread),
+      hook_(g_low_priority_compile_hook.load(std::memory_order_acquire)) {
     g_low_priority_compile_thread = low_priority;
+    if (hook_ && low_priority != prev_)
+      hook_(low_priority);
   }
   ~ScopedLowPriorityCompile() {
+    bool cur = g_low_priority_compile_thread;
     g_low_priority_compile_thread = prev_;
+    if (hook_ && prev_ != cur)
+      hook_(prev_);
   }
   ScopedLowPriorityCompile(const ScopedLowPriorityCompile &) = delete;
   ScopedLowPriorityCompile &operator=(const ScopedLowPriorityCompile &) = delete;
 
 private:
   bool prev_;
+  LowPriorityCompileHook hook_;
 };
 
 template <typename Task> struct task_trait {
@@ -182,9 +198,11 @@ task_scheduler<Task>::worker_func() {
               continuation_buffer.push_back(entry);
             }
             task_continuation_.erase(range.first, range.second);
+            promoted_tasks_.erase(continuation);
             task_trait.set_done(continuation);
           }
           if (!continuation_buffer.empty()) {
+            const size_t n_cont = continuation_buffer.size();
             {
               std::unique_lock<dxmt::mutex> lock(worker_mutex_);
               for (auto &[cont_task, cont_low_prio] : continuation_buffer) {
@@ -194,7 +212,10 @@ task_scheduler<Task>::worker_func() {
                   task_continuation_queue_.push(cont_task);
               }
             }
-            worker_cond_.notify_all();
+            if (n_cont == 1)
+              worker_cond_.notify_one();
+            else
+              worker_cond_.notify_all();
             continuation_buffer.clear();
           }
         } else {
@@ -254,6 +275,17 @@ template <typename Task>
 void
 task_scheduler<Task>::promote(Task task) {
   {
+    struct task_trait<Task> task_trait;
+    std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+    if (task_trait.get_done(task))
+      return;
+    promoted_tasks_.insert(task);
+    for (auto &[dep, waiting] : task_continuation_) {
+      if (waiting.first == task)
+        waiting.second = false;
+    }
+  }
+  {
     std::unique_lock<dxmt::mutex> lock(worker_mutex_);
     if (destroyed.load())
       return;
@@ -265,20 +297,9 @@ task_scheduler<Task>::promote(Task task) {
           workers_.emplace_back([this]() { worker_func(); });
           threads++;
         }
-        worker_cond_.notify_all();
+        worker_cond_.notify_one();
         return;
       }
-    }
-  }
-  {
-    struct task_trait<Task> task_trait;
-    std::unique_lock<dxmt::mutex> lock(deps_mutex_);
-    if (task_trait.get_done(task))
-      return;
-    promoted_tasks_.insert(task);
-    for (auto &[dep, waiting] : task_continuation_) {
-      if (waiting.first == task)
-        waiting.second = false;
     }
   }
 }

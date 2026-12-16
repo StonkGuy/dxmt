@@ -914,6 +914,7 @@ public:
       device(pDevice),
       blend_states(pDevice),
       so_layouts(pDevice) {
+    SetLowPriorityCompileHook(&WMTSetLowPriorityCompile);
     if (prewarm_enabled_) {
       std::string catalog_path = resolveCatalogPath(pDevice->GetDXMTDevice().metalVersion());
       if (!catalog_path.empty()) {

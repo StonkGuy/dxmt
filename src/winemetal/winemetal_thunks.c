@@ -296,6 +296,21 @@ NSObject_description(obj_handle_t nserror) {
   return params.ret;
 }
 
+#define WMT_LOW_PRIORITY_COMPILE_MAGIC 0x574D544C5052494Full
+
+WINEMETAL_API void
+WMTSetLowPriorityCompile(bool low_priority) {
+  static int slot_supported = 1;
+  if (!__atomic_load_n(&slot_supported, __ATOMIC_RELAXED))
+    return;
+  struct unixcall_generic_obj_uint64_noret params;
+  params.handle = WMT_LOW_PRIORITY_COMPILE_MAGIC;
+  params.arg = low_priority ? 1u : 0u;
+  NTSTATUS st = WINE_UNIX_CALL(83, &params);
+  if (st != 0)
+    __atomic_store_n(&slot_supported, 0, __ATOMIC_RELAXED);
+}
+
 WINEMETAL_API obj_handle_t
 MTLDevice_newComputePipelineState(
     obj_handle_t device, const struct WMTComputePipelineInfo *info, obj_handle_t *err_out

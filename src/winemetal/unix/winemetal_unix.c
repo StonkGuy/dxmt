@@ -24,6 +24,38 @@ typedef int NTSTATUS;
 
 static pthread_mutex_t binary_archive_lock = PTHREAD_MUTEX_INITIALIZER;
 
+#define WMT_LOW_PRIORITY_COMPILE_MAGIC 0x574D544C5052494Full
+typedef void (*wmtr_set_low_priority_fn)(int);
+static wmtr_set_low_priority_fn g_wmtr_set_low_priority = NULL;
+static pthread_once_t g_wmtr_low_prio_once = PTHREAD_ONCE_INIT;
+static __thread int g_wmt_low_priority_compile = 0;
+
+static void
+wmt_resolve_low_priority_fn(void) {
+  g_wmtr_set_low_priority = (wmtr_set_low_priority_fn)dlsym(RTLD_DEFAULT, "wmtr_set_low_priority");
+}
+
+static NTSTATUS
+_WMTSetLowPriorityCompile(void *obj) {
+#ifdef __wine_unix_call_funcs
+  /* Built into wmtr_host (remoting server): slot 83 is a client-local TLS hook, not a wire call. */
+  (void)obj;
+  return 0xC00000BB; /* STATUS_NOT_SUPPORTED */
+#else
+  if (!obj)
+    return 0xC000000D; /* STATUS_INVALID_PARAMETER */
+  struct unixcall_generic_obj_uint64_noret *params = obj;
+  if (params->handle != WMT_LOW_PRIORITY_COMPILE_MAGIC)
+    return 0xC000000D; /* STATUS_INVALID_PARAMETER */
+  int low = params->arg ? 1 : 0;
+  g_wmt_low_priority_compile = low;
+  pthread_once(&g_wmtr_low_prio_once, wmt_resolve_low_priority_fn);
+  if (g_wmtr_set_low_priority)
+    g_wmtr_set_low_priority(low);
+  return STATUS_SUCCESS;
+#endif
+}
+
 
 void
 execute_on_main(dispatch_block_t block) {
@@ -405,9 +437,12 @@ _MTLDevice_newComputePipelineState(void *obj) {
   descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
   for (unsigned i = 0; i < 31; i++) {
-    if (info->immutable_buffers & (1 << i))
+    if (info->immutable_buffers & (1u << i))
       descriptor.buffers[i].mutability = MTLMutabilityImmutable;
   }
+  bool low_priority =
+      g_wmt_low_priority_compile || ((info->immutable_buffers & WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY) != 0);
+  (void)low_priority;
   if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
                                                     count:info->num_binary_archives_for_lookup];
@@ -703,6 +738,8 @@ _MTLDevice_newRenderPipelineState(void *obj) {
   descriptor.vertexFunction = (id<MTLFunction>)info->vertex_function;
   descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+  bool low_priority = g_wmt_low_priority_compile || ((info->compile_flags & WMT_COMPILE_FLAG_LOW_PRIORITY) != 0);
+  (void)low_priority;
 
   if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
@@ -773,6 +810,8 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
   descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->mesh_tgsize_is_multiple_of_sgwidth;
   descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+  bool low_priority = g_wmt_low_priority_compile || ((info->compile_flags & WMT_COMPILE_FLAG_LOW_PRIORITY) != 0);
+  (void)low_priority;
 
   MTLPipelineOption options = MTLPipelineOptionNone;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
@@ -3542,7 +3581,7 @@ const void *__wine_unix_call_funcs[] = {
     &thunk_SM50FreeError,
     &thunk_SM50CompileGeometryPipelineVertex,
     &thunk_SM50CompileGeometryPipelineGeometry,
-    NULL,
+    &_WMTSetLowPriorityCompile,
     &thunk_SM50CompileTessellationPipelineHull,
     &thunk_SM50CompileTessellationPipelineDomain,
     &_MTLCommandEncoder_setLabel,
@@ -3693,7 +3732,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &thunk_SM50FreeError,
     &thunk32_SM50CompileGeometryPipelineVertex,
     &thunk32_SM50CompileGeometryPipelineGeometry,
-    NULL,
+    &_WMTSetLowPriorityCompile,
     &thunk32_SM50CompileTessellationPipelineHull,
     &thunk32_SM50CompileTessellationPipelineDomain,
     &_MTLCommandEncoder_setLabel,

@@ -613,6 +613,8 @@ WINEMETAL_API obj_handle_t NSObject_description(obj_handle_t nserror);
 #define WMT_COMPILE_FLAG_LOW_PRIORITY (1u << 0)
 #define WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY (1u << 31)
 
+WINEMETAL_API void WMTSetLowPriorityCompile(bool low_priority);
+
 struct WMTComputePipelineInfo {
   obj_handle_t compute_function;
   struct WMTConstMemoryPointer binary_archives_for_lookup;

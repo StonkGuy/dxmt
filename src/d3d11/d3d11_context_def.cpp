@@ -500,8 +500,16 @@ public:
 
   void
   RecycleCommandList(ID3D11CommandList *cmdlist) override {
+    constexpr size_t kMaxWarmCommandLists = 8;
+    auto *cl = static_cast<MTLD3D11CommandList *>(cmdlist);
+    bool keep_warm = false;
+    {
+      std::unique_lock<dxmt::mutex> lock(mutex);
+      keep_warm = free_commandlist.size() < kMaxWarmCommandLists;
+    }
+    cl->Reset(keep_warm);
     std::unique_lock<dxmt::mutex> lock(mutex);
-    free_commandlist.push_back((MTLD3D11CommandList *)cmdlist);
+    free_commandlist.push_back(cl);
   };
 
   void

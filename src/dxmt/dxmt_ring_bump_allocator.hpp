@@ -162,7 +162,7 @@ private:
     Allocator::Block block;
   };
 
-  Allocation &allocate_or_reuse_block(uint64_t seq_id, uint64_t coherent_id, size_t block_size);
+  Allocation *allocate_or_reuse_block(uint64_t seq_id, uint64_t coherent_id, size_t block_size);
 
   std::pair<typename Allocator::Block &, uint64_t>
   suballocate(Allocation &allocation, size_t size, size_t alignment) {
@@ -174,6 +174,7 @@ private:
   std::queue<Allocation> fifo;
   mutex mutex_;
   Allocator allocator_;
+  typename Allocator::Block invalid_block_{};
 };
 
 class GpuPrivateBufferBlockAllocator {
@@ -192,6 +193,11 @@ public:
     Block() = default;
     Block(const Block &copy) = delete;
     Block(Block &&move) = default;
+
+    bool
+    is_valid() const noexcept {
+      return bool(buffer);
+    }
   };
 
   Block
@@ -245,6 +251,11 @@ public:
       move.mapped_address = nullptr;
       move.placed_address = nullptr;
     };
+
+    bool
+    is_valid() const noexcept {
+      return bool(buffer);
+    }
   };
 
   bool
@@ -309,6 +320,11 @@ public:
         ptr = nullptr;
       }
     };
+
+    bool
+    is_valid() const noexcept {
+      return ptr != nullptr;
+    }
   };
 
   Block
@@ -333,12 +349,12 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
     latest.last_used_seq_id = seq_id;
     return suballocate(latest, size, alignment);
   }
-  return suballocate(
-      allocate_or_reuse_block(
+  if (Allocation *alloc = allocate_or_reuse_block(
           seq_id, coherent_id, std::max(size, BlockSize) // in case required size is larger than block size
-      ),
-      size, alignment
-  );
+      )) {
+    return suballocate(*alloc, size, alignment);
+  }
+  return {invalid_block_, 0};
 };
 
 template <typename Allocator, size_t BlockSize, class mutex>
@@ -363,7 +379,7 @@ RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
 };
 
 template <typename Allocator, size_t BlockSize, class mutex>
-RingBumpState<Allocator, BlockSize, mutex>::Allocation &
+RingBumpState<Allocator, BlockSize, mutex>::Allocation *
 RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
     uint64_t seq_id, uint64_t coherent_id, size_t block_size
 ) {
@@ -379,20 +395,23 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
         front.inc_time_to_live = 0;
         fifo.push(std::move(front));
         fifo.pop();
-        return fifo.back();
+        return &fifo.back();
       }
       WARN("forced to allocate new block of size ", block_size);
     }
     break;
   }
+  auto block = allocator_.allocate(block_size);
+  if (!block.is_valid())
+    return nullptr;
   fifo.push({
       .allocated_size = 0,
       .total_size = block_size,
       .last_used_seq_id = seq_id,
       .inc_time_to_live = 0,
-      .block = allocator_.allocate(block_size),
+      .block = std::move(block),
   });
-  return fifo.back();
+  return &fifo.back();
 };
 
 } // namespace dxmt

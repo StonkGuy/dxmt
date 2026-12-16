@@ -63,22 +63,25 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
     info_.length = DXMT_PAGE_SIZE;
   }
   fenceTrackers.resize(suballocation_count_);
+  if (flags_.test(BufferAllocationFlag::TransientUpload))
+    setResidencyHint(ResidencyHint::TransientUpload);
   if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
     info_.memory.set(placed_buffer);
   }
   Rc<ResidencySetTracker> residency_set;
   WMT::Allocation residency_object;
+  uint64_t residency_bytes = 0;
   if (flags_.test(BufferAllocationFlag::CpuPlaced) ||
       !GlobalBufferPool().acquire(
           device_.handle, info_.length, info_.options, obj_, gpuAddress_, mappedMemory_, residency_set,
-          residency_object
+          residency_object, &residency_bytes
       )) {
     obj_ = device.newBuffer(info_);
     gpuAddress_ = info_.gpu_address;
     mappedMemory_ = info_.memory.get_accessible_or_null();
   } else if (residency_set.ptr()) {
-    initResidency(std::move(residency_set), residency_object);
+    initResidency(std::move(residency_set), residency_object, residency_bytes);
   }
 };
 
@@ -106,10 +109,10 @@ void
 BufferAllocation::free() {
   if (obj_ && device_ && !placed_buffer && !flags_.test(BufferAllocationFlag::AllocatedOnHeap)) {
     cached_view_.clear();
-    auto [residency_set, residency_object] = takeResidency();
+    auto [residency_set, residency_object, residency_bytes] = takeResidency();
     GlobalBufferPool().release(
         device_.handle, info_.length, info_.options, std::move(obj_), gpuAddress_, mappedMemory_,
-        std::move(residency_set), residency_object
+        std::move(residency_set), residency_object, residency_bytes
     );
   } else {
     releaseResidency();

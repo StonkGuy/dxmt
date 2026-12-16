@@ -21,6 +21,8 @@
 #include "dxmt_command_buffer_finish.hpp"
 #include "Metal.hpp"
 #include "dxmt_statistics.hpp"
+#include "config/config.hpp"
+#include <algorithm>
 #include "util_env.hpp"
 #include "util_win32_compat.h"
 #include <atomic>
@@ -63,8 +65,30 @@ CommandQueue::CommandQueue(WMT::Device device) :
     WMT::Reference<WMT::Error> err;
     auto set = device.newResidencySet(0, err);
     if (set != nullptr) {
+      auto mib_to_bytes = [](int32_t mib) -> uint64_t {
+        return mib > 0 ? (static_cast<uint64_t>(mib) << 20) : 0ull;
+      };
+      ResidencyBudget budget;
+      int32_t max_alloc_mib = Config::getInstance().getOption<int32_t>("dxmt.residencyMaxAllocMiB", 32);
+      budget.max_alloc_bytes = mib_to_bytes(max_alloc_mib);
+
+      int32_t max_total_mib = Config::getInstance().getOption<int32_t>("dxmt.residencyMaxTotalMiB", 0);
+      if (max_total_mib == 0) {
+        uint64_t rec_bytes = device.recommendedMaxWorkingSetSize();
+        budget.max_total_bytes =
+            rec_bytes > 0
+                ? std::max<uint64_t>(512ull << 20, std::min<uint64_t>((rec_bytes * 3) / 4, 8ull << 30))
+                : (2ull << 30);
+      } else {
+        budget.max_total_bytes = mib_to_bytes(max_total_mib);
+      }
+
+      int32_t max_pending_removal_mib =
+          Config::getInstance().getOption<int32_t>("dxmt.residencyMaxPendingRemovalMiB", 16);
+      budget.max_pending_removal_bytes = mib_to_bytes(max_pending_removal_mib);
+
       commandQueue.addResidencySet(set);
-      residency_set = new ResidencySetTracker(std::move(set));
+      residency_set = new ResidencySetTracker(std::move(set), budget);
       argument_encoding_ctx.setResidencySet(residency_set.ptr());
     } else {
       WARN("Failed to create MTLResidencySet: ", err.description().getUTF8String());

@@ -41,6 +41,7 @@ enum class BufferAllocationFlag : uint32_t {
   SuballocateFromOnePage = 5,
   CpuPlaced = 6,
   AllocatedOnHeap = 7,
+  TransientUpload = 8,
 };
 
 struct BufferViewKey {
@@ -108,6 +109,11 @@ public:
   uint64_t
   gpuAddress() const noexcept {
     return gpuAddress_;
+  }
+
+  uint64_t
+  length() const noexcept {
+    return info_.length;
   }
 
   void

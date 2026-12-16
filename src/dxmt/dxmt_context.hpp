@@ -556,7 +556,15 @@ public:
 
   void
   setResidencySet(ResidencySetTracker *residency_set) {
+    if (dummy_cbuffer_resident_ && residency_set_ && dummy_cbuffer_) {
+      residency_set_->remove(dummy_cbuffer_, dummy_cbuffer_info_.length);
+      dummy_cbuffer_resident_ = false;
+    }
     residency_set_ = residency_set;
+    if (residency_set_ && dummy_cbuffer_) {
+      residency_set_->add(dummy_cbuffer_, dummy_cbuffer_info_.length);
+      dummy_cbuffer_resident_ = true;
+    }
   }
 
   // returns false if the allocation still needs `useResource`
@@ -564,16 +572,18 @@ public:
   makeResidentInSet(BufferAllocation *allocation) {
     if (!residency_set_ || allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
       return false;
-    allocation->useResidencySet(residency_set_, allocation->buffer());
-    return true;
+    if (likely(allocation->isResidentIn(residency_set_)))
+      return true;
+    return allocation->tryUseResidencySet(residency_set_, allocation->buffer(), allocation->length());
   }
 
   bool
   makeResidentInSet(TextureAllocation *allocation) {
     if (!residency_set_ || allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap))
       return false;
-    allocation->useResidencySet(residency_set_, allocation->residencyObject());
-    return true;
+    if (likely(allocation->isResidentIn(residency_set_)))
+      return true;
+    return allocation->tryUseResidencySet(residency_set_, allocation->residencyObject(), allocation->estimatedBytes());
   }
 
   template <PipelineStage stage, PipelineKind kind>
@@ -933,6 +943,7 @@ private:
   WMT::Reference<WMT::Buffer> dummy_cbuffer_;
   void *dummy_cbuffer_host_;
   WMTBufferInfo dummy_cbuffer_info_;
+  bool dummy_cbuffer_resident_ = false;
 
   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
   EncoderData *encoder_last = &encoder_head;

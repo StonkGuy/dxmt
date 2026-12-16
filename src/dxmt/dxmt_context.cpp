@@ -99,6 +99,10 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
 };
 
 ArgumentEncodingContext::~ArgumentEncodingContext() {
+  if (dummy_cbuffer_resident_ && residency_set_ && dummy_cbuffer_) {
+    residency_set_->remove(dummy_cbuffer_, dummy_cbuffer_info_.length);
+    dummy_cbuffer_resident_ = false;
+  }
   wsi::aligned_free(dummy_cbuffer_host_);
 };
 
@@ -247,7 +251,8 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
       auto &cbuf = cbuf_[slot];
       if (!cbuf.buffer.ptr()) {
         encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
-        makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
+        if (!residency_set_)
+          makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
         continue;
       }
       auto argbuf = cbuf.buffer;

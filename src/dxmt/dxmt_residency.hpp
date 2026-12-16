@@ -16,12 +16,39 @@ An `MTLResidencySet` attached to the command queue, which replaces per-encoder
 that uses them; removals unlink immediately (while the Metal object is still live)
 and defer `commit()` until the next command buffer or batch threshold.
 */
+struct ResidencyBudget {
+  uint64_t max_alloc_bytes = 0;
+  uint64_t max_total_bytes = 0;
+  uint64_t max_pending_removal_bytes = 0;
+};
+
 class ResidencySetTracker {
 public:
   static constexpr uint32_t kMaxDeferredRemovals = 64;
-  static constexpr uint32_t kIdleFlushInterval = 64;
+  static constexpr uint32_t kIdleFlushInterval = 8;
 
-  ResidencySetTracker(WMT::Reference<WMT::ResidencySet> &&set) : set_(std::move(set)) {}
+  explicit ResidencySetTracker(WMT::Reference<WMT::ResidencySet> &&set) :
+      ResidencySetTracker(std::move(set), ResidencyBudget{}) {}
+
+  ResidencySetTracker(WMT::Reference<WMT::ResidencySet> &&set, ResidencyBudget budget) :
+      set_(std::move(set)),
+      budget_(budget) {}
+
+  ~ResidencySetTracker() {
+    std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      pending_add_.clear();
+      pending_removals_ = 0;
+      pending_removal_bytes_ = 0;
+      idle_ticks_ = 0;
+      resident_bytes_ = 0;
+    }
+    if (set_) {
+      set_.removeAllAllocations();
+      set_.commit();
+    }
+  }
 
   void
   incRef() {
@@ -34,77 +61,177 @@ public:
       delete this;
   }
 
-  void
-  add(WMT::Allocation allocation) {
+  bool
+  tryAdd(WMT::Allocation allocation, uint64_t bytes) {
+    if (!allocation)
+      return false;
     std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (budget_.max_alloc_bytes && bytes > budget_.max_alloc_bytes)
+      return false;
+    if (budget_.max_total_bytes && resident_bytes_ + bytes > budget_.max_total_bytes)
+      return false;
     pending_add_.push_back(allocation);
+    resident_bytes_ += bytes;
+    return true;
   }
 
   void
-  remove(WMT::Allocation allocation) {
+  add(WMT::Allocation allocation, uint64_t bytes = 0) {
+    if (!allocation)
+      return;
     std::lock_guard<dxmt::mutex> lock(mutex_);
-    for (size_t i = pending_add_.size(); i > 0; i--) {
-      if (pending_add_[i - 1] == allocation) {
-        pending_add_[i - 1] = pending_add_.back();
-        pending_add_.pop_back();
-        return;
+    pending_add_.push_back(allocation);
+    resident_bytes_ += bytes;
+  }
+
+  void
+  remove(WMT::Allocation allocation, uint64_t bytes = 0) {
+    if (!allocation)
+      return;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      for (size_t i = pending_add_.size(); i > 0; i--) {
+        if (pending_add_[i - 1] == allocation) {
+          pending_add_[i - 1] = pending_add_.back();
+          pending_add_.pop_back();
+          resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
+          return;
+        }
       }
     }
+
+    std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
+    std::vector<WMT::Allocation> adds;
+    bool should_commit = false;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      for (size_t i = pending_add_.size(); i > 0; i--) {
+        if (pending_add_[i - 1] == allocation) {
+          pending_add_[i - 1] = pending_add_.back();
+          pending_add_.pop_back();
+          resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
+          return;
+        }
+      }
+      resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
+      ++pending_removals_;
+      pending_removal_bytes_ += bytes;
+      should_commit =
+          pending_removals_ >= kMaxDeferredRemovals ||
+          (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes);
+      if (should_commit) {
+        adds.swap(pending_add_);
+        pending_removals_ = 0;
+        pending_removal_bytes_ = 0;
+        idle_ticks_ = 0;
+      }
+    }
+    // Unlink synchronously while the Metal object is still alive, outside mutex_.
     set_.removeAllocations(&allocation, 1);
-    if (++pending_removals_ >= kMaxDeferredRemovals)
-      commitLocked();
+    if (should_commit) {
+      if (!adds.empty())
+        set_.addAllocations(adds.data(), adds.size());
+      set_.commit();
+    }
   }
 
   void
   commit() {
-    std::lock_guard<dxmt::mutex> lock(mutex_);
-    commitLocked();
+    std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
+    std::vector<WMT::Allocation> adds;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (pending_add_.empty() && pending_removals_ == 0)
+        return;
+      adds.swap(pending_add_);
+      pending_removals_ = 0;
+      pending_removal_bytes_ = 0;
+      idle_ticks_ = 0;
+    }
+    if (!adds.empty())
+      set_.addAllocations(adds.data(), adds.size());
+    set_.commit();
   }
 
   // Commit before command buffer submission: always commits if any new allocations
-  // are pending (required for GPU visibility) or removals reached the batch threshold.
+  // are pending (required for GPU visibility) or removals reached a batch threshold.
   void
   commitBeforeCommandBuffer() {
-    std::lock_guard<dxmt::mutex> lock(mutex_);
-    if (pending_add_.empty() && pending_removals_ < kMaxDeferredRemovals)
-      return;
-    commitLocked();
+    std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
+    std::vector<WMT::Allocation> adds;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      bool removal_flush =
+          pending_removals_ >= kMaxDeferredRemovals ||
+          (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes);
+      if (pending_add_.empty() && !removal_flush)
+        return;
+      adds.swap(pending_add_);
+      pending_removals_ = 0;
+      pending_removal_bytes_ = 0;
+      idle_ticks_ = 0;
+    }
+    if (!adds.empty())
+      set_.addAllocations(adds.data(), adds.size());
+    set_.commit();
   }
 
   // Called when the command queue drains to idle: avoid committing on every single
   // frame after a lone removal, while still reclaiming periodically.
   void
   commitOnIdle() {
-    std::lock_guard<dxmt::mutex> lock(mutex_);
-    if (pending_add_.empty() && pending_removals_ == 0) {
+    std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
+    std::vector<WMT::Allocation> adds;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (pending_add_.empty() && pending_removals_ == 0) {
+        idle_ticks_ = 0;
+        return;
+      }
+      bool removal_flush =
+          pending_removals_ >= kMaxDeferredRemovals ||
+          (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes) ||
+          ++idle_ticks_ >= kIdleFlushInterval;
+      if (pending_add_.empty() && !removal_flush)
+        return;
+      adds.swap(pending_add_);
+      pending_removals_ = 0;
+      pending_removal_bytes_ = 0;
       idle_ticks_ = 0;
-      return;
     }
-    if (!pending_add_.empty() || pending_removals_ >= kMaxDeferredRemovals ||
-        ++idle_ticks_ >= kIdleFlushInterval) {
-      commitLocked();
-    }
+    if (!adds.empty())
+      set_.addAllocations(adds.data(), adds.size());
+    set_.commit();
+  }
+
+  uint64_t
+  residentBytes() const {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    return resident_bytes_;
+  }
+
+  uint64_t
+  pendingRemovalBytes() const {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    return pending_removal_bytes_;
+  }
+
+  const ResidencyBudget &
+  budget() const {
+    return budget_;
   }
 
 private:
-  void
-  commitLocked() {
-    if (pending_add_.empty() && pending_removals_ == 0)
-      return;
-    if (!pending_add_.empty()) {
-      set_.addAllocations(pending_add_.data(), pending_add_.size());
-      pending_add_.clear();
-    }
-    set_.commit();
-    pending_removals_ = 0;
-    idle_ticks_ = 0;
-  }
-
   std::atomic<uint32_t> refcount_ = {0u};
-  dxmt::mutex mutex_;
+  // Strict lock hierarchy: commit_mutex_ -> mutex_. Never hold mutex_ across Metal IPC.
+  dxmt::mutex commit_mutex_;
+  mutable dxmt::mutex mutex_;
   WMT::Reference<WMT::ResidencySet> set_;
+  ResidencyBudget budget_{};
   std::vector<WMT::Allocation> pending_add_;
   uint32_t pending_removals_ = 0;
+  uint64_t pending_removal_bytes_ = 0;
+  uint64_t resident_bytes_ = 0;
   uint32_t idle_ticks_ = 0;
 };
 

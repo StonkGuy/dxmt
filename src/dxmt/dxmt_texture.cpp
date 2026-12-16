@@ -39,6 +39,136 @@ PoolLinearTextureBuffers() {
 
 std::atomic_uint64_t global_texture_seq = {0};
 
+uint64_t
+EstimateTextureBytes(const WMTTextureInfo &info) {
+  if ((info.options & 0xf0u) == WMTResourceStorageModeMemoryless)
+    return 0;
+
+  uint32_t fmt = ORIGINAL_FORMAT(info.pixel_format);
+  bool is_bc = false;
+  uint64_t unit_bytes = 4;
+  switch (fmt) {
+  case WMTPixelFormatInvalid:
+    return 0;
+  case WMTPixelFormatA8Unorm:
+  case WMTPixelFormatR8Unorm:
+  case WMTPixelFormatR8Unorm_sRGB:
+  case WMTPixelFormatR8Snorm:
+  case WMTPixelFormatR8Uint:
+  case WMTPixelFormatR8Sint:
+  case WMTPixelFormatStencil8:
+    unit_bytes = 1;
+    break;
+  case WMTPixelFormatR16Unorm:
+  case WMTPixelFormatR16Snorm:
+  case WMTPixelFormatR16Uint:
+  case WMTPixelFormatR16Sint:
+  case WMTPixelFormatR16Float:
+  case WMTPixelFormatRG8Unorm:
+  case WMTPixelFormatRG8Unorm_sRGB:
+  case WMTPixelFormatRG8Snorm:
+  case WMTPixelFormatRG8Uint:
+  case WMTPixelFormatRG8Sint:
+  case WMTPixelFormatB5G6R5Unorm:
+  case WMTPixelFormatA1BGR5Unorm:
+  case WMTPixelFormatABGR4Unorm:
+  case WMTPixelFormatBGR5A1Unorm:
+  case WMTPixelFormatDepth16Unorm:
+    unit_bytes = 2;
+    break;
+  case WMTPixelFormatR32Uint:
+  case WMTPixelFormatR32Sint:
+  case WMTPixelFormatR32Float:
+  case WMTPixelFormatRG16Unorm:
+  case WMTPixelFormatRG16Snorm:
+  case WMTPixelFormatRG16Uint:
+  case WMTPixelFormatRG16Sint:
+  case WMTPixelFormatRG16Float:
+  case WMTPixelFormatRGBA8Unorm:
+  case WMTPixelFormatRGBA8Unorm_sRGB:
+  case WMTPixelFormatRGBA8Snorm:
+  case WMTPixelFormatRGBA8Uint:
+  case WMTPixelFormatRGBA8Sint:
+  case WMTPixelFormatBGRA8Unorm:
+  case WMTPixelFormatBGRA8Unorm_sRGB:
+  case WMTPixelFormatRGB10A2Unorm:
+  case WMTPixelFormatRGB10A2Uint:
+  case WMTPixelFormatRG11B10Float:
+  case WMTPixelFormatRGB9E5Float:
+  case WMTPixelFormatBGR10A2Unorm:
+  case WMTPixelFormatBGR10_XR:
+  case WMTPixelFormatBGR10_XR_sRGB:
+  case WMTPixelFormatGBGR422:
+  case WMTPixelFormatBGRG422:
+  case WMTPixelFormatDepth32Float:
+  case WMTPixelFormatDepth24Unorm_Stencil8:
+  case WMTPixelFormatX24_Stencil8:
+    unit_bytes = 4;
+    break;
+  case WMTPixelFormatRG32Uint:
+  case WMTPixelFormatRG32Sint:
+  case WMTPixelFormatRG32Float:
+  case WMTPixelFormatRGBA16Unorm:
+  case WMTPixelFormatRGBA16Snorm:
+  case WMTPixelFormatRGBA16Uint:
+  case WMTPixelFormatRGBA16Sint:
+  case WMTPixelFormatRGBA16Float:
+  case WMTPixelFormatBGRA10_XR:
+  case WMTPixelFormatBGRA10_XR_sRGB:
+  case WMTPixelFormatDepth32Float_Stencil8:
+  case WMTPixelFormatX32_Stencil8:
+    unit_bytes = 8;
+    break;
+  case WMTPixelFormatRGBA32Uint:
+  case WMTPixelFormatRGBA32Sint:
+  case WMTPixelFormatRGBA32Float:
+    unit_bytes = 16;
+    break;
+  case WMTPixelFormatBC1_RGBA:
+  case WMTPixelFormatBC1_RGBA_sRGB:
+  case WMTPixelFormatBC4_RUnorm:
+  case WMTPixelFormatBC4_RSnorm:
+    is_bc = true;
+    unit_bytes = 8;
+    break;
+  case WMTPixelFormatBC2_RGBA:
+  case WMTPixelFormatBC2_RGBA_sRGB:
+  case WMTPixelFormatBC3_RGBA:
+  case WMTPixelFormatBC3_RGBA_sRGB:
+  case WMTPixelFormatBC5_RGUnorm:
+  case WMTPixelFormatBC5_RGSnorm:
+  case WMTPixelFormatBC6H_RGBFloat:
+  case WMTPixelFormatBC6H_RGBUfloat:
+  case WMTPixelFormatBC7_RGBAUnorm:
+  case WMTPixelFormatBC7_RGBAUnorm_sRGB:
+    is_bc = true;
+    unit_bytes = 16;
+    break;
+  default:
+    unit_bytes = 4;
+    break;
+  }
+
+  uint64_t width = std::max<uint64_t>(1, info.width);
+  uint64_t height = std::max<uint64_t>(1, info.height);
+  uint64_t depth = std::max<uint64_t>(1, info.depth);
+  uint32_t mips = std::max<uint32_t>(1, info.mipmap_level_count);
+  uint64_t slices = std::max<uint64_t>(1, info.array_length);
+  if (info.type == WMTTextureTypeCube || info.type == WMTTextureTypeCubeArray)
+    slices *= 6;
+  uint64_t samples = std::max<uint64_t>(1, info.sample_count);
+
+  uint64_t total_per_slice = 0;
+  for (uint32_t mip = 0; mip < mips; ++mip) {
+    uint64_t mw = std::max<uint64_t>(1, width >> mip);
+    uint64_t mh = std::max<uint64_t>(1, height >> mip);
+    uint64_t md = std::max<uint64_t>(1, depth >> mip);
+    uint64_t slice_bytes = is_bc ? ((mw + 3) / 4) * ((mh + 3) / 4) * unit_bytes : mw * mh * unit_bytes;
+    total_per_slice += slice_bytes * md;
+  }
+  return total_per_slice * slices * samples;
+}
+
 void
 TextureView::incRef() {
   refcount_.fetch_add(1u, std::memory_order_acquire);
@@ -94,7 +224,10 @@ TextureAllocation::TextureAllocation(
     buffer_gpu_address_(buffer_gpu_address),
     placed_buffer_(placed_buffer),
     flags_(flags),
+    estimated_bytes_(buffer_length),
     usage_(info.usage) {
+  if (flags_.test(TextureAllocationFlag::TransientUpload))
+    setResidencyHint(ResidencyHint::TransientUpload);
   auto info_copy = info;
   obj_ = buffer_.newTexture(info_copy, 0, bytes_per_row);
 
@@ -112,7 +245,10 @@ TextureAllocation::TextureAllocation(
     descriptor(descriptor),
     obj_(std::move(texture)),
     flags_(flags),
+    estimated_bytes_(EstimateTextureBytes(textureDescriptor)),
     usage_(textureDescriptor.usage) {
+  if (flags_.test(TextureAllocationFlag::TransientUpload))
+    setResidencyHint(ResidencyHint::TransientUpload);
   mappedMemory = nullptr;
   gpuResourceID = textureDescriptor.gpu_resource_id;
   machPort = textureDescriptor.mach_port;
@@ -127,10 +263,10 @@ TextureAllocation::free(){
   if (buffer_ && device_ &&
       LinearTextureBufferPoolable(flags_, placed_buffer_, PoolLinearTextureBuffers())) {
     obj_ = nullptr;
-    auto [residency_set, residency_object] = takeResidency();
+    auto [residency_set, residency_object, residency_bytes] = takeResidency();
     GlobalBufferPool().release(
         device_.handle, buffer_length_, buffer_options_, std::move(buffer_), buffer_gpu_address_, mappedMemory,
-        std::move(residency_set), residency_object
+        std::move(residency_set), residency_object, residency_bytes
     );
   } else {
     releaseResidency();
@@ -268,11 +404,12 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
     void *mapped = nullptr;
     Rc<ResidencySetTracker> residency_set;
     WMT::Allocation residency_object;
+    uint64_t residency_bytes = 0;
     bool poolable = LinearTextureBufferPoolable(flags, placed_buffer, PoolLinearTextureBuffers());
     if (!poolable ||
         !GlobalBufferPool().acquire(
             device_.handle, buffer_info.length, buffer_info.options, buffer, gpu_address, mapped, residency_set,
-            residency_object
+            residency_object, &residency_bytes
         )) {
       buffer = device_.newBuffer(buffer_info);
       gpu_address = buffer_info.gpu_address;
@@ -283,7 +420,7 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
         placed_buffer, info, bytes_per_row_, flags
     );
     if (residency_set.ptr())
-      allocation->initResidency(std::move(residency_set), residency_object);
+      allocation->initResidency(std::move(residency_set), residency_object, residency_bytes);
     return allocation;
   }
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);

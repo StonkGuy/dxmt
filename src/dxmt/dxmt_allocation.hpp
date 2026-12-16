@@ -22,9 +22,15 @@
 #include "rc/util_rc_ptr.hpp"
 #include <atomic>
 #include <cstdint>
+#include <tuple>
 #include <utility>
 
 namespace dxmt {
+
+enum class ResidencyHint : uint8_t {
+  Persistent = 0,
+  TransientUpload = 1,
+};
 
 class Allocation {
 public:
@@ -40,27 +46,64 @@ public:
     return false;
   }
 
-  // only called by the encoder thread
   void
-  useResidencySet(ResidencySetTracker *residency_set, WMT::Allocation object) {
+  setResidencyHint(ResidencyHint hint) noexcept {
+    residency_hint_ = hint;
+  }
+
+  ResidencyHint
+  residencyHint() const noexcept {
+    return residency_hint_;
+  }
+
+  bool
+  isResidentIn(const ResidencySetTracker *residency_set) const noexcept {
+    return residency_set_.ptr() == residency_set && residency_set != nullptr;
+  }
+
+  // only called by the encoder thread
+  bool
+  tryUseResidencySet(ResidencySetTracker *residency_set, WMT::Allocation object, uint64_t bytes = 0) {
     if (residency_set_.ptr() == residency_set && residency_object_ == object)
-      return;
-    if (residency_set_.ptr())
-      residency_set_->remove(residency_object_);
-    if (!residency_set) {
-      residency_set_ = nullptr;
-      residency_object_ = {};
-      return;
+      return residency_set != nullptr;
+    if (residency_hint_ == ResidencyHint::TransientUpload) {
+      if (residency_set_.ptr()) {
+        residency_set_->remove(residency_object_, residency_bytes_);
+        residency_set_ = nullptr;
+        residency_object_ = {};
+        residency_bytes_ = 0;
+      }
+      return false;
     }
-    residency_set->add(object);
+    if (!residency_set) {
+      if (residency_set_.ptr()) {
+        residency_set_->remove(residency_object_, residency_bytes_);
+        residency_set_ = nullptr;
+        residency_object_ = {};
+        residency_bytes_ = 0;
+      }
+      return false;
+    }
+    if (!residency_set->tryAdd(object, bytes))
+      return false;
+    if (residency_set_.ptr())
+      residency_set_->remove(residency_object_, residency_bytes_);
     residency_set_ = residency_set;
     residency_object_ = object;
+    residency_bytes_ = bytes;
+    return true;
   }
 
   void
-  initResidency(Rc<ResidencySetTracker> &&residency_set, WMT::Allocation object) {
+  useResidencySet(ResidencySetTracker *residency_set, WMT::Allocation object, uint64_t bytes = 0) {
+    (void)tryUseResidencySet(residency_set, object, bytes);
+  }
+
+  void
+  initResidency(Rc<ResidencySetTracker> &&residency_set, WMT::Allocation object, uint64_t bytes = 0) {
     residency_set_ = std::move(residency_set);
     residency_object_ = object;
+    residency_bytes_ = bytes;
   }
 
 protected:
@@ -68,19 +111,21 @@ protected:
     releaseResidency();
   }
 
-  std::pair<Rc<ResidencySetTracker>, WMT::Allocation>
+  std::tuple<Rc<ResidencySetTracker>, WMT::Allocation, uint64_t>
   takeResidency() {
-    auto ret = std::make_pair(std::move(residency_set_), residency_object_);
+    auto ret = std::make_tuple(std::move(residency_set_), residency_object_, residency_bytes_);
     residency_object_ = {};
+    residency_bytes_ = 0;
     return ret;
   }
 
   void
   releaseResidency() {
     if (residency_set_.ptr()) {
-      residency_set_->remove(residency_object_);
+      residency_set_->remove(residency_object_, residency_bytes_);
       residency_set_ = nullptr;
       residency_object_ = {};
+      residency_bytes_ = 0;
     }
   }
 
@@ -91,6 +136,8 @@ private:
   uint64_t last_retained_seq_id = 0;
   Rc<ResidencySetTracker> residency_set_;
   WMT::Allocation residency_object_;
+  uint64_t residency_bytes_ = 0;
+  ResidencyHint residency_hint_ = ResidencyHint::Persistent;
 };
 
 class AllocationRefTracking {

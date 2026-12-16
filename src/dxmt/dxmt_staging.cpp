@@ -77,6 +77,7 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
   }
   if (ret == ~0ull) {
     Flags<BufferAllocationFlag> flags;
+    flags.set(BufferAllocationFlag::TransientUpload);
 #ifdef __i386__
     flags.set(BufferAllocationFlag::CpuPlaced);
 #endif

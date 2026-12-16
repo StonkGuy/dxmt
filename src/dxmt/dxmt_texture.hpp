@@ -41,7 +41,10 @@ enum class TextureAllocationFlag : uint32_t {
   ShaderReadonly = 6,
   AllocatedOnHeap = 7,
   PixelFormatView = 8,
+  TransientUpload = 9,
 };
+
+uint64_t EstimateTextureBytes(const WMTTextureInfo &info);
 
 inline bool
 LinearTextureBufferPoolable(
@@ -171,6 +174,11 @@ public:
     return obj_;
   }
 
+  uint64_t
+  estimatedBytes() const noexcept {
+    return estimated_bytes_;
+  }
+
   Texture *descriptor;
   void *mappedMemory;
   uint64_t gpuResourceID;
@@ -202,6 +210,7 @@ private:
   bool placed_buffer_ = false;
   uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
+  uint64_t estimated_bytes_ = 0;
   WMTTextureUsage usage_;
   small_vector<TextureViewRef, 4> cached_view_;
 };

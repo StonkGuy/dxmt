@@ -28,6 +28,7 @@ template <> struct DefaultBufferPoolResidencyTracker<WMT::Reference<WMT::Buffer>
 template <typename Tracker> struct BufferPoolResidency {
   Rc<Tracker> set;
   WMT::Allocation object;
+  uint64_t bytes = 0;
 };
 
 template <> struct BufferPoolResidency<void> {};
@@ -86,7 +87,7 @@ public:
     if constexpr (!std::is_void_v<ResidencyTracker>) {
       for (auto &e : entries_) {
         if (e.residency.set.ptr()) {
-          e.residency.set->remove(e.residency.object);
+          e.residency.set->remove(e.residency.object, e.residency.bytes);
           e.residency.set = nullptr;
         }
       }
@@ -103,7 +104,7 @@ public:
       return false;
     if constexpr (!std::is_void_v<ResidencyTracker>) {
       if (residency.set.ptr()) {
-        residency.set->remove(residency.object);
+        residency.set->remove(residency.object, residency.bytes);
         residency.set = nullptr;
       }
     }
@@ -115,13 +116,16 @@ public:
   bool
   acquire(
       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &out_buf, uint64_t &out_gpu_addr,
-      void *&out_mapped, Rc<T> &out_residency_set, WMT::Allocation &out_residency_object
+      void *&out_mapped, Rc<T> &out_residency_set, WMT::Allocation &out_residency_object,
+      uint64_t *out_residency_bytes = nullptr
   ) {
     detail::BufferPoolResidency<ResidencyTracker> residency;
     if (!acquireImpl(device_key, length, options, out_buf, out_gpu_addr, out_mapped, residency))
       return false;
     out_residency_set = std::move(residency.set);
     out_residency_object = residency.object;
+    if (out_residency_bytes)
+      *out_residency_bytes = residency.bytes;
     return true;
   }
 
@@ -138,9 +142,11 @@ public:
   void
   release(
       uint64_t device_key, uint64_t length, uint64_t options, BufferRef &&buf, uint64_t gpu_addr, void *mapped,
-      Rc<T> &&residency_set, WMT::Allocation residency_object
+      Rc<T> &&residency_set, WMT::Allocation residency_object, uint64_t residency_bytes = 0
   ) {
-    detail::BufferPoolResidency<ResidencyTracker> residency{std::move(residency_set), residency_object};
+    detail::BufferPoolResidency<ResidencyTracker> residency{
+        std::move(residency_set), residency_object, residency_bytes
+    };
     releaseImpl(device_key, length, options, std::move(buf), gpu_addr, mapped, std::move(residency));
   }
 
@@ -196,7 +202,7 @@ private:
         max_entries_ == 0 || length > max_total_bytes_) {
       if constexpr (!std::is_void_v<ResidencyTracker>) {
         if (residency.set.ptr()) {
-          residency.set->remove(residency.object);
+          residency.set->remove(residency.object, residency.bytes);
           residency.set = nullptr;
         }
       }
@@ -218,7 +224,7 @@ private:
     if constexpr (!std::is_void_v<ResidencyTracker>) {
       for (auto &e : evicted) {
         if (e.residency.set.ptr()) {
-          e.residency.set->remove(e.residency.object);
+          e.residency.set->remove(e.residency.object, e.residency.bytes);
           e.residency.set = nullptr;
         }
       }

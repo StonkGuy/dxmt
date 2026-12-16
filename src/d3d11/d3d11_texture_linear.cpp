@@ -55,6 +55,8 @@ TDynamicLinearTexture(
       flags.set(TextureAllocationFlag::GpuReadonly);
     if (pDesc->Usage != D3D11_USAGE_DYNAMIC)
       flags.set(TextureAllocationFlag::GpuManaged);
+    else
+      flags.set(TextureAllocationFlag::TransientUpload);
     auto allocation = this->texture_->allocate(flags);
     auto _ = this->texture_->rename(Rc(allocation));
     D3D11_ASSERT(_.ptr() == nullptr);

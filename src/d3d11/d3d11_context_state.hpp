@@ -144,6 +144,7 @@ template <> struct redundant_binding_trait<STREAM_OUTPUT_BUFFER_B> {
 
 struct D3D11StreamOutputStageState {
   BindingSet<STREAM_OUTPUT_BUFFER_B, 4> Targets;
+  uint32_t VerticesPerInstance = 0;
 };
 
 struct D3D11RasterizerStageState {

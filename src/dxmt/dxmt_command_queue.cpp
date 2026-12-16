@@ -203,7 +203,10 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     std::time_t now;
     std::time(&now);
     std::strftime(filename, 1024, "_%H'%M'%S_%m-%d-%y.gputrace", std::localtime(&now));
-    auto fileUrl = env::getUnixPath(env::getExeBaseName() + "_F." + std::to_string(chunk.frame_) + filename);
+    std::string capture_dir = env::getEnvVar("DXMT_CAPTURE_DIR");
+    std::string capture_base = env::getExeBaseName() + "_F." + std::to_string(chunk.frame_) + filename;
+    std::string fileUrl =
+        !capture_dir.empty() ? (capture_dir + "/" + capture_base) : env::getUnixPath(capture_base);
     WARN("A new capture will be saved to ", fileUrl);
     info.output_url.set(fileUrl.c_str());
 

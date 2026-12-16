@@ -161,15 +161,19 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data_gs_passthrough.type = SM50_SHADER_GS_PASS_THROUGH;
     data_gs_passthrough.DataEncoded = variant.gs_passthrough;
     data_gs_passthrough.RasterizationDisabled = variant.rasterization_disabled;
-    data_gs_passthrough.next = common;
+    data_gs_passthrough.next = &data_ia_layout;
+    data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
+    data_ia_layout.next = common;
+    data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
     if (variant.input_layout_handle) {
-      data_gs_passthrough.next = &data_ia_layout;
-      data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
-      data_ia_layout.next = common;
       data_ia_layout.slot_mask = variant.input_layout_handle->input_slot_mask();
       data_ia_layout
           .num_elements = variant.input_layout_handle->input_layout_element(
           (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&data_ia_layout.elements);
+    } else {
+      data_ia_layout.slot_mask = 0;
+      data_ia_layout.num_elements = 0;
+      data_ia_layout.elements = nullptr;
     }
 
     auto sm50_handle = shader->acquire_sm50();
@@ -380,16 +384,21 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
                 (MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC **)&data_so.elements,
                 data_so.strides);
 
+    data_so.next = &data_vertex_pulling;
+    data_vertex_pulling.type = SM50_SHADER_IA_INPUT_LAYOUT;
+    data_vertex_pulling.next = common;
+    data_vertex_pulling.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
     if (variant.input_layout_handle) {
-      data_so.next = &data_vertex_pulling;
-      data_vertex_pulling.type = SM50_SHADER_IA_INPUT_LAYOUT;
-      data_vertex_pulling.next = common;
       data_vertex_pulling.slot_mask =
           variant.input_layout_handle->input_slot_mask();
       data_vertex_pulling.num_elements =
           variant.input_layout_handle->input_layout_element(
               (MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC **)&data_vertex_pulling
                   .elements);
+    } else {
+      data_vertex_pulling.slot_mask = 0;
+      data_vertex_pulling.num_elements = 0;
+      data_vertex_pulling.elements = nullptr;
     }
 
     auto sm50_handle = shader->acquire_sm50();

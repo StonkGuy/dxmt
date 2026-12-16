@@ -88,7 +88,11 @@ class VertexPuller {
 public:
   VertexPuller(llvm::air::AIRBuilder &air, llvm::Module &module) : air(air), ir(air.builder), module(module) {}
 
-  llvm::Value *PullVec4(MTLVertexFormat Format, llvm::Value *BaseAddress, llvm::Value *ByteOffset);
+  static uint32_t attributeFormatSize(MTLVertexFormat Format);
+
+  llvm::Value *PullVec4(
+      MTLVertexFormat Format, llvm::Value *BaseAddress, llvm::Value *ByteOffset, llvm::Value *BufferLength = nullptr
+  );
 
 private:
   llvm::Value *PullVec4Checked(MTLVertexFormat Format, llvm::Value *BaseAddress, llvm::Value *ByteOffset);

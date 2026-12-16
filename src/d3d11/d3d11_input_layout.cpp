@@ -1,6 +1,9 @@
 #include "d3d11_input_layout.hpp"
+#include "DXBCParser/ShaderBinary.h"
+#include "airconv_public.h"
 #include "d3d11_device_child.hpp"
 #include "DXBCParser/DXBCUtils.h"
+#include "DXBCParser/BlobContainer.h"
 #include "d3d11_shader.hpp"
 #include "d3d11_state_object.hpp"
 #include "dxmt_format.hpp"
@@ -185,8 +188,11 @@ HRESULT ExtractMTLStreamOutputElements(
   uint32_t element_count = 0;
   CSignatureParser parser;
   HRESULT hr = DXBCGetOutputSignature(pShaderBytecode, &parser);
-  if (FAILED(hr)) {
-    return hr;
+  if (FAILED(hr) || parser.GetNumParameters() == 0) {
+    hr = DXBCGetInputSignature(pShaderBytecode, &parser);
+    if (FAILED(hr)) {
+      return hr;
+    }
   }
   const D3D11_SIGNATURE_PARAMETER *pParameters;
   auto numParameters = parser.GetParameters(&pParameters);
@@ -250,6 +256,37 @@ HRESULT ExtractMTLStreamOutputElements(
   }
   *pNumElementsOut = element_count;
   return S_OK;
+}
+
+bool
+CanEmulateStreamOutput(const void *pShaderBytecode, SIZE_T BytecodeLength) {
+  using namespace microsoft;
+  if (!pShaderBytecode || BytecodeLength < 4)
+    return false;
+  CDXBCParser parser;
+  if (parser.ReadDXBC(pShaderBytecode, BytecodeLength) != S_OK)
+    return false;
+  UINT codeBlobIdx = parser.FindNextMatchingBlob(DXBC_GenericShaderEx);
+  if (codeBlobIdx == DXBC_BLOB_NOT_FOUND)
+    codeBlobIdx = parser.FindNextMatchingBlob(DXBC_GenericShader);
+  if (codeBlobIdx == DXBC_BLOB_NOT_FOUND)
+    return false;
+  D3D10ShaderBinary::CShaderCodeParser codeParser((CShaderToken *)(BYTE *)parser.GetBlob(codeBlobIdx));
+  auto type = codeParser.ShaderType();
+  if (type == D3D10_SB_VERTEX_SHADER)
+    return true;
+  if (type != D3D10_SB_GEOMETRY_SHADER)
+    return false;
+  sm50_shader_t sm50 = nullptr;
+  sm50_error_t err = nullptr;
+  MTL_SHADER_REFLECTION refl{};
+  if (SM50Initialize(pShaderBytecode, BytecodeLength, &sm50, &refl, &err)) {
+    if (err)
+      SM50FreeError(err);
+    return false;
+  }
+  SM50Destroy(sm50);
+  return refl.GeometryShader.GSPassThrough != ~0u;
 }
 
 template <>

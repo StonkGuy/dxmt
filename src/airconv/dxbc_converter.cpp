@@ -619,6 +619,8 @@ llvm::Error convert_dxbc_vertex_shader(
   if (vertex_so) {
     auto bv = func_signature.DefineInput(air::InputBaseVertex{});
     auto vid = func_signature.DefineInput(air::InputVertexID{});
+    auto bi = func_signature.DefineInput(air::InputBaseInstance{});
+    auto iid = func_signature.DefineInput(air::InputInstanceID{});
     auto so_table = func_signature.DefineInput(air::ArgumentBindingBuffer{
       .buffer_size = {},
       .location_index = SM50_BINDING_INDEX_STREAM_OUTPUT0,
@@ -630,7 +632,7 @@ llvm::Error convert_dxbc_vertex_shader(
       .raster_order_group = {}
     });
     epilogue.Add([=](llvm::Value *value, IOHelper &io) -> llvm::Expected<llvm::Value *> {
-      return io.PopulateOutputStreamOutput(value, vertex_so, bv, vid, so_table);
+      return io.PopulateOutputStreamOutput(value, vertex_so, bv, vid, bi, iid, so_table);
     });
   }
 
@@ -849,7 +851,31 @@ llvm::Error convertDXBC(
 bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
   using namespace dxmt::dxbc;
   if (bb->instructions.any(patterns{
-        [](InstNop &) { return false; }, [](InstMov &mov) { return false; },
+        [](InstNop &) { return false; },
+        [](InstMov &mov) {
+          if (mov._.saturate)
+            return true;
+          auto *dst = std::get_if<DstOperandOutput>(&mov.dst);
+          if (!dst)
+            return true;
+          auto check_swizzle = [&](Swizzle swizzle) {
+            for (uint8_t c = 0; c < 4; c++) {
+              if ((dst->_.mask & (1u << c)) && swizzle[c] != (int32_t)c)
+                return false;
+            }
+            return true;
+          };
+          if (auto *src = std::get_if<SrcOperandInput>(&mov.src)) {
+            return src->regid != dst->regid || src->_.abs || src->_.neg || !check_swizzle(src->_.swizzle);
+          }
+          if (auto *src_icp = std::get_if<SrcOperandInputICP>(&mov.src)) {
+            auto *cpid = std::get_if<uint32_t>(&src_icp->cpid);
+            auto *regid = std::get_if<uint32_t>(&src_icp->regid);
+            return !cpid || *cpid != 0 || !regid || *regid != dst->regid ||
+                   src_icp->_.abs || src_icp->_.neg || !check_swizzle(src_icp->_.swizzle);
+          }
+          return true;
+        },
         [](InstEmit &) { return false; }, [](InstCut &) { return false; },
         [](auto &) { return true; }
       }))
@@ -1067,21 +1093,60 @@ AIRCONV_API int SM50Initialize(
     if (srv.resource_type == ResourceType::NonApplicable) {
       flags |= MTL_SM50_SHADER_ARGUMENT_ELEMENT_WIDTH |
                MTL_SM50_SHADER_ARGUMENT_BUFFER;
-    } else if (srv.resource_type == ResourceType::TextureBuffer) {
-      flags |= MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET |
-               MTL_SM50_SHADER_ARGUMENT_TEXTURE;
     } else {
-      flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP |
-               MTL_SM50_SHADER_ARGUMENT_TEXTURE;
-      switch (srv.resource_type) {
-      case ResourceType::Texture1DArray:
-      case ResourceType::Texture2DArray:
-      case ResourceType::Texture2DMultisampledArray:
-      case ResourceType::TextureCubeArray:
-        flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY;
-        break;
-      default:
-        break;
+      if (srv.resource_type == ResourceType::TextureBuffer) {
+        flags |= MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET |
+                 MTL_SM50_SHADER_ARGUMENT_TEXTURE |
+                 MTL_SM50_SHADER_ARGUMENT_TEX_BUFFER;
+      } else {
+        flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP |
+                 MTL_SM50_SHADER_ARGUMENT_TEXTURE;
+        switch (srv.resource_type) {
+        case ResourceType::Texture1D:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_1D;
+          break;
+        case ResourceType::Texture1DArray:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_1D_ARRAY;
+          break;
+        case ResourceType::Texture2D:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_2D;
+          break;
+        case ResourceType::Texture2DArray:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_2D_ARRAY;
+          break;
+        case ResourceType::Texture2DMultisampled:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_2D_MS;
+          break;
+        case ResourceType::Texture2DMultisampledArray:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_2D_MS_ARRAY;
+          break;
+        case ResourceType::Texture3D:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_3D;
+          break;
+        case ResourceType::TextureCube:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_CUBE;
+          break;
+        case ResourceType::TextureCubeArray:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_CUBE_ARRAY;
+          break;
+        default:
+          break;
+        }
+      }
+      if (srv.compared) {
+        flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_DEPTH;
+      } else {
+        switch (srv.scaler_type) {
+        case ScalerDataType::Uint:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_UINT;
+          break;
+        case ScalerDataType::Int:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_SINT;
+          break;
+        default:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_FLOAT;
+          break;
+        }
       }
     }
     if (srv.read || srv.sampled || srv.compared) {

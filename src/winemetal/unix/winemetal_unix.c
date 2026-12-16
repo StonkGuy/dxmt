@@ -103,10 +103,28 @@ _NSAutoreleasePool_alloc_init(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static int
+gpu_fault_info_enabled(void) {
+  static int enabled = 0;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    const char *env = getenv("WMTR_GPU_FAULT_INFO");
+    enabled = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
+  });
+  return enabled;
+}
+
 static NTSTATUS
 _MTLCommandQueue_commandBuffer(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
+  if (gpu_fault_info_enabled()) {
+    MTLCommandBufferDescriptor *desc = [[MTLCommandBufferDescriptor alloc] init];
+    desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBufferWithDescriptor:desc];
+    [desc release];
+  } else {
+    params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
+  }
   return STATUS_SUCCESS;
 }
 
@@ -2261,7 +2279,21 @@ thunk32_SM50GetArgumentsInfo(void *args) {
 static NTSTATUS
 _MTLCommandBuffer_error(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle error];
+  NSError *err = [(id<MTLCommandBuffer>)params->handle error];
+  if (err != nil && gpu_fault_info_enabled()) {
+    NSArray<id<MTLCommandBufferEncoderInfo>> *infos =
+        [[err userInfo] objectForKey:MTLCommandBufferEncoderInfoErrorKey];
+    for (id<MTLCommandBufferEncoderInfo> info in infos) {
+      if (info.errorState != MTLCommandEncoderErrorStateCompleted &&
+          info.errorState != MTLCommandEncoderErrorStateUnknown) {
+        fprintf(stderr, "wmtr GPU fault encoder='%s' state=%ld signposts=%s\n",
+                info.label ? [info.label UTF8String] : "(unlabeled)",
+                (long)info.errorState,
+                info.debugSignposts.count ? [[info.debugSignposts componentsJoinedByString:@","] UTF8String] : "");
+      }
+    }
+  }
+  params->ret = (obj_handle_t)err;
   return STATUS_SUCCESS;
 }
 

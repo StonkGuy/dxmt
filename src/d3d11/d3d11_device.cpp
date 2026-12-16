@@ -273,11 +273,7 @@ public:
       WARN("Class linkage not supported");
 
     if (NumEntries > 0 && RasterizedStream == D3D11_SO_NO_RASTERIZED_STREAM &&
-        ((char *)pShaderBytecode)[0] == 'D' &&
-        ((char *)pShaderBytecode)[1] == 'X' &&
-        ((char *)pShaderBytecode)[2] == 'B' &&
-        ((char *)pShaderBytecode)[3] == 'C') {
-      // FIXME: ensure the input shader is a vertex shader
+        CanEmulateStreamOutput(pShaderBytecode, BytecodeLength)) {
       WARN("Emulate stream output");
 
       Com<IMTLD3D11StreamOutputLayout> so_layout;

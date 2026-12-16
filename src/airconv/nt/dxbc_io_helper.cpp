@@ -246,10 +246,13 @@ IOHelper::PullVertexInput(
   );
   auto base_addr = builder.CreateExtractValue(vertex_buffer_entry, {0});
   auto stride = builder.CreateExtractValue(vertex_buffer_entry, {1});
-  auto byte_offset =
-      builder.CreateAdd(builder.CreateMul(stride, index), builder.getInt32(element_info.aligned_byte_offset));
+  auto length = builder.CreateExtractValue(vertex_buffer_entry, {2});
+  auto byte_offset = builder.CreateAdd(
+      builder.CreateMul(builder.CreateZExt(stride, types._long), builder.CreateZExt(index, types._long)),
+      builder.getInt64(element_info.aligned_byte_offset)
+  );
   air::VertexPuller puller(air, *function->getParent());
-  auto vec4 = puller.PullVec4((air::MTLVertexFormat)element_info.format, base_addr, byte_offset);
+  auto vec4 = puller.PullVec4((air::MTLVertexFormat)element_info.format, base_addr, byte_offset, length);
   if (vec4->getType() == types._float4) {
     return StoreAtVec4ArrayMasked(io.input.ptr_float4, builder.getInt32(element_info.reg), vec4, mask);
   } else if (vec4->getType() == types._int4) {
@@ -374,10 +377,14 @@ IOHelper::PopulateDefaultCoverageMask(llvm::Value *StructRet, uint32_t to_elemen
 llvm::Value *
 IOHelper::PopulateOutputStreamOutput(
     llvm::Value *StructRet, const SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA *vertex_so,
-    uint32_t base_vertex_arg_index, uint32_t vertex_id_arg_index, uint32_t stream_output_table_arg_index
+    uint32_t base_vertex_arg_index, uint32_t vertex_id_arg_index,
+    uint32_t base_instance_arg_index, uint32_t instance_id_arg_index,
+    uint32_t stream_output_table_arg_index
 ) {
   auto base_vertex = function->getArg(base_vertex_arg_index);
   auto vertex_id = function->getArg(vertex_id_arg_index);
+  auto base_instance = function->getArg(base_instance_arg_index);
+  auto instance_id = function->getArg(instance_id_arg_index);
   auto so_entries_type = types._dxmt_stream_output_buffer_entry;
   auto so_entries = ir.CreateBitCast(
       function->getArg(stream_output_table_arg_index),
@@ -385,20 +392,35 @@ IOHelper::PopulateOutputStreamOutput(
   );
   auto slot0_entry = ir.CreateLoad(so_entries_type, ir.CreateConstInBoundsGEP1_32(so_entries_type, so_entries, 0));
   auto slot0 = ir.CreateExtractValue(slot0_entry, {0});
+  auto vpi_ptr = ir.CreateExtractValue(slot0_entry, {1});
+  auto vertices_per_instance = ir.CreateTrunc(ir.CreatePtrToInt(vpi_ptr, types._long), types._int);
   auto adjusted_vertex_id = ir.CreateSub(vertex_id, base_vertex);
+  auto adjusted_instance_id = ir.CreateSub(instance_id, base_instance);
+  auto linear_vertex_id = ir.CreateAdd(
+      ir.CreateMul(adjusted_instance_id, vertices_per_instance), adjusted_vertex_id
+  );
   auto output_regs = ir.CreateBitOrPointerCast(io.output.ptr_int4, llvm::PointerType::get(types._int, 0));
+
+  auto current = ir.GetInsertBlock();
+  auto so_write = llvm::BasicBlock::Create(ir.getContext(), "so_write", current->getParent());
+  auto so_done = llvm::BasicBlock::Create(ir.getContext(), "so_done", current->getParent());
+  ir.CreateCondBr(ir.CreateIsNull(slot0), so_done, so_write);
+
+  ir.SetInsertPoint(so_write);
   for (unsigned i = 0; i < vertex_so->num_elements; i++) {
     auto &element = vertex_so->elements[i];
     if (element.reg_id == 0xffffffff)
       continue;
     auto ptr = ir.CreateConstGEP1_32(types._int, output_regs, (unsigned)(element.reg_id * 4 + element.component));
     auto target_offset = ir.CreateAdd(
-        ir.CreateMul(adjusted_vertex_id, air.getInt(vertex_so->strides[element.output_slot /* expected to be 0 */])),
+        ir.CreateMul(linear_vertex_id, air.getInt(vertex_so->strides[element.output_slot /* expected to be 0 */])),
         air.getInt(element.offset)
     );
     auto target_ptr = ir.CreateGEP(types._int, slot0, {ir.CreateLShr(target_offset, 2)});
     ir.CreateStore(ir.CreateLoad(types._int, ptr), target_ptr, true);
   }
+  ir.CreateBr(so_done);
+  ir.SetInsertPoint(so_done);
   return StructRet;
 }
 

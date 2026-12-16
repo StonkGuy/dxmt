@@ -99,12 +99,222 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
 };
 
 ArgumentEncodingContext::~ArgumentEncodingContext() {
-  if (dummy_cbuffer_resident_ && residency_set_ && dummy_cbuffer_) {
-    residency_set_->remove(dummy_cbuffer_, dummy_cbuffer_info_.length);
-    dummy_cbuffer_resident_ = false;
+  if (residency_set_) {
+    if (dummy_cbuffer_resident_ && dummy_cbuffer_) {
+      residency_set_->remove(dummy_cbuffer_, dummy_cbuffer_info_.length);
+      dummy_cbuffer_resident_ = false;
+    }
+    if (dummy_tbuffer_resident_ && dummy_tbuffer_) {
+      residency_set_->remove(dummy_tbuffer_, 16);
+      dummy_tbuffer_resident_ = false;
+    }
+    for (auto &entry : dummy_srv_textures_) {
+      if (entry.resident && entry.texture) {
+        residency_set_->remove(entry.texture, 0);
+        entry.resident = false;
+      }
+    }
   }
   wsi::aligned_free(dummy_cbuffer_host_);
 };
+
+void
+ArgumentEncodingContext::setResidencySet(ResidencySetTracker *residency_set) {
+  if (residency_set_) {
+    if (dummy_cbuffer_resident_ && dummy_cbuffer_) {
+      residency_set_->remove(dummy_cbuffer_, dummy_cbuffer_info_.length);
+      dummy_cbuffer_resident_ = false;
+    }
+    if (dummy_tbuffer_resident_ && dummy_tbuffer_) {
+      residency_set_->remove(dummy_tbuffer_, 16);
+      dummy_tbuffer_resident_ = false;
+    }
+    for (auto &entry : dummy_srv_textures_) {
+      if (entry.resident && entry.texture) {
+        residency_set_->remove(entry.texture, 0);
+        entry.resident = false;
+      }
+    }
+  }
+  residency_set_ = residency_set;
+  if (residency_set_) {
+    if (dummy_cbuffer_) {
+      residency_set_->add(dummy_cbuffer_, dummy_cbuffer_info_.length);
+      dummy_cbuffer_resident_ = true;
+    }
+    if (dummy_tbuffer_) {
+      residency_set_->add(dummy_tbuffer_, 16);
+      dummy_tbuffer_resident_ = true;
+    }
+    for (size_t i = 0; i < dummy_srv_textures_.size(); i++) {
+      auto &entry = dummy_srv_textures_[i];
+      size_t tex_type = i / kDummySRVScalarCount;
+      if (entry.texture && tex_type != (MTL_SM50_SHADER_ARGUMENT_TEX_BUFFER >> MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT)) {
+        residency_set_->add(entry.texture, 0);
+        entry.resident = true;
+      }
+    }
+  }
+}
+
+ArgumentEncodingContext::DummySRVTexture &
+ArgumentEncodingContext::getDummySRVTexture(uint32_t arg_flags) {
+  uint32_t tex_type = (arg_flags & MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_MASK) >> MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT;
+  if (tex_type == 0 || tex_type >= kDummySRVTexTypeCount) {
+    if (arg_flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET)
+      tex_type = MTL_SM50_SHADER_ARGUMENT_TEX_BUFFER >> MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT;
+    else if (arg_flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY)
+      tex_type = MTL_SM50_SHADER_ARGUMENT_TEX_2D_ARRAY >> MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT;
+    else
+      tex_type = MTL_SM50_SHADER_ARGUMENT_TEX_2D >> MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT;
+  }
+  uint32_t scalar = (arg_flags & MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_MASK) >> MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_SHIFT;
+  if (scalar >= kDummySRVScalarCount)
+    scalar = 0;
+
+  DummySRVTexture &entry = dummy_srv_textures_[tex_type * kDummySRVScalarCount + scalar];
+  if (entry.texture)
+    return entry;
+
+  WMTPixelFormat fmt = WMTPixelFormatRGBA8Unorm;
+  switch (scalar) {
+  case 1:
+    fmt = WMTPixelFormatRGBA8Uint;
+    break;
+  case 2:
+    fmt = WMTPixelFormatRGBA8Sint;
+    break;
+  case 3:
+    fmt = WMTPixelFormatDepth32Float;
+    break;
+  default:
+    fmt = WMTPixelFormatRGBA8Unorm;
+    break;
+  }
+
+  WMTTextureInfo info{};
+  info.pixel_format = fmt;
+  info.width = 1;
+  info.height = 1;
+  info.depth = 1;
+  info.array_length = 1;
+  info.mipmap_level_count = 1;
+  info.sample_count = 1;
+  info.usage = WMTTextureUsageShaderRead;
+  info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
+
+  bool is_tbuffer = false;
+  bool is_msaa = false;
+  bool is_depth = (scalar == 3);
+  switch (tex_type) {
+  case 1:
+    info.type = WMTTextureType1D;
+    break;
+  case 2:
+    info.type = WMTTextureType1DArray;
+    break;
+  case 3:
+    info.type = WMTTextureType2D;
+    break;
+  case 4:
+    info.type = WMTTextureType2DArray;
+    break;
+  case 5:
+    info.type = WMTTextureType2DMultisample;
+    is_msaa = true;
+    break;
+  case 6:
+    info.type = WMTTextureType2DMultisampleArray;
+    is_msaa = true;
+    break;
+  case 7:
+    info.type = WMTTextureType3D;
+    break;
+  case 8:
+    info.type = WMTTextureTypeCube;
+    break;
+  case 9:
+    info.type = WMTTextureTypeCubeArray;
+    break;
+  case 10:
+    info.type = WMTTextureTypeTextureBuffer;
+    is_tbuffer = true;
+    break;
+  default:
+    info.type = WMTTextureType2D;
+    break;
+  }
+
+  if (is_tbuffer) {
+    if (!dummy_tbuffer_) {
+      WMTBufferInfo buf_info{};
+      buf_info.length = 16;
+      buf_info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
+      dummy_tbuffer_ = device_.newBuffer(buf_info);
+      if (buf_info.memory.get_accessible_or_null())
+        std::memset(buf_info.memory.get_accessible_or_null(), 0, 16);
+      if (residency_set_ && dummy_tbuffer_) {
+        residency_set_->add(dummy_tbuffer_, 16);
+        dummy_tbuffer_resident_ = true;
+      }
+    }
+    info.width = 4;
+    entry.texture = dummy_tbuffer_.newTexture(info, 0, 16);
+    entry.gpu_resource_id = info.gpu_resource_id;
+    return entry;
+  }
+
+  if (is_msaa || is_depth) {
+    info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
+    info.usage = WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageRenderTarget);
+    if (is_msaa)
+      info.sample_count = 4;
+  }
+
+  entry.texture = device_.newTexture(info);
+  entry.gpu_resource_id = info.gpu_resource_id;
+  if (residency_set_ && entry.texture) {
+    residency_set_->add(entry.texture, 0);
+    entry.resident = true;
+  }
+  if ((is_msaa || is_depth) && entry.texture) {
+    uint32_t slice_count = (info.type == WMTTextureTypeCube || info.type == WMTTextureTypeCubeArray) ? 6u : 1u;
+    pending_dummy_clears_.push_back({entry.texture, is_depth, slice_count});
+  }
+  return entry;
+}
+
+void
+ArgumentEncodingContext::flushPendingDummyClears(WMT::CommandBuffer cmdbuf) {
+  if (pending_dummy_clears_.empty())
+    return;
+  for (const auto &pending : pending_dummy_clears_) {
+    for (uint32_t slice = 0; slice < pending.slice_count; ++slice) {
+      WMTRenderPassInfo info;
+      WMT::InitializeRenderPassInfo(info);
+      if (pending.is_depth) {
+        info.depth.texture = pending.texture;
+        info.depth.slice = slice;
+        info.depth.clear_depth = 0.0f;
+        info.depth.load_action = WMTLoadActionClear;
+        info.depth.store_action = WMTStoreActionStore;
+      } else {
+        info.colors[0].texture = pending.texture;
+        info.colors[0].slice = slice;
+        info.colors[0].clear_color = {0.0, 0.0, 0.0, 0.0};
+        info.colors[0].load_action = WMTLoadActionClear;
+        info.colors[0].store_action = WMTStoreActionStore;
+      }
+      info.render_target_width = 1;
+      info.render_target_height = 1;
+      auto enc = cmdbuf.renderCommandEncoder(info);
+      wmtcmd_render_nop end{};
+      end.type = WMTRenderCommandEndEncoding;
+      enc.encodeCommands(&end);
+    }
+  }
+  pending_dummy_clears_.clear();
+}
 
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinary>(uint32_t slot_mask, uint64_t argument_buffer_offset);
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Tessellation>(uint32_t slot_mask, uint64_t argument_buffer_offset);
@@ -173,7 +383,7 @@ ArgumentEncodingContext::encodeStreamOutputBuffers<PipelineKind::Ordinary>(uint6
     }
     auto [buffer_alloc, buffer_offset] = access<PipelineStage::Vertex>(buffer, state.offset, 0, ResourceAccess::Write);
     entries[slot].buffer_handle = buffer_alloc->gpuAddress() + buffer_offset + state.offset;
-    entries[slot].counter_handle = 0; // TODO(stream-output): counter & buffer_filled_size
+    entries[slot].counter_handle = slot == 0 ? static_cast<uint64_t>(so_vertices_per_instance_) : 0ull;
     makeResident<PipelineStage::Vertex, PipelineKind::Ordinary>(buffer.ptr(), false, true);
   };
   {
@@ -241,13 +451,16 @@ template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Pixe
 template <PipelineStage stage, PipelineKind kind>
 void
 ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT * constant_buffers, uint64_t offset) {
+  if (!reflection)
+    return;
   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
 
-  for (unsigned i = 0; i < reflection->NumConstantBuffers; i++) {
-    auto &arg = constant_buffers[i];
-    auto slot = 14 * unsigned(stage) + arg.SM50BindingSlot;
-    switch (arg.Type) {
-    case SM50BindingType::ConstantBuffer: {
+  if (constant_buffers) {
+    for (unsigned i = 0; i < reflection->NumConstantBuffers; i++) {
+      auto &arg = constant_buffers[i];
+      if (arg.Type != SM50BindingType::ConstantBuffer || arg.SM50BindingSlot >= 14)
+        continue;
+      auto slot = 14 * unsigned(stage) + arg.SM50BindingSlot;
       auto &cbuf = cbuf_[slot];
       if (!cbuf.buffer.ptr()) {
         encoded_buffer[arg.StructurePtrOffset] = dummy_cbuffer_info_.gpu_address;
@@ -260,10 +473,6 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
       auto [argbuf_alloc, argbuf_offset] = access<stage>(argbuf, cbuf.offset, valid_length, ResourceAccess::Read);
       encoded_buffer[arg.StructurePtrOffset] = argbuf_alloc->gpuAddress() + argbuf_offset + cbuf.offset;
       makeResident<stage, kind>(argbuf.ptr());
-      break;
-    }
-    default:
-      DXMT_UNREACHABLE
     }
   }
 
@@ -469,8 +678,12 @@ ArgumentEncodingContext::encodeShaderResources(
           encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(srv.texture->arrayLength(viewIdChecked), 0);
           makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
         } else {
-          encoded_buffer[arg.StructurePtrOffset] = 0;
-          encoded_buffer[arg.StructurePtrOffset + 1] = 0;
+          auto &dummy = getDummySRVTexture(arg.Flags);
+          encoded_buffer[arg.StructurePtrOffset] = dummy.gpu_resource_id;
+          encoded_buffer[arg.StructurePtrOffset + 1] =
+              (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET) ? 0 : TextureMetadata(1, 0.0f);
+          if (!residency_set_ && dummy.texture)
+            makeResident<stage, kind>(dummy.texture, GetResidencyMask<kind>(stage, true, false));
         }
       }
       if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER) {
@@ -1067,6 +1280,7 @@ constexpr unsigned kEncoderOptimizerThreshold = 64;
 QueryReadbacks
 ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
   assert(!encoder_current);
+  flushPendingDummyClears(cmdbuf);
 
   unsigned encoder_count = encoder_count_;
   unsigned encoder_index = 0;

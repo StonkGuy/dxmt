@@ -495,6 +495,10 @@ public:
     entry.offset = offset;
   }
 
+  void setStreamOutputVerticesPerInstance(uint32_t vertices_per_instance) {
+    so_vertices_per_instance_ = vertices_per_instance;
+  }
+
   void
   bindVertexBuffer(unsigned slot, unsigned offset, unsigned stride, Rc<Buffer> &&buffer) {
     auto &entry = vbuf_[slot];
@@ -554,18 +558,7 @@ public:
 
   void retainAllocation(Allocation* allocation);
 
-  void
-  setResidencySet(ResidencySetTracker *residency_set) {
-    if (dummy_cbuffer_resident_ && residency_set_ && dummy_cbuffer_) {
-      residency_set_->remove(dummy_cbuffer_, dummy_cbuffer_info_.length);
-      dummy_cbuffer_resident_ = false;
-    }
-    residency_set_ = residency_set;
-    if (residency_set_ && dummy_cbuffer_) {
-      residency_set_->add(dummy_cbuffer_, dummy_cbuffer_info_.length);
-      dummy_cbuffer_resident_ = true;
-    }
-  }
+  void setResidencySet(ResidencySetTracker *residency_set);
 
   // returns false if the allocation still needs `useResource`
   bool
@@ -937,6 +930,27 @@ private:
   std::array<UnorderedAccessViewBinding, kUAVBindings> cs_uav_;
 
   std::array<StreamOutputBinding, kStreamOutputSlots> so_;
+  uint32_t so_vertices_per_instance_ = 0;
+
+  struct DummySRVTexture {
+    WMT::Reference<WMT::Texture> texture;
+    uint64_t gpu_resource_id = 0;
+    bool resident = false;
+  };
+  struct PendingDummyClear {
+    WMT::Texture texture;
+    bool is_depth = false;
+    uint32_t slice_count = 1;
+  };
+  static constexpr size_t kDummySRVTexTypeCount = 11;
+  static constexpr size_t kDummySRVScalarCount = 4;
+  std::array<DummySRVTexture, kDummySRVTexTypeCount * kDummySRVScalarCount> dummy_srv_textures_{};
+  WMT::Reference<WMT::Buffer> dummy_tbuffer_;
+  bool dummy_tbuffer_resident_ = false;
+  std::vector<PendingDummyClear> pending_dummy_clears_;
+
+  DummySRVTexture &getDummySRVTexture(uint32_t arg_flags);
+  void flushPendingDummyClears(WMT::CommandBuffer cmdbuf);
 
   WMT::Reference<WMT::SamplerState> dummy_sampler_;
   WMTSamplerInfo dummy_sampler_info_;

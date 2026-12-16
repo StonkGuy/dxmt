@@ -1391,6 +1391,7 @@ public:
     uint32_t ControlPointCount;
     if(!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    PrepareStreamOutputDraw(VertexCount);
     DrawCallStatus status = PreDraw<false>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -1411,6 +1412,7 @@ public:
       cmd.base_instance = 0;
       cmd.instance_count = 1;
     });
+    AppendStreamOutput(VertexCount, StartVertexLocation);
   }
 
   void
@@ -1467,6 +1469,7 @@ public:
     uint32_t ControlPointCount;
     if (!to_metal_primitive_type(state_.InputAssembler.Topology, Primitive, ControlPointCount))
       return;
+    PrepareStreamOutputDraw(VertexCountPerInstance);
     DrawCallStatus status = PreDraw<false>();
     if (status == DrawCallStatus::Invalid)
       return;
@@ -1490,6 +1493,7 @@ public:
       cmd.instance_count = InstanceCount;
       cmd.base_instance = StartInstanceLocation;
     });
+    AppendStreamOutput(VertexCountPerInstance * InstanceCount, StartVertexLocation);
   }
 
   void
@@ -2359,7 +2363,7 @@ public:
         bool replaced = false;
         auto &entry = state_.StreamOutput.Targets.bind(slot, {pBuffer}, replaced);
         if (!replaced) {
-          auto offset = pOffsets ? pOffsets[slot] : 0;
+          auto offset = pOffsets ? (pOffsets[slot] == ~0u ? entry.Offset : pOffsets[slot]) : 0u;
           if (offset != entry.Offset) {
             state_.StreamOutput.Targets.set_dirty(slot);
             entry.Offset = offset;
@@ -2370,7 +2374,7 @@ public:
           continue;
         }
         entry.Buffer = pBuffer;
-        entry.Offset = pOffsets ? pOffsets[slot] : 0;
+        entry.Offset = (pOffsets && pOffsets[slot] != ~0u) ? pOffsets[slot] : 0u;
         SOResolveSRVHazard(pBuffer);
         ResolveIAHazard(pBuffer);
         /**
@@ -4680,22 +4684,31 @@ public:
         dsv_info.PixelFormat = state_.OutputMerger.DSV->pixelFormat();
         dsv_info.ReadOnlyFlags =  state_.OutputMerger.DSV->readonlyFlags();
       } else if (effective_render_target == 0) {
+        bool has_so = state_.StreamOutput.Targets.test_bound(0) &&
+            com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()) != nullptr;
         if (!state_.OutputMerger.UAVs.any_bound()) {
-          DEBUG("No rendering attachment or uav is bounded");
-          return false;
+          if (!has_so) {
+            DEBUG("No rendering attachment or uav is bounded");
+            return false;
+          }
+          render_target_width = 1;
+          render_target_height = 1;
+          sample_count = 1;
+          uav_only = true;
+        } else {
+          D3D11_ASSERT(state_.Rasterizer.NumViewports);
+          IMTLD3D11RasterizerState *state =
+              state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
+          auto &viewport = state_.Rasterizer.viewports[0];
+          render_target_width = viewport.Width;
+          render_target_height = viewport.Height;
+          sample_count = state->UAVOnlySampleCount();
+          if (!(render_target_width && render_target_height)) {
+            ERR("uav only rendering is enabled but viewport is empty");
+            return false;
+          }
+          uav_only = true;
         }
-        D3D11_ASSERT(state_.Rasterizer.NumViewports);
-        IMTLD3D11RasterizerState *state =
-            state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
-        auto &viewport = state_.Rasterizer.viewports[0];
-        render_target_width = viewport.Width;
-        render_target_height = viewport.Height;
-        sample_count = state->UAVOnlySampleCount();
-        if (!(render_target_width && render_target_height)) {
-          ERR("uav only rendering is enabled but viewport is empty");
-          return false;
-        }
-        uav_only = true;
       }
 
       auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
@@ -5229,6 +5242,39 @@ public:
     }
     UploadShaderStageResourceBinding<PipelineStage::Compute, PipelineKind::Ordinary>();
     return true;
+  }
+
+  void
+  PrepareStreamOutputDraw(uint32_t vertices_per_instance) {
+    if (likely(!state_.StreamOutput.Targets.test_bound(0)))
+      return;
+    if (state_.StreamOutput.VerticesPerInstance != vertices_per_instance) {
+      state_.StreamOutput.VerticesPerInstance = vertices_per_instance;
+      state_.StreamOutput.Targets.set_dirty(0);
+      EmitST([vertices_per_instance](ArgumentEncodingContext &enc) {
+        enc.setStreamOutputVerticesPerInstance(vertices_per_instance);
+      });
+    }
+  }
+
+  void
+  AppendStreamOutput(uint32_t total_vertices, uint32_t start_vertex) {
+    if (likely(!state_.StreamOutput.Targets.test_bound(0)))
+      return;
+    if (state_.InputAssembler.Topology != D3D_PRIMITIVE_TOPOLOGY_POINTLIST || start_vertex != 0)
+      return;
+    auto so_layout = com_cast<IMTLD3D11StreamOutputLayout>(state_.ShaderStages[PipelineStage::Geometry].Shader.ptr());
+    if (!so_layout)
+      return;
+    MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC *elements = nullptr;
+    uint32_t strides[4] = {};
+    so_layout->GetStreamOutputElements(&elements, strides);
+    if (!strides[0])
+      return;
+    state_.StreamOutput.Targets[0].Offset += total_vertices * strides[0];
+    uint32_t new_offset = state_.StreamOutput.Targets[0].Offset;
+    state_.StreamOutput.Targets.set_dirty(0);
+    EmitST([new_offset](ArgumentEncodingContext &enc) { enc.bindStreamOutputBufferOffset(0, new_offset); });
   }
 
   void

@@ -100,6 +100,32 @@ public:
     uint64_t checksum;
   };
 
+  static bool
+  isValidRecipe(const PipelineRecipe &r) noexcept {
+    if (r.num_color_attachments > 8 || r.sample_count == 0)
+      return false;
+    const unsigned n_rt = r.independent_blend_enable ? 8u : 1u;
+    for (unsigned i = 0; i < n_rt; ++i) {
+      const auto &bt = r.blend_targets[i];
+      if (bt.write_mask > 0xFu)
+        return false;
+      if (bt.blend_enable && bt.logic_op_enable)
+        return false;
+      if (bt.blend_enable) {
+        if (bt.src_blend < 1 || bt.src_blend > 19 ||
+            bt.dest_blend < 1 || bt.dest_blend > 19 ||
+            bt.src_blend_alpha < 1 || bt.src_blend_alpha > 19 ||
+            bt.dest_blend_alpha < 1 || bt.dest_blend_alpha > 19 ||
+            bt.blend_op < 1 || bt.blend_op > 5 ||
+            bt.blend_op_alpha < 1 || bt.blend_op_alpha > 5)
+          return false;
+      }
+      if (bt.logic_op_enable && bt.logic_op > 15)
+        return false;
+    }
+    return true;
+  }
+
   explicit PipelineCatalog(uint32_t cache_version = 0, uint32_t metal_version = 0) :
       cache_version_(cache_version),
       metal_version_(metal_version) {}
@@ -149,7 +175,7 @@ public:
       return false;
 
     for (const auto &r : loaded) {
-      if (r.num_color_attachments > 8 || r.sample_count == 0)
+      if (!isValidRecipe(r))
         return false;
     }
 
@@ -263,8 +289,10 @@ private:
       std::string path;
       std::vector<PipelineRecipe> snapshot;
       uint32_t flushed_dirty = 0;
+      bool stopping = false;
       {
         std::lock_guard<dxmt::mutex> lock(mutex_);
+        stopping = stop_writer_;
         flush_requested_ = false;
         if (!path_.empty() && dirty_count_ > 0) {
           path = path_;
@@ -273,13 +301,11 @@ private:
           dirty_count_ = 0;
         }
       }
-      bool write_failed = !path.empty() && !writeSnapshot(path, snapshot);
-      if (write_failed) {
+      if (!path.empty() && !writeSnapshot(path, snapshot)) {
         std::lock_guard<dxmt::mutex> lock(mutex_);
         dirty_count_ += flushed_dirty;
       }
-      std::lock_guard<dxmt::mutex> lock(mutex_);
-      if (stop_writer_ && (dirty_count_ == 0 || write_failed))
+      if (stopping)
         break;
     }
   }
@@ -343,7 +369,7 @@ private:
 
   bool
   addRecipeLocked(const PipelineRecipe &r, bool from_disk) {
-    if (r.num_color_attachments > 8)
+    if (!isValidRecipe(r))
       return false;
     if (!seen_.insert(r).second)
       return false;

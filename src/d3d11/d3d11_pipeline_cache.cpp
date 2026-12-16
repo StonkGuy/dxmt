@@ -443,7 +443,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   buildRecipeFromDesc(const MTL_GRAPHICS_PIPELINE_DESC *pDesc, PipelineRecipe &r) {
     if (!pDesc || !pDesc->VertexShader || !pDesc->BlendState || pDesc->SOLayout ||
         pDesc->HullShader || pDesc->DomainShader || pDesc->GeometryShader ||
-        pDesc->NumColorAttachments > 8)
+        pDesc->NumColorAttachments > 8 || pDesc->SampleCount == 0)
       return false;
     r = {};
     r.vs_sha1 = pDesc->VertexShader->sha1();
@@ -489,7 +489,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       }
       dst.write_mask = src.RenderTargetWriteMask;
     }
-    return true;
+    return PipelineCatalog::isValidRecipe(r);
   }
 
   void
@@ -497,7 +497,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!prewarm_enabled_ || recipes.empty())
       return;
     for (const auto &r : recipes) {
-      if (r.num_color_attachments > 8 || r.sample_count == 0)
+      if (!PipelineCatalog::isValidRecipe(r))
         continue;
       ManagedShader vs = nullptr;
       ManagedShader ps = nullptr;

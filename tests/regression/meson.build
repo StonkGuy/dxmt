@@ -78,6 +78,24 @@ test('residency-pool-reuse', executable('residency-pool-reuse',
      '../../src/dxmt/dxmt_allocation.cpp',
      include_directories: [inc, include_directories('../../include')],
      cpp_args: ['-DDXMT_PAGE_SIZE=4096']))
+test('residency-budget-guard', executable('residency-budget-guard',
+     'residency_budget_guard.cpp',
+     '../../src/dxmt/dxmt_buffer.cpp',
+     '../../src/dxmt/dxmt_texture.cpp',
+     '../../src/dxmt/dxmt_allocation.cpp',
+     include_directories: [inc, include_directories('../../include')],
+     cpp_args: ['-DDXMT_PAGE_SIZE=4096']))
+test('sm50-ir-reclaim', executable('sm50-ir-reclaim',
+     'sm50_ir_reclaim.cpp',
+     include_directories: [inc, include_directories('../../src/airconv')],
+     dependencies: threads),
+     args: [
+       meson.current_source_dir() / '../../src/d3d11/d3d11_pipeline_cache.cpp',
+       meson.current_source_dir() / '../../src/d3d11/d3d11_shader.cpp',
+     ])
+test('pipeline-catalog-async', executable('pipeline-catalog-async',
+     'pipeline_catalog_async.cpp',
+     include_directories: inc, dependencies: threads), timeout: 30)
 if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',

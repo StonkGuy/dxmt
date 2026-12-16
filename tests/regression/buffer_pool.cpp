@@ -129,6 +129,31 @@ int main() {
     alloc_and_free(pool, 1, 256, kShared, false);
     assert(FakeBuffer::released == rel_before + 1);
     assert(pool.size() == size_before);
+
+    // Reacquire with zero_fill=false skips memset(0) and preserves previous bytes,
+    // while default acquire(zero_fill=true) still zero-fills.
+    {
+      FakeBuffer b(next_id++);
+      uint64_t gpu = b.id * 0x1000;
+      storage[b.id].assign(512, 0xa5);
+      void *mapped = storage[b.id].data();
+      pool.release(3, 512, kShared, std::move(b), gpu, mapped);
+
+      FakeBuffer out;
+      uint64_t out_gpu = 0;
+      void *out_mapped = nullptr;
+      assert(pool.acquire(3, 512, kShared, out, out_gpu, out_mapped, /*zero_fill=*/false));
+      auto *bytes = static_cast<uint8_t *>(out_mapped);
+      for (uint64_t i = 0; i < 512; ++i)
+        assert(bytes[i] == 0xa5);
+
+      pool.release(3, 512, kShared, std::move(out), out_gpu, out_mapped);
+      assert(pool.acquire(3, 512, kShared, out, out_gpu, out_mapped));
+      bytes = static_cast<uint8_t *>(out_mapped);
+      for (uint64_t i = 0; i < 512; ++i)
+        assert(bytes[i] == 0);
+      pool.release(3, 512, kShared, std::move(out), out_gpu, out_mapped);
+    }
   }
   assert(FakeBuffer::live == 0);
 

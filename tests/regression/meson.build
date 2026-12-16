@@ -100,6 +100,15 @@ test('w6b-bone-fixes', executable('w6b-bone-fixes',
      'w6b_bone_fixes.cpp',
      include_directories: [inc, include_directories('../../include')],
      dependencies: threads), timeout: 30)
+test('w6c-fixes', executable('w6c-fixes',
+     'w6c_fixes.cpp',
+     '../../src/dxmt/dxmt_buffer.cpp',
+     '../../src/dxmt/dxmt_texture.cpp',
+     '../../src/dxmt/dxmt_allocation.cpp',
+     '../../src/dxmt/dxmt_dynamic.cpp',
+     include_directories: [inc, include_directories('../../include'), include_directories('../../src/airconv')],
+     cpp_args: ['-DDXMT_PAGE_SIZE=4096'],
+     dependencies: threads), timeout: 30)
 if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',

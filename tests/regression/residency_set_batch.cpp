@@ -154,4 +154,30 @@ int main() {
     reentrant_hook = nullptr;
     active_tracker = nullptr;
   }
+
+  // M3: tryAdd unsigned overflow protection, saturated pendingRemovalBytes, and
+  // periodic flush under continuous commitBeforeCommandBuffer() without idle drains.
+  {
+    dxmt::ResidencyBudget ovf_budget{
+        .max_alloc_bytes = 0,
+        .max_total_bytes = 4096,
+        .max_pending_removal_bytes = 0,
+    };
+    dxmt::ResidencySetTracker ovf(WMT::Reference<WMT::ResidencySet>(obj_handle_t(3)), ovf_budget);
+    assert(ovf.tryAdd(WMT::Allocation(400), 2048));
+    assert(!ovf.tryAdd(WMT::Allocation(401), UINT64_MAX - 512));
+    assert(!ovf.tryAdd(WMT::Allocation(402), UINT64_MAX));
+    assert(ovf.residentBytes() == 2048);
+
+    ovf.commit();
+    unsigned commits_before_remove = commit_calls;
+    ovf.remove(WMT::Allocation(400), 2048);
+    assert(commit_calls == commits_before_remove);
+    for (unsigned i = 0; i < dxmt::ResidencySetTracker::kMaxDeferredRemovals - 1; ++i) {
+      ovf.commitBeforeCommandBuffer();
+      assert(commit_calls == commits_before_remove);
+    }
+    ovf.commitBeforeCommandBuffer();
+    assert(commit_calls == commits_before_remove + 1);
+  }
 }

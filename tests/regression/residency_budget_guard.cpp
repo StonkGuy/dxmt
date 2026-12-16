@@ -389,5 +389,98 @@ main() {
     assert(pool_tracker->residentBytes() == 0);
   }
 
+  // 4. Pooled TransientUpload buffer & linear texture bypass guard (H1):
+  //    Reacquiring a previously-resident pooled buffer as TransientUpload must remove it
+  //    from the old ResidencySetTracker and never carry residency into TransientUpload.
+  {
+    WMT::Device h1_buf_dev{obj_handle_t(9001)};
+    WMT::Device h1_tex_dev{obj_handle_t(9002)};
+    ResidencyBudget h1_budget{
+        .max_alloc_bytes = 65536,
+        .max_total_bytes = 65536,
+        .max_pending_removal_bytes = 65536,
+    };
+    Rc<ResidencySetTracker> h1_tracker =
+        new ResidencySetTracker(WMT::Reference<WMT::ResidencySet>(obj_handle_t(2003)), h1_budget);
+
+    Rc<Buffer> pool_buf = new Buffer(4096, h1_buf_dev);
+    {
+      auto persistent = pool_buf->allocate(Flags<BufferAllocationFlag>{});
+      assert(persistent->tryUseResidencySet(h1_tracker.ptr(), persistent->buffer(), persistent->length()));
+      assert(h1_tracker->residentBytes() == 4096);
+    }
+    // Persistent buffer is now sitting in GlobalBufferPool while still resident in h1_tracker.
+    assert(h1_tracker->residentBytes() == 4096);
+
+    Flags<BufferAllocationFlag> transient_flags;
+    transient_flags.set(BufferAllocationFlag::TransientUpload);
+    auto reacquired_transient = pool_buf->allocate(transient_flags);
+    assert(reacquired_transient->residencyHint() == ResidencyHint::TransientUpload);
+    assert(!reacquired_transient->isResidentIn(h1_tracker.ptr()));
+    assert(h1_tracker->residentBytes() == 0);
+    assert(!reacquired_transient->tryUseResidencySet(
+        h1_tracker.ptr(), reacquired_transient->buffer(), reacquired_transient->length()
+    ));
+    assert(h1_tracker->residentBytes() == 0);
+    reacquired_transient = nullptr;
+
+    // Same pooled TransientUpload check for linear TextureAllocation.
+    WMTTextureInfo lin_info{};
+    lin_info.type = WMTTextureType2D;
+    lin_info.pixel_format = WMTPixelFormatRGBA8Unorm;
+    lin_info.width = 32;
+    lin_info.height = 32;
+    lin_info.depth = 1;
+    lin_info.array_length = 1;
+    lin_info.mipmap_level_count = 1;
+    lin_info.sample_count = 1;
+    lin_info.usage = WMTTextureUsageShaderRead;
+    lin_info.options = WMTResourceStorageModeShared;
+    Rc<Texture> lin_tex = new Texture(4096, 128, lin_info, h1_tex_dev);
+    {
+      auto persistent_lin = lin_tex->allocate(Flags<TextureAllocationFlag>{});
+      assert(persistent_lin->tryUseResidencySet(
+          h1_tracker.ptr(), persistent_lin->residencyObject(), persistent_lin->estimatedBytes()
+      ));
+      assert(h1_tracker->residentBytes() == 4096);
+    }
+    assert(h1_tracker->residentBytes() == 4096);
+
+    Flags<TextureAllocationFlag> lin_transient_flags;
+    lin_transient_flags.set(TextureAllocationFlag::TransientUpload);
+    auto reacquired_lin = lin_tex->allocate(lin_transient_flags);
+    assert(reacquired_lin->residencyHint() == ResidencyHint::TransientUpload);
+    assert(!reacquired_lin->isResidentIn(h1_tracker.ptr()));
+    assert(h1_tracker->residentBytes() == 0);
+    assert(!reacquired_lin->tryUseResidencySet(
+        h1_tracker.ptr(), reacquired_lin->residencyObject(), reacquired_lin->estimatedBytes()
+    ));
+    assert(h1_tracker->residentBytes() == 0);
+    reacquired_lin = nullptr;
+  }
+
+  // 5. Cross-queue tryUseResidencySet() budget failure must detach the old tracker (H1).
+  {
+    ResidencyBudget big_budget{.max_alloc_bytes = 65536, .max_total_bytes = 65536, .max_pending_removal_bytes = 65536};
+    ResidencyBudget tiny_budget{.max_alloc_bytes = 1024, .max_total_bytes = 1024, .max_pending_removal_bytes = 1024};
+    Rc<ResidencySetTracker> tracker_a =
+        new ResidencySetTracker(WMT::Reference<WMT::ResidencySet>(obj_handle_t(2004)), big_budget);
+    Rc<ResidencySetTracker> tracker_b =
+        new ResidencySetTracker(WMT::Reference<WMT::ResidencySet>(obj_handle_t(2005)), tiny_budget);
+
+    Rc<Buffer> xq_buf = new Buffer(4096, dev);
+    auto alloc = xq_buf->allocate(Flags<BufferAllocationFlag>{});
+    assert(alloc->tryUseResidencySet(tracker_a.ptr(), alloc->buffer(), alloc->length()));
+    assert(tracker_a->residentBytes() == 4096);
+    assert(alloc->isResidentIn(tracker_a.ptr()));
+
+    // Moving to tracker_b fails budget, but must detach tracker_a immediately.
+    assert(!alloc->tryUseResidencySet(tracker_b.ptr(), alloc->buffer(), alloc->length()));
+    assert(!alloc->isResidentIn(tracker_a.ptr()));
+    assert(!alloc->isResidentIn(tracker_b.ptr()));
+    assert(tracker_a->residentBytes() == 0);
+    assert(tracker_b->residentBytes() == 0);
+  }
+
   return 0;
 }

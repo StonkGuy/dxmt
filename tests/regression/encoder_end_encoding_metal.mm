@@ -153,6 +153,12 @@ vertex VOut vs_tri(uint id [[vertex_id]]) {
 fragment float4 fs_solid() {
   return float4(0.0f, 1.0f, 0.0f, 1.0f);
 }
+struct FOut1 { float4 c1 [[color(1)]]; };
+fragment FOut1 fs_solid1() {
+  FOut1 o;
+  o.c1 = float4(0.0f, 1.0f, 0.0f, 1.0f);
+  return o;
+}
 )";
 
 } // namespace
@@ -172,6 +178,10 @@ main(int argc, char **argv) {
     assert(src.find("case WMTComputeCommandEndEncoding:") != std::string::npos);
     assert(src.find("case WMTRenderCommandEndEncoding:") != std::string::npos);
     assert(src.find("_MTLCommandEncoder_endEncoding") != std::string::npos);
+    assert(src.find("@try") != std::string::npos);
+    assert(src.find("@finally") != std::string::npos);
+    assert(src.find("MTLLoadActionDontCare") != std::string::npos);
+    assert(src.find("MTLStoreActionDontCare") != std::string::npos);
   }
 
   @autoreleasepool {
@@ -335,6 +345,206 @@ main(int argc, char **argv) {
     uint8_t pixel[4]{};
     [rt_tex getBytes:pixel bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(4, 4, 1, 1) mipmapLevel:0];
     assert(pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0 && pixel[3] == 255);
+
+    // 6. C1 real-Metal validation: StorageModeShared replaceRegion zero-init across all 7 non-MSAA
+    //    dummy types + StorageModePrivate Depth32Float clears across all 6 Metal-legal depth types.
+    {
+      id<MTLCommandBuffer> c1_cb = [queue commandBuffer];
+      struct SharedDummyCase {
+        MTLTextureType type;
+        uint32_t slices;
+        NSUInteger bytes_per_row;
+        NSUInteger bytes_per_image;
+      } shared_cases[] = {
+          {MTLTextureType1D, 1, 0, 0},
+          {MTLTextureType1DArray, 1, 0, 0},
+          {MTLTextureType2D, 1, 4, 0},
+          {MTLTextureType2DArray, 1, 4, 0},
+          {MTLTextureType3D, 1, 4, 4},
+          {MTLTextureTypeCube, 6, 4, 0},
+          {MTLTextureTypeCubeArray, 6, 4, 0},
+      };
+      for (const auto &sc : shared_cases) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+        td.textureType = sc.type;
+        td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        td.width = 1;
+        td.height = 1;
+        td.depth = 1;
+        td.mipmapLevelCount = 1;
+        td.arrayLength = 1;
+        td.sampleCount = 1;
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+        assert(tex);
+
+        uint32_t zero_pixel = 0;
+        for (uint32_t slice = 0; slice < sc.slices; ++slice) {
+          [tex replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1)
+                 mipmapLevel:0
+                       slice:slice
+                   withBytes:&zero_pixel
+                 bytesPerRow:sc.bytes_per_row
+               bytesPerImage:sc.bytes_per_image];
+        }
+        for (uint32_t slice = 0; slice < sc.slices; ++slice) {
+          uint32_t read_back = 0xDEADBEEFu;
+          [tex getBytes:&read_back
+               bytesPerRow:sc.bytes_per_row
+             bytesPerImage:sc.bytes_per_image
+                fromRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1)
+               mipmapLevel:0
+                     slice:slice];
+          assert(read_back == 0);
+        }
+      }
+
+      struct DepthDummyCase {
+        MTLTextureType type;
+        NSUInteger samples;
+        uint32_t slices;
+      } depth_cases[] = {
+          {MTLTextureType2D, 1, 1},
+          {MTLTextureType2DArray, 1, 1},
+          {MTLTextureType2DMultisample, 4, 1},
+          {MTLTextureType2DMultisampleArray, 4, 1},
+          {MTLTextureTypeCube, 1, 6},
+          {MTLTextureTypeCubeArray, 1, 6},
+      };
+      for (const auto &dc : depth_cases) {
+        if (dc.samples > 1 && ![device supportsTextureSampleCount:dc.samples])
+          continue;
+        MTLTextureDescriptor *dd = [MTLTextureDescriptor new];
+        dd.textureType = dc.type;
+        dd.pixelFormat = MTLPixelFormatDepth32Float;
+        dd.width = 1;
+        dd.height = 1;
+        dd.depth = 1;
+        dd.mipmapLevelCount = 1;
+        dd.arrayLength = 1;
+        dd.sampleCount = dc.samples;
+        dd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        dd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> dtex = [device newTextureWithDescriptor:dd];
+        assert(dtex);
+        for (uint32_t slice = 0; slice < dc.slices; ++slice) {
+          MTLRenderPassDescriptor *dp = [MTLRenderPassDescriptor renderPassDescriptor];
+          dp.depthAttachment.texture = dtex;
+          dp.depthAttachment.slice = slice;
+          dp.depthAttachment.clearDepth = 0.0;
+          dp.depthAttachment.loadAction = MTLLoadActionClear;
+          dp.depthAttachment.storeAction = MTLStoreActionStore;
+          dp.renderTargetWidth = 1;
+          dp.renderTargetHeight = 1;
+          id<MTLRenderCommandEncoder> enc = [c1_cb renderCommandEncoderWithDescriptor:dp];
+          wmtcmd_render_nop end{};
+          end.type = WMTRenderCommandEndEncoding;
+          dispatch_render_commands(enc, reinterpret_cast<const struct wmtcmd_base *>(&end));
+        }
+      }
+      [c1_cb commit];
+      [c1_cb waitUntilCompleted];
+      assert(c1_cb.status == MTLCommandBufferStatusCompleted && !c1_cb.error);
+    }
+
+    // 7. C3 real-Metal validation: TLS MTLRenderPassDescriptor non-texture attachment field reset
+    //    prevents stale resolve/level/slice/depth/visibility state from poisoning the next pass.
+    if ([device supportsTextureSampleCount:4]) {
+      MTLTextureDescriptor *msaa_desc =
+          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                             width:8
+                                                            height:8
+                                                         mipmapped:NO];
+      msaa_desc.textureType = MTLTextureType2DMultisample;
+      msaa_desc.sampleCount = 4;
+      msaa_desc.storageMode = MTLStorageModePrivate;
+      msaa_desc.usage = MTLTextureUsageRenderTarget;
+      id<MTLTexture> msaa_tex = [device newTextureWithDescriptor:msaa_desc];
+      assert(msaa_tex);
+
+      MTLTextureDescriptor *depth_desc =
+          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                             width:8
+                                                            height:8
+                                                         mipmapped:NO];
+      depth_desc.textureType = MTLTextureType2DMultisample;
+      depth_desc.sampleCount = 4;
+      depth_desc.storageMode = MTLStorageModePrivate;
+      depth_desc.usage = MTLTextureUsageRenderTarget;
+      id<MTLTexture> depth_msaa_tex = [device newTextureWithDescriptor:depth_desc];
+      assert(depth_msaa_tex);
+
+      id<MTLTexture> resolve_dst = [device newTextureWithDescriptor:rt_desc];
+      id<MTLTexture> slot1_dst = [device newTextureWithDescriptor:rt_desc];
+      assert(resolve_dst && slot1_dst);
+      id<MTLBuffer> vis_buf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+      assert(vis_buf);
+
+      MTLRenderPipelineDescriptor *slot1_pso_desc = [MTLRenderPipelineDescriptor new];
+      slot1_pso_desc.vertexFunction = [lib newFunctionWithName:@"vs_tri"];
+      slot1_pso_desc.fragmentFunction = [lib newFunctionWithName:@"fs_solid1"];
+      slot1_pso_desc.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
+      slot1_pso_desc.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+      id<MTLRenderPipelineState> slot1_pso = [device newRenderPipelineStateWithDescriptor:slot1_pso_desc error:&error];
+      assert(slot1_pso && !error);
+
+      id<MTLCommandBuffer> c3_cb = [queue commandBuffer];
+      MTLRenderPassDescriptor *reused = [MTLRenderPassDescriptor renderPassDescriptor];
+
+      // Pass A: configure color[0] MSAA resolve, depth attachment, and visibilityResultBuffer.
+      reused.colorAttachments[0].texture = msaa_tex;
+      reused.colorAttachments[0].loadAction = MTLLoadActionClear;
+      reused.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+      reused.colorAttachments[0].resolveTexture = resolve_dst;
+      reused.depthAttachment.texture = depth_msaa_tex;
+      reused.depthAttachment.loadAction = MTLLoadActionClear;
+      reused.depthAttachment.storeAction = MTLStoreActionDontCare;
+      reused.visibilityResultBuffer = vis_buf;
+      reused.renderTargetWidth = 8;
+      reused.renderTargetHeight = 8;
+      id<MTLRenderCommandEncoder> enc_a = [c3_cb renderCommandEncoderWithDescriptor:reused];
+      [enc_a endEncoding];
+
+      // Mirror winemetal_unix.c @finally cleanup.
+      reused.colorAttachments[0].texture = nil;
+      reused.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+      reused.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+      reused.colorAttachments[0].level = 0;
+      reused.colorAttachments[0].slice = 0;
+      reused.colorAttachments[0].depthPlane = 0;
+      reused.colorAttachments[0].resolveTexture = nil;
+      reused.colorAttachments[0].resolveLevel = 0;
+      reused.colorAttachments[0].resolveSlice = 0;
+      reused.colorAttachments[0].resolveDepthPlane = 0;
+      reused.depthAttachment.texture = nil;
+      reused.depthAttachment.loadAction = MTLLoadActionDontCare;
+      reused.depthAttachment.storeAction = MTLStoreActionDontCare;
+      reused.depthAttachment.level = 0;
+      reused.depthAttachment.slice = 0;
+      reused.depthAttachment.depthPlane = 0;
+      reused.visibilityResultBuffer = nil;
+
+      // Pass B: reuse the same descriptor on color[1] only (color[0] completely unused).
+      reused.colorAttachments[1].texture = slot1_dst;
+      reused.colorAttachments[1].loadAction = MTLLoadActionClear;
+      reused.colorAttachments[1].storeAction = MTLStoreActionStore;
+      reused.renderTargetWidth = 8;
+      reused.renderTargetHeight = 8;
+      id<MTLRenderCommandEncoder> enc_b = [c3_cb renderCommandEncoderWithDescriptor:reused];
+      [enc_b setRenderPipelineState:slot1_pso];
+      [enc_b setViewport:{0.0, 0.0, 8.0, 8.0, 0.0, 1.0}];
+      [enc_b drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [enc_b endEncoding];
+
+      [c3_cb commit];
+      [c3_cb waitUntilCompleted];
+      assert(c3_cb.status == MTLCommandBufferStatusCompleted && !c3_cb.error);
+
+      uint8_t s1_px[4]{};
+      [slot1_dst getBytes:s1_px bytesPerRow:8 * 4 fromRegion:MTLRegionMake2D(4, 4, 1, 1) mipmapLevel:0];
+      assert(s1_px[0] == 0 && s1_px[1] == 255 && s1_px[2] == 0 && s1_px[3] == 255);
+    }
 
     std::puts("encoder-end-encoding-metal: ok");
   }

@@ -1639,6 +1639,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageObject
         );
         CommandListBatch<wmtcmd_render_nop, decltype(alloc)> tail_batch(alloc);
+        append_render_buf(tail_batch, WMTRenderCommandSetVertexBuffer, kCustomBufferArgumentIndex0);
         tail_batch.splice(data->cmd_head, data->cmd_tail);
         data->fence_update_vertex.forEach(
             data->fence_update, // if a fence is updated at fragment, no need to update again pre-raster
@@ -2035,7 +2036,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       bool r0_has_cmds = r0->cmd_head.next.get() != nullptr;
       bool r1_has_cmds = r1->cmd_head.next.get() != nullptr;
       if (r0_has_cmds) {
-        if (r1_has_cmds && r0->tail_argbuf != r1->allocated_argbuf) {
+        if (r1_has_cmds && (r0->tail_argbuf != r1->allocated_argbuf || r0->clobbers_argbuf_bindings)) {
           auto splice_render_buf = [&](WMTRenderCommandType type, uint8_t index) {
             auto &cmd = appendCommand<wmtcmd_render_setbuffer>(r0);
             cmd.type = type;
@@ -2065,8 +2066,10 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         }
         PrependCommandList(r0->cmd_head, r0->cmd_tail, r1->cmd_head, r1->cmd_tail);
         r1->allocated_argbuf = r0->allocated_argbuf;
-        if (!r1_has_cmds)
+        if (!r1_has_cmds) {
           r1->tail_argbuf = r0->tail_argbuf;
+          r1->clobbers_argbuf_bindings = r0->clobbers_argbuf_bindings || r1->clobbers_argbuf_bindings;
+        }
       }
       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
       r1->use_geometry = r0->use_geometry || r1->use_geometry;
@@ -2138,6 +2141,8 @@ ArgumentEncodingContext::hasDataDependency(EncoderData *latter, EncoderData *for
 
 bool
 ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, RenderEncoderData *r1) {
+  if (r0->clobbers_argbuf_bindings || r1->clobbers_argbuf_bindings)
+    return false;
   // FIXME: it can be different?
   if (r0->render_target_count != r1->render_target_count)
     return false;
@@ -2356,6 +2361,7 @@ template <>
 void
 SimpleCommandContext<ArgumentEncodingContext>::startRenderPass() {
   auto render = ctx.startRenderPass(0, 0, 0, 0);
+  render->clobbers_argbuf_bindings = true;
   render->render_target_width = 16384;
   render->render_target_height = 16384;
   render->render_target_array_length = 0;

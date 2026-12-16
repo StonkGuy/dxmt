@@ -210,6 +210,7 @@ struct RenderEncoderData : EncoderData {
   bool use_tessellation = 0;
   bool use_geometry = 0;
   bool use_emulated_so = 0;
+  bool clobbers_argbuf_bindings = false;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
 };

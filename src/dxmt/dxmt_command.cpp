@@ -194,6 +194,7 @@ DepthStencilBlitContext::copyFromBuffer(
   auto width = depth_stencil->width(view);
   auto height = depth_stencil->height(view);
   auto &pass_info = *ctx_.startRenderPass(0b11, 0, 0, 0);
+  pass_info.clobbers_argbuf_bindings = true;
   auto &depth = pass_info.depth;
   depth.attachment = ctx_.access<PipelineStage::Pixel>(depth_stencil, view, ResourceAccess::Write);
   depth.depth_plane = 0;

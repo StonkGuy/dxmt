@@ -1431,7 +1431,9 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
 
   context.setOpaquePointers(false);
 
-  auto &shader_info =
+  const auto &vs_info =
+    ((dxmt::dxbc::SM50ShaderInternal *)pVertexShader)->shader_info;
+  const auto &hs_info =
     ((dxmt::dxbc::SM50ShaderInternal *)pHullShader)->shader_info;
 
   auto pModule = std::make_unique<Module>("shader.air", context);
@@ -1445,9 +1447,9 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
     SM50_RETURN_ERROR(errorObj, ppError, 1);
   }
 
-  if (shader_info.use_msad)
+  if (vs_info.use_msad || hs_info.use_msad)
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos)
+  if (vs_info.use_samplepos || hs_info.use_samplepos)
     linkSamplePos(*pModule);
   linkTessellation(*pModule);
 
@@ -1552,7 +1554,7 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
 
   context.setOpaquePointers(false);
 
-  auto &shader_info = ((dxmt::dxbc::SM50ShaderInternal *)pGeometryShader)->shader_info;
+  auto &shader_info = ((dxmt::dxbc::SM50ShaderInternal *)pVertexShader)->shader_info;
 
   auto pModule = std::make_unique<Module>("shader.air", context);
   initializeModule(*pModule);

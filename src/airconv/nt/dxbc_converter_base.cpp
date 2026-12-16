@@ -2965,11 +2965,10 @@ Converter::CreateGEPInt32WithBoundCheck(AtomicBufferResourceHandle &Buffer, llvm
   );
 }
 
-std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard>
+std::optional<FastMathGuard>
 Converter::UseFastMath(bool OptOut) {
   if (OptOut)
-    return nullptr;
-  auto Guard = std::make_unique<llvm::IRBuilder<>::FastMathFlagGuard>(ir);
+    return std::nullopt;
   llvm::FastMathFlags FMF;
 
   /**
@@ -2986,8 +2985,7 @@ Converter::UseFastMath(bool OptOut) {
 
   FMF.setApproxFunc();
   FMF.setNoSignedZeros();
-  ir.setFastMathFlags(FMF);
-  return Guard;
+  return std::optional<FastMathGuard>(std::in_place, ir, FMF);
 }
 
 bool

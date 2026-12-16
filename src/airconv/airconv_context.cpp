@@ -19,6 +19,7 @@
 #include "llvm/Transforms/IPO/DeadArgumentElimination.h"
 #include "llvm/Transforms/IPO/GlobalOpt.h"
 #include "llvm/Transforms/IPO/SCCP.h"
+#include "llvm/Transforms/Scalar/SCCP.h"
 #include "llvm/Transforms/IPO/Annotation2Metadata.h"
 #include "llvm/Transforms/IPO/ForceFunctionAttrs.h"
 #include "llvm/Transforms/IPO/InferFunctionAttrs.h"
@@ -144,8 +145,10 @@ runOptimizationPasses(llvm::Module &M, bool has_linked_bitcode) {
     MPM.addPass(GlobalOptPass());
     MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass(), false));
     MPM.addPass(DeadArgumentEliminationPass());
-  } else if (!M.global_empty()) {
-    MPM.addPass(GlobalOptPass());
+  } else {
+    if (!M.global_empty())
+      MPM.addPass(GlobalOptPass());
+    MPM.addPass(createModuleToFunctionPassAdaptor(SCCPPass(), false));
   }
 
   {

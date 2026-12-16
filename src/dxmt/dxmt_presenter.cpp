@@ -200,11 +200,12 @@ Presenter::encodeCommands(
   std::vector<wmtcmd_render_fence_op> overflow_wait;
   wmtcmd_render_fence_op inline_wait[kMaxInlineFences];
   wmtcmd_render_fence_op *wait_cmds = inline_wait;
-  if (num_wait_fences > kMaxInlineFences) {
-    overflow_wait.resize(num_wait_fences);
+  const size_t safe_wait_fences = wait_fences ? num_wait_fences : 0;
+  if (safe_wait_fences > kMaxInlineFences) {
+    overflow_wait.resize(safe_wait_fences);
     wait_cmds = overflow_wait.data();
   }
-  for (size_t i = 0; i < num_wait_fences; i++) {
+  for (size_t i = 0; i < safe_wait_fences; i++) {
     wait_cmds[i] = {};
     wait_cmds[i].type = WMTRenderCommandWaitForFence;
     wait_cmds[i].fence = wait_fences[i];
@@ -248,11 +249,12 @@ Presenter::encodeCommands(
   std::vector<wmtcmd_render_fence_op> overflow_update;
   wmtcmd_render_fence_op inline_update[kMaxInlineFences];
   wmtcmd_render_fence_op *update_cmds = inline_update;
-  if (num_update_fences > kMaxInlineFences) {
-    overflow_update.resize(num_update_fences);
+  const size_t safe_update_fences = update_fences ? num_update_fences : 0;
+  if (safe_update_fences > kMaxInlineFences) {
+    overflow_update.resize(safe_update_fences);
     update_cmds = overflow_update.data();
   }
-  for (size_t i = 0; i < num_update_fences; i++) {
+  for (size_t i = 0; i < safe_update_fences; i++) {
     update_cmds[i] = {};
     update_cmds[i].type = WMTRenderCommandUpdateFence;
     update_cmds[i].fence = update_fences[i];

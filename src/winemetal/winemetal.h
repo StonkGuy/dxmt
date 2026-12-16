@@ -2210,5 +2210,6 @@ _Static_assert(sizeof(struct WMTVRSubmitInfo) == 224, "WMTVRSubmitInfo size mism
 #endif
 
 WINEMETAL_API uint32_t WMTVRSubmit(const struct WMTVRSubmitInfo *info);
+WINEMETAL_API uint32_t WMTVRSubmitEx(const struct WMTVRSubmitInfo *info, uint32_t info_size);
 
 #endif

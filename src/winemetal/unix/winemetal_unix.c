@@ -582,6 +582,8 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
 static NTSTATUS
 _MTLCommandEncoder_endEncoding(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
+  if (!params || !params->handle)
+    return STATUS_SUCCESS;
   [(id<MTLCommandEncoder>)params->handle endEncoding];
   return STATUS_SUCCESS;
 }
@@ -775,8 +777,10 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
 static NTSTATUS
 _MTLBlitCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = params->cmd_head.ptr;
-  id<MTLBlitCommandEncoder> encoder = (id<MTLBlitCommandEncoder>)params->encoder;
+  const struct wmtcmd_base *next = params ? params->cmd_head.ptr : NULL;
+  id<MTLBlitCommandEncoder> encoder = params ? (id<MTLBlitCommandEncoder>)params->encoder : nil;
+  if (!encoder || !next)
+    return STATUS_SUCCESS;
   while (next) {
     switch ((enum WMTBlitCommandType)next->type) {
     default:
@@ -901,7 +905,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTBlitCommandEndEncoding: {
       [encoder endEncoding];
-      break;
+      return STATUS_SUCCESS;
     }
     }
 
@@ -913,8 +917,10 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
 static NTSTATUS
 _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = params->cmd_head.ptr;
-  id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
+  const struct wmtcmd_base *next = params ? params->cmd_head.ptr : NULL;
+  id<MTLComputeCommandEncoder> encoder = params ? (id<MTLComputeCommandEncoder>)params->encoder : nil;
+  if (!encoder || !next)
+    return STATUS_SUCCESS;
   MTLSize threadgroup_size = {0, 0, 0};
   while (next) {
     switch ((enum WMTComputeCommandType)next->type) {
@@ -1013,7 +1019,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTComputeCommandEndEncoding: {
       [encoder endEncoding];
-      break;
+      return STATUS_SUCCESS;
     }
     }
 
@@ -1025,8 +1031,10 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
 static NTSTATUS
 _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = params->cmd_head.ptr;
-  id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+  const struct wmtcmd_base *next = params ? params->cmd_head.ptr : NULL;
+  id<MTLRenderCommandEncoder> encoder = params ? (id<MTLRenderCommandEncoder>)params->encoder : nil;
+  if (!encoder || !next)
+    return STATUS_SUCCESS;
   /* Cleared by a null SetPSO (pipeline creation failed) so the draws queued
    * for that pipeline are dropped rather than run on the previous one. */
   bool pso_valid = true;
@@ -1404,7 +1412,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandEndEncoding: {
       [encoder endEncoding];
-      break;
+      return STATUS_SUCCESS;
     }
     }
     next = next->next.ptr;
@@ -3388,6 +3396,8 @@ _MTLDevice_newLibraryWithSource(void *obj) {
 
 static NTSTATUS
 _WMTVRSubmit(void *obj) {
+  if (!obj)
+    return 0xC000000D; /* STATUS_INVALID_PARAMETER */
   /* only a remoting executor with a VR host implements the export */
   return 0xC00000BB; /* STATUS_NOT_SUPPORTED */
 }

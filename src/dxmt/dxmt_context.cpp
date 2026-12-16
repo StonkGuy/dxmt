@@ -77,13 +77,14 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   dummy_sampler_info_.max_anisotroy = 1;
   dummy_sampler_info_.lod_average = false;
   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
-  dummy_cbuffer_host_ = wsi::aligned_malloc(65536, DXMT_PAGE_SIZE);
+  dummy_cbuffer_host_ = kStagingBufferPlaced ? wsi::aligned_malloc(65536, DXMT_PAGE_SIZE) : nullptr;
   dummy_cbuffer_info_.length = 65536;
   dummy_cbuffer_info_.memory.set(dummy_cbuffer_host_);
   dummy_cbuffer_info_.options = WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceStorageModeShared |
                                 WMTResourceHazardTrackingModeUntracked;
   dummy_cbuffer_ = device.newBuffer(dummy_cbuffer_info_);
-  std::memset(dummy_cbuffer_info_.memory.get(), 0, 65536);
+  if (void *mapped = dummy_cbuffer_info_.memory.get_accessible_or_null())
+    std::memset(mapped, 0, 65536);
   cpu_buffer_chunks_.emplace_back();
   barrier_event_ = device_.newEvent();
   for (unsigned i = 0; i < kParityLane; i++) {
@@ -115,7 +116,11 @@ ArgumentEncodingContext::~ArgumentEncodingContext() {
       }
     }
   }
-  wsi::aligned_free(dummy_cbuffer_host_);
+  dummy_cbuffer_ = nullptr;
+  if (dummy_cbuffer_host_) {
+    wsi::aligned_free(dummy_cbuffer_host_);
+    dummy_cbuffer_host_ = nullptr;
+  }
 };
 
 void
@@ -1692,13 +1697,13 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       auto t0 = clock::now();
-      std::array<obj_handle_t, 64> wait_fences;
+      std::array<obj_handle_t, kParityLane> wait_fences;
       size_t num_wait_fences = 0;
       data->fence_wait.forEach([&](auto id) {
         if (num_wait_fences < wait_fences.size())
           wait_fences[num_wait_fences++] = fence_pool_[id].handle;
       });
-      std::array<obj_handle_t, 64> update_fences;
+      std::array<obj_handle_t, kParityLane> update_fences;
       size_t num_update_fences = 0;
       data->fence_update.forEach([&](auto id) {
         if (num_update_fences < update_fences.size())

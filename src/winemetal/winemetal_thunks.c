@@ -1334,7 +1334,14 @@ MTLTexture_getBytes(
 
 WINEMETAL_API uint32_t
 WMTVRSubmit(const struct WMTVRSubmitInfo *info) {
+  return WMTVRSubmitEx(info, info ? (uint32_t)sizeof(*info) : 0u);
+}
+
+WINEMETAL_API uint32_t
+WMTVRSubmitEx(const struct WMTVRSubmitInfo *info, uint32_t info_size) {
   struct unixcall_wmtvr_submit params;
+  if (!info || info_size != sizeof(*info))
+    return 0xC000000D; /* STATUS_INVALID_PARAMETER */
   params.info = *info;
   return WINE_UNIX_CALL(146, &params);
 }

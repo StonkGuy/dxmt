@@ -144,6 +144,7 @@ CommandQueue::~CommandQueue() {
     auto &chunk = chunks[i];
     chunk.reset();
   };
+  argument_encoding_ctx.clearState(true);
   if (visibility_pool_.ptr())
     visibility_pool_->shutdown();
   counter_pool.clear();

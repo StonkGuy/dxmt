@@ -537,7 +537,7 @@ public:
     return {ibuf_alloc->buffer(), offset};
   };
 
-  void clearState() {
+  void clearState(bool release_queries = false) {
     vbuf_ = {{}};
     ibuf_ = {};
     cbuf_ = {{}};
@@ -545,6 +545,13 @@ public:
     resview_ = {{}};
     om_uav_ = {{}};
     cs_uav_ = {{}};
+    so_ = {{}};
+    so_vertices_per_instance_ = 0;
+    if (release_queries) {
+      pending_queries_.clear();
+      active_visibility_query_count_ = 0;
+      deferred_visibility_query_stack_.clear();
+    }
   }
 
   template <PipelineKind kind> void encodeVertexBuffers(uint32_t ia_slot_mask, uint64_t argument_buffer_offset);

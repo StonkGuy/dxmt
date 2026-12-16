@@ -110,14 +110,23 @@ private:
   template <typename T>
   bool
   allocateBlit(T **p) {
-    if (auto ptr = (wmtcmd_base *)allocateCpuHeap<T>()) {
+    if (auto cmd = allocateCpuHeap<T>()) {
+      cmd->type = WMTBlitCommandNop;
+      cmd->next.set(nullptr);
+      auto ptr = reinterpret_cast<wmtcmd_base *>(cmd);
       blit_cmd_tail->next.set(ptr);
       blit_cmd_tail = ptr;
-      ptr->next.set(nullptr);
-      *p = (T *)ptr;
+      *p = cmd;
       return true;
     }
     return false;
+  }
+
+  void
+  rollbackBlit(wmtcmd_base *saved_tail, size_t saved_cpu_offset) noexcept {
+    blit_cmd_tail = saved_tail;
+    blit_cmd_tail->next.set(nullptr);
+    cpu_command_heap_offset = saved_cpu_offset;
   }
 
   bool

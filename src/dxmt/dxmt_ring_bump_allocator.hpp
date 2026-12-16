@@ -385,7 +385,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
 ) {
   while (!fifo.empty()) {
     auto &front = fifo.front();
-    if (front.last_used_seq_id < coherent_id) {
+    if (front.last_used_seq_id <= coherent_id) {
       if (front.total_size != BlockSize) {
         fifo.pop();
         continue;

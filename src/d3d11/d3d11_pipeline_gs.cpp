@@ -29,9 +29,11 @@ class MTLCompiledGeometryPipelineImpl
     : public MTLCompiledGeometryPipeline {
 public:
   MTLCompiledGeometryPipelineImpl(MTLD3D11Device *pDevice,
-                              const MTL_GRAPHICS_PIPELINE_DESC *pDesc)
+                              const MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                              PipelineBinaryArchiveSink *archive_sink = nullptr)
       : num_rtvs(pDesc->NumColorAttachments),
         depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
+        archive_sink_(archive_sink),
         pBlendState(pDesc->BlendState),
         RasterizationEnabled(pDesc->RasterizationEnabled),
         SampleCount(pDesc->SampleCount) {
@@ -138,12 +140,17 @@ public:
     if (IsLowPriorityCompileThread())
       info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
 
+    obj_handle_t lookup_archive = 0;
+    AttachBinaryArchives(info, archive_sink_, lookup_archive);
+
     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
     if (state_mesh_ == nullptr) {
       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
       return this;
     }
+    if (archive_sink_)
+      archive_sink_->notifyCompiled();
     return this;
   }
 
@@ -160,6 +167,7 @@ private:
   WMTPixelFormat rtv_formats[8];
   WMTPixelFormat depth_stencil_format;
   MTLD3D11Device *device_;
+  PipelineBinaryArchiveSink *archive_sink_;
   std::atomic_bool ready_;
   IMTLD3D11BlendState *pBlendState;
   WMT::Reference<WMT::RenderPipelineState> state_mesh_;
@@ -173,8 +181,9 @@ private:
 
 std::unique_ptr<MTLCompiledGeometryPipeline>
 CreateGeometryPipeline(MTLD3D11Device *pDevice,
-                       MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
-  return std::make_unique<MTLCompiledGeometryPipelineImpl>(pDevice, pDesc);
+                       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                       PipelineBinaryArchiveSink *archive_sink) {
+  return std::make_unique<MTLCompiledGeometryPipelineImpl>(pDevice, pDesc, archive_sink);
 }
 
 } // namespace dxmt

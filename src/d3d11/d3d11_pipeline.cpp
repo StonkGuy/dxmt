@@ -14,10 +14,12 @@ class MTLCompiledGraphicsPipelineImpl
 public:
   MTLCompiledGraphicsPipelineImpl(MTLD3D11Device *pDevice,
                               MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                              bool low_priority = false)
+                              bool low_priority = false,
+                              PipelineBinaryArchiveSink *archive_sink = nullptr)
       : num_rtvs(pDesc->NumColorAttachments),
         depth_stencil_format(pDesc->DepthStencilFormat),
         topology_class(pDesc->TopologyClass), device_(pDevice),
+        archive_sink_(archive_sink),
         pBlendState(pDesc->BlendState),
         RasterizationEnabled(pDesc->RasterizationEnabled),
         SampleCount(pDesc->SampleCount) {
@@ -111,12 +113,17 @@ public:
     if (IsLowPriorityCompileThread())
       info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
 
+    obj_handle_t lookup_archive = 0;
+    AttachBinaryArchives(info, archive_sink_, lookup_archive);
+
     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
     if (state_ == nullptr) {
       ERR("Failed to create PSO: ", err.description().getUTF8String());
       return this;
     }
+    if (archive_sink_)
+      archive_sink_->notifyCompiled();
 
     TRACE("Compiled 1 PSO");
 
@@ -137,6 +144,7 @@ private:
   WMTPixelFormat depth_stencil_format;
   WMTPrimitiveTopologyClass topology_class;
   MTLD3D11Device *device_;
+  PipelineBinaryArchiveSink *archive_sink_;
   std::atomic_bool ready_;
   CompiledShader *VertexShader;
   CompiledShader *PixelShader;
@@ -149,15 +157,19 @@ private:
 std::unique_ptr<MTLCompiledGraphicsPipeline>
 CreateGraphicsPipeline(MTLD3D11Device *pDevice,
                        MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                       bool low_priority) {
-  return std::make_unique<MTLCompiledGraphicsPipelineImpl>(pDevice, pDesc, low_priority);
+                       bool low_priority,
+                       PipelineBinaryArchiveSink *archive_sink) {
+  return std::make_unique<MTLCompiledGraphicsPipelineImpl>(pDevice, pDesc, low_priority, archive_sink);
 }
 
 class MTLCompiledComputePipelineImpl
     : public MTLCompiledComputePipeline {
 public:
-  MTLCompiledComputePipelineImpl(MTLD3D11Device *pDevice, ManagedShader shader, bool low_priority = false)
-      : device_(pDevice) {
+  MTLCompiledComputePipelineImpl(
+      MTLD3D11Device *pDevice, ManagedShader shader, bool low_priority = false,
+      PipelineBinaryArchiveSink *archive_sink = nullptr
+  )
+      : device_(pDevice), archive_sink_(archive_sink) {
     ComputeShader = shader->get_shader(ShaderVariantDefault{}, low_priority);
     uint32_t total_tgsize = shader->reflection().ThreadgroupSize[0] *
                             shader->reflection().ThreadgroupSize[1] *
@@ -190,12 +202,17 @@ public:
     if (IsLowPriorityCompileThread())
       info.immutable_buffers |= WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY;
 
+    obj_handle_t lookup_archive = 0;
+    AttachBinaryArchives(info, archive_sink_, lookup_archive);
+
     state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
 
     if (!state_) {
       ERR("Failed to create compute PSO: ", err.description().getUTF8String());
       return this;
     }
+    if (archive_sink_)
+      archive_sink_->notifyCompiled();
 
     TRACE("Compiled 1 PSO");
 
@@ -211,6 +228,7 @@ public:
 
 private:
   MTLD3D11Device *device_;
+  PipelineBinaryArchiveSink *archive_sink_;
   std::atomic_bool ready_;
   CompiledShader *ComputeShader;
   WMT::Reference<WMT::ComputePipelineState> state_;
@@ -218,8 +236,11 @@ private:
 };
 
 std::unique_ptr<MTLCompiledComputePipeline>
-CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader, bool low_priority) {
-  return std::make_unique<MTLCompiledComputePipelineImpl>(pDevice, ComputeShader, low_priority);
+CreateComputePipeline(
+    MTLD3D11Device *pDevice, ManagedShader ComputeShader, bool low_priority,
+    PipelineBinaryArchiveSink *archive_sink
+) {
+  return std::make_unique<MTLCompiledComputePipelineImpl>(pDevice, ComputeShader, low_priority, archive_sink);
 }
 
 } // namespace dxmt

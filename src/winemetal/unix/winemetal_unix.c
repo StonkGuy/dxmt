@@ -1,7 +1,10 @@
 #include <stdatomic.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <unistd.h>
 #import <Cocoa/Cocoa.h>
 #import <ColorSync/ColorSync.h>
 #import <CoreFoundation/CFRunLoop.h>
@@ -18,6 +21,9 @@
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
 #define STATUS_UNSUCCESSFUL 0xC0000001
+
+static pthread_mutex_t binary_archive_lock = PTHREAD_MUTEX_INITIALIZER;
+
 
 void
 execute_on_main(dispatch_block_t block) {
@@ -411,8 +417,11 @@ _MTLDevice_newComputePipelineState(void *obj) {
       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
   params->ret_error = (obj_handle_t)[err retain];
   if (!err && info->binary_archive_for_serialization) {
+    NSError *archive_err = NULL;
+    pthread_mutex_lock(&binary_archive_lock);
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
-                                                                                                      error:&err];
+                                                                                                      error:&archive_err];
+    pthread_mutex_unlock(&binary_archive_lock);
   }
   [descriptor release];
   return STATUS_SUCCESS;
@@ -674,8 +683,11 @@ _MTLDevice_newRenderPipelineState(void *obj) {
                                                                                                 error:&err];
   params->ret_error = (obj_handle_t)[err retain];
   if (!err && info->binary_archive_for_serialization) {
+    NSError *archive_err = NULL;
+    pthread_mutex_lock(&binary_archive_lock);
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
-                                                                                                     error:&err];
+                                                                                                     error:&archive_err];
+    pthread_mutex_unlock(&binary_archive_lock);
   }
   [descriptor release];
   return STATUS_SUCCESS;
@@ -747,9 +759,12 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
     if (!err && info->binary_archive_for_serialization) {
+      NSError *archive_err = NULL;
+      pthread_mutex_lock(&binary_archive_lock);
       [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
           addMeshRenderPipelineFunctionsWithDescriptor:descriptor
-                                                 error:&err];
+                                                 error:&archive_err];
+      pthread_mutex_unlock(&binary_archive_lock);
     }
   }
 #endif
@@ -2846,16 +2861,39 @@ _WMTGetOSVersion(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static NSString *
+resolve_binary_archive_path(const char *path) {
+  if (!path || !*path)
+    return nil;
+  NSString *ns_path = [NSString stringWithUTF8String:path];
+  if (!ns_path)
+    return nil;
+  if (![ns_path hasPrefix:@"/"]) {
+    char buf[PATH_MAX];
+    size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
+    if (!len)
+      return nil;
+    NSString *base = [NSString stringWithUTF8String:buf];
+    ns_path = [base stringByAppendingPathComponent:ns_path];
+  }
+  [[NSFileManager defaultManager] createDirectoryAtPath:[ns_path stringByDeletingLastPathComponent]
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:nil];
+  return ns_path;
+}
+
 static NTSTATUS
 _MTLDevice_newBinaryArchive(void *obj) {
   struct unixcall_mtldevice_newbinaryarchive *params = obj;
-  NSString *path_str = NULL;
   NSURL *url = NULL;
   MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
   if (params->url.ptr != NULL) {
-    path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-    url = [[NSURL alloc] initFileURLWithPath:path_str];
-    desc.url = url;
+    NSString *resolved = resolve_binary_archive_path(params->url.ptr);
+    if (resolved) {
+      url = [[NSURL alloc] initFileURLWithPath:resolved];
+      desc.url = url;
+    }
   }
   NSError *err = NULL;
   params->ret_archive = (obj_handle_t)[(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
@@ -2863,21 +2901,35 @@ _MTLDevice_newBinaryArchive(void *obj) {
   [desc release];
   if (url)
     [url release];
-  if (path_str)
-    [path_str release];
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _MTLBinaryArchive_serialize(void *obj) {
   struct unixcall_mtlbinaryarchive_serialize *params = obj;
-  NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-  NSURL *url = [[NSURL alloc] initFileURLWithPath:path_str];
+  NSString *resolved = resolve_binary_archive_path(params->url.ptr);
+  if (!resolved) {
+    params->ret_error = 0;
+    return STATUS_UNSUCCESSFUL;
+  }
+  static atomic_uint_fast64_t tmp_seq = 0;
+  uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
+  NSString *tmp_path = [NSString stringWithFormat:@"%@.tmp.%d.%llu", resolved, (int)getpid(), (unsigned long long)seq];
+  NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_path];
   NSError *err = NULL;
-  [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
+  pthread_mutex_lock(&binary_archive_lock);
+  BOOL ok = [(id<MTLBinaryArchive>)params->archive serializeToURL:tmp_url error:&err];
+  if (ok) {
+    if (rename([tmp_path fileSystemRepresentation], [resolved fileSystemRepresentation]) != 0) {
+      unlink([tmp_path fileSystemRepresentation]);
+      err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+    }
+  } else {
+    unlink([tmp_path fileSystemRepresentation]);
+  }
+  pthread_mutex_unlock(&binary_archive_lock);
   params->ret_error = (obj_handle_t)[err retain];
-  [url release];
-  [path_str release];
+  [tmp_url release];
   return STATUS_SUCCESS;
 }
 
@@ -3127,9 +3179,12 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
     if (!err && info->binary_archive_for_serialization) {
+      NSError *archive_err = NULL;
+      pthread_mutex_lock(&binary_archive_lock);
       [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
           addTileRenderPipelineFunctionsWithDescriptor:descriptor
-                                                 error:&err];
+                                                 error:&archive_err];
+      pthread_mutex_unlock(&binary_archive_lock);
     }
   }
 #endif

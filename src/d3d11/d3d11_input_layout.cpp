@@ -293,7 +293,6 @@ template <>
 HRESULT StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>::
     CreateStateObject(const MTL_STREAM_OUTPUT_DESC *pSOLayoutDesc,
                       IMTLD3D11StreamOutputLayout **ppSOLayout) {
-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
   InitReturnPtr(ppSOLayout);
 
   if (!pSOLayoutDesc)
@@ -302,8 +301,17 @@ HRESULT StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>::
   if (!ppSOLayout)
     return S_FALSE;
 
-  if (cache.contains(*pSOLayoutDesc)) {
-    cache.at(*pSOLayoutDesc)->QueryInterface(IID_PPV_ARGS(ppSOLayout));
+  {
+    std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cache);
+    if (auto it = cache.find(*pSOLayoutDesc); it != cache.end()) {
+      it->second->QueryInterface(IID_PPV_ARGS(ppSOLayout));
+      return S_OK;
+    }
+  }
+
+  std::unique_lock<dxmt::shared_mutex> lock(mutex_cache);
+  if (auto it = cache.find(*pSOLayoutDesc); it != cache.end()) {
+    it->second->QueryInterface(IID_PPV_ARGS(ppSOLayout));
     return S_OK;
   }
 

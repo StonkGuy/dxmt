@@ -58,8 +58,9 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.GeometryShader);
     state.add((size_t)v.InputLayout);
     state.add((size_t)v.SOLayout);
-    /* don't add blend */
-    // state.add((size_t)v.BlendState);
+    const unsigned num_color = std::min<unsigned>(v.NumColorAttachments, 8u);
+    if (v.BlendState)
+      state.add(v.BlendState->PipelineHash(num_color));
     state.add((size_t)v.DepthStencilFormat);
     state.add((size_t)v.TopologyClass);
     state.add((size_t)v.IndexBufferFormat);
@@ -67,7 +68,6 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
     state.add((size_t)v.SampleMask);
     state.add((size_t)v.GSPassthrough);
     state.add((size_t)v.SampleCount);
-    const unsigned num_color = std::min<unsigned>(v.NumColorAttachments, 8u);
     state.add((size_t)num_color);
     for (unsigned i = 0; i < num_color; i++) {
       state.add(v.ColorAttachmentFormats[i]);
@@ -87,44 +87,8 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
         return false;
     }
     if (x.BlendState != y.BlendState) {
-      D3D11_BLEND_DESC1 x_, y_;
-      x.BlendState->GetDesc1(&x_);
-      y.BlendState->GetDesc1(&y_);
-      if (x_.IndependentBlendEnable != y_.IndependentBlendEnable)
+      if (!x.BlendState || !y.BlendState || !x.BlendState->PipelineEquals(y.BlendState, num_color_x))
         return false;
-      if (x_.AlphaToCoverageEnable != y_.AlphaToCoverageEnable)
-        return false;
-      uint32_t num_blend_target =
-          x_.IndependentBlendEnable ? num_color_x : 1;
-      for (unsigned i = 0; i < num_blend_target; i++) {
-        auto &blend_target_x = x_.RenderTarget[i];
-        auto &blend_target_y = y_.RenderTarget[i];
-        if (blend_target_x.RenderTargetWriteMask !=
-            blend_target_y.RenderTargetWriteMask)
-          return false;
-        if (blend_target_x.BlendEnable != blend_target_y.BlendEnable)
-          return false;
-        if (blend_target_x.LogicOpEnable != blend_target_y.LogicOpEnable)
-          return false;
-        if (blend_target_x.BlendEnable) {
-          if (blend_target_x.BlendOp != blend_target_y.BlendOp)
-            return false;
-          if (blend_target_x.BlendOpAlpha != blend_target_y.BlendOpAlpha)
-            return false;
-          if (blend_target_x.SrcBlend != blend_target_y.SrcBlend)
-            return false;
-          if (blend_target_x.SrcBlendAlpha != blend_target_y.SrcBlendAlpha)
-            return false;
-          if (blend_target_x.DestBlend != blend_target_y.DestBlend)
-            return false;
-          if (blend_target_x.DestBlendAlpha != blend_target_y.DestBlendAlpha)
-            return false;
-        }
-        if (blend_target_x.LogicOpEnable) {
-          if (blend_target_x.LogicOp != blend_target_y.LogicOp)
-            return false;
-        }
-      }
     }
     return (x.VertexShader == y.VertexShader) &&
            (x.PixelShader == y.PixelShader) && (x.HullShader == y.HullShader) &&
@@ -170,16 +134,53 @@ public:
   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
 };
 
+class PipelineBinaryArchiveSink {
+public:
+  virtual ~PipelineBinaryArchiveSink() = default;
+  WMT::Reference<WMT::BinaryArchive> lookup_archive;
+  WMT::Reference<WMT::BinaryArchive> serialize_archive;
+  virtual void notifyCompiled() noexcept = 0;
+};
+
+template <typename PipelineInfo>
+inline void
+AttachBinaryArchives(
+    PipelineInfo &info, const PipelineBinaryArchiveSink *sink, obj_handle_t &lookup_handle_storage
+) noexcept {
+  if (!sink)
+    return;
+  if (sink->lookup_archive) {
+    lookup_handle_storage = sink->lookup_archive.handle;
+    info.binary_archives_for_lookup.set(&lookup_handle_storage);
+    info.num_binary_archives_for_lookup = 1;
+  }
+  if (sink->serialize_archive) {
+    info.binary_archive_for_serialization = sink->serialize_archive.handle;
+  }
+}
+
 std::unique_ptr<MTLCompiledGraphicsPipeline>
-CreateGraphicsPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc, bool low_priority = false);
+CreateGraphicsPipeline(
+    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc, bool low_priority = false,
+    PipelineBinaryArchiveSink *archive_sink = nullptr
+);
 
 std::unique_ptr<MTLCompiledComputePipeline>
-CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader, bool low_priority = false);
+CreateComputePipeline(
+    MTLD3D11Device *pDevice, ManagedShader ComputeShader, bool low_priority = false,
+    PipelineBinaryArchiveSink *archive_sink = nullptr
+);
 
 std::unique_ptr<MTLCompiledGeometryPipeline>
-CreateGeometryPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
+CreateGeometryPipeline(
+    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+    PipelineBinaryArchiveSink *archive_sink = nullptr
+);
 
 std::unique_ptr<MTLCompiledTessellationMeshPipeline>
-CreateTessellationMeshPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
+CreateTessellationMeshPipeline(
+    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+    PipelineBinaryArchiveSink *archive_sink = nullptr
+);
 
 }; // namespace dxmt

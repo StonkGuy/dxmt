@@ -7,6 +7,9 @@
 #include "thread.hpp"
 #include "util_hash.hpp"
 #include "dxmt_sampler.hpp"
+#include <algorithm>
+#include <array>
+#include <shared_mutex>
 
 DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",
                      IMTLD3D11RasterizerState)
@@ -28,6 +31,9 @@ DEFINE_COM_INTERFACE("279a1d66-2fc1-460c-a0a7-a7a5f2b7a48f",
     : public ID3D11BlendState1 {
   virtual bool IsDualSourceBlending() = 0;
   virtual void SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo* blend_info, uint32_t num_rt, uint32_t valid_rt) = 0;
+  virtual size_t PipelineHash(uint32_t num_rt) const noexcept = 0;
+  virtual const D3D11_BLEND_DESC1 &Desc1Ref() const noexcept = 0;
+  virtual bool PipelineEquals(const IMTLD3D11BlendState *other, uint32_t num_rt) const noexcept = 0;
 };
 
 namespace std {
@@ -164,7 +170,7 @@ public:
 private:
   MTLD3D11Device *device;
   std::unordered_map<DESC, std::unique_ptr<ManagedDeviceChild<Object>>> cache;
-  dxmt::mutex mutex_cache;
+  dxmt::shared_mutex mutex_cache;
 };
 
 constexpr D3D11_RASTERIZER_DESC2 kDefaultRasterizerDesc = {

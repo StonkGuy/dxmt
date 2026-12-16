@@ -69,6 +69,13 @@ public:
   WMT::MetalDrawable encodeCommands(
       WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
       DXMTPresentMetadata metadata,
+      const obj_handle_t *wait_fences, size_t num_wait_fences,
+      const obj_handle_t *update_fences, size_t num_update_fences
+  );
+
+  WMT::MetalDrawable encodeCommands(
+      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
+      DXMTPresentMetadata metadata,
       std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
       std::function<void(WMT::RenderCommandEncoder)> &&update_fences
   );

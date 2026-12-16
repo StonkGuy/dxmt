@@ -23,7 +23,7 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   layer_props_.device = device;
   layer_props_.opaque = true;
   layer_props_.display_sync_enabled = false;
-  layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
+  layer_props_.framebuffer_only = Config::getInstance().getOption<bool>("dxgi.framebufferOnly", true);
   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
 
   WMTTextureInfo texture_info;
@@ -166,6 +166,106 @@ Presenter::synchronizeLayerProperties() {
     metadata.edr_scale *= 0.8;
 
   return {metadata, ++frame_requested_, this};
+}
+
+WMT::MetalDrawable
+Presenter::encodeCommands(
+    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
+    DXMTPresentMetadata metadata,
+    const obj_handle_t *wait_fences, size_t num_wait_fences,
+    const obj_handle_t *update_fences, size_t num_update_fences
+) {
+  auto drawable = layer_.nextDrawable();
+
+  WMTRenderPassInfo info;
+  WMT::InitializeRenderPassInfo(info);
+  info.colors[0].load_action = WMTLoadActionDontCare;
+  info.colors[0].store_action = WMTStoreActionStore;
+  info.colors[0].texture = drawable.texture();
+  auto encoder = cmdbuf.renderCommandEncoder(info);
+
+  double width = layer_props_.drawable_width;
+  double height = layer_props_.drawable_height;
+
+  wmtcmd_render_nop head{};
+  head.type = WMTRenderCommandNop;
+  wmtcmd_base *tail = reinterpret_cast<wmtcmd_base *>(&head);
+  auto append_cmd = [&](auto &cmd) {
+    tail->next.set(&cmd);
+    tail = reinterpret_cast<wmtcmd_base *>(&cmd);
+  };
+
+  constexpr size_t kMaxInlineFences = 64;
+  std::vector<wmtcmd_render_fence_op> overflow_wait;
+  wmtcmd_render_fence_op inline_wait[kMaxInlineFences];
+  wmtcmd_render_fence_op *wait_cmds = inline_wait;
+  if (num_wait_fences > kMaxInlineFences) {
+    overflow_wait.resize(num_wait_fences);
+    wait_cmds = overflow_wait.data();
+  }
+  for (size_t i = 0; i < num_wait_fences; i++) {
+    wait_cmds[i] = {};
+    wait_cmds[i].type = WMTRenderCommandWaitForFence;
+    wait_cmds[i].fence = wait_fences[i];
+    wait_cmds[i].stages = WMTRenderStageFragment;
+    append_cmd(wait_cmds[i]);
+  }
+
+  wmtcmd_render_settexture tex0{};
+  tex0.type = WMTRenderCommandSetFragmentTexture;
+  tex0.texture = backbuffer;
+  tex0.index = 0;
+  append_cmd(tex0);
+  wmtcmd_render_settexture tex1{};
+  tex1.type = WMTRenderCommandSetFragmentTexture;
+  tex1.texture = gamma_lut_texture_;
+  tex1.index = 1;
+  append_cmd(tex1);
+  wmtcmd_render_setbytes bytes{};
+  bytes.type = WMTRenderCommandSetFragmentBytes;
+  bytes.bytes.set(&metadata);
+  bytes.length = sizeof(metadata);
+  bytes.index = 0;
+  append_cmd(bytes);
+  wmtcmd_render_setpso pso{};
+  pso.type = WMTRenderCommandSetPSO;
+  pso.pso = PresentIsUnscaled(backbuffer_width, backbuffer_height, width, height) ? present_blit_ : present_scale_;
+  append_cmd(pso);
+  wmtcmd_render_setviewport vp{};
+  vp.type = WMTRenderCommandSetViewport;
+  vp.viewport = {0, 0, width, height, 0, 1};
+  append_cmd(vp);
+  wmtcmd_render_draw draw{};
+  draw.type = WMTRenderCommandDraw;
+  draw.primitive_type = WMTPrimitiveTypeTriangle;
+  draw.vertex_start = 0;
+  draw.vertex_count = 3;
+  draw.base_instance = 0;
+  draw.instance_count = 1;
+  append_cmd(draw);
+
+  std::vector<wmtcmd_render_fence_op> overflow_update;
+  wmtcmd_render_fence_op inline_update[kMaxInlineFences];
+  wmtcmd_render_fence_op *update_cmds = inline_update;
+  if (num_update_fences > kMaxInlineFences) {
+    overflow_update.resize(num_update_fences);
+    update_cmds = overflow_update.data();
+  }
+  for (size_t i = 0; i < num_update_fences; i++) {
+    update_cmds[i] = {};
+    update_cmds[i].type = WMTRenderCommandUpdateFence;
+    update_cmds[i].fence = update_fences[i];
+    update_cmds[i].stages = WMTRenderStageFragment;
+    append_cmd(update_cmds[i]);
+  }
+
+  wmtcmd_render_nop end{};
+  end.type = WMTRenderCommandEndEncoding;
+  append_cmd(end);
+  tail->next.set(nullptr);
+  encoder.encodeCommands(&head);
+
+  return drawable;
 }
 
 WMT::MetalDrawable

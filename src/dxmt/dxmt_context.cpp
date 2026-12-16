@@ -1408,14 +1408,21 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       auto t0 = clock::now();
+      std::array<obj_handle_t, 64> wait_fences;
+      size_t num_wait_fences = 0;
+      data->fence_wait.forEach([&](auto id) {
+        if (num_wait_fences < wait_fences.size())
+          wait_fences[num_wait_fences++] = fence_pool_[id].handle;
+      });
+      std::array<obj_handle_t, 64> update_fences;
+      size_t num_update_fences = 0;
+      data->fence_update.forEach([&](auto id) {
+        if (num_update_fences < update_fences.size())
+          update_fences[num_update_fences++] = fence_pool_[id].handle;
+      });
       auto drawable = data->presenter->encodeCommands(
           cmdbuf, data->backbuffer, data->backbuffer_width, data->backbuffer_height, data->metadata,
-          [&](WMT::RenderCommandEncoder encoder) {
-            data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
-          },
-          [&](WMT::RenderCommandEncoder encoder) {
-            data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
-          }
+          wait_fences.data(), num_wait_fences, update_fences.data(), num_update_fences
       );
       auto t1 = clock::now();
       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);

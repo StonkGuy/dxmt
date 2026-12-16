@@ -117,11 +117,13 @@ public:
    */
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
   virtual bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
+  virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
 };
 
 class MTLCompiledComputePipeline : public ThreadpoolWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pComputePipeline) = 0;
+  virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
 };
 
 class MTLCompiledGeometryPipeline : public ThreadpoolWork {

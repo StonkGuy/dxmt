@@ -159,26 +159,40 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return arguments_info_buffer + reflection_.NumConstantBuffers;
     };
     virtual CompiledShader *get_shader(ShaderVariant variant, bool low_priority = false) {
+      CompiledShader *hit = nullptr;
       {
         std::shared_lock<dxmt::shared_mutex> shared_lock(variants_mutex_);
         if (auto it = variants.find(variant); it != variants.end()) {
-          return it->second.get();
+          hit = it->second.get();
         }
       }
-      std::unique_lock<dxmt::shared_mutex> lock(variants_mutex_);
-      auto c = variants.insert({variant, nullptr});
-      if (c.second) {
-        c.first->second = std::visit(
-            [=, this](auto var) {
-              return CreateVariantShader(cache->device, this, var);
-            },
-            variant);
-        if (low_priority)
-          cache->scheduler_.submit_low_priority(c.first->second.get());
-        else
-          cache->scheduler_.submit(c.first->second.get());
+      if (hit) {
+        if (!low_priority && !hit->GetIsDone())
+          cache->scheduler_.promote(hit);
+        return hit;
       }
-      return c.first->second.get();
+      bool promote_hit = false;
+      {
+        std::unique_lock<dxmt::shared_mutex> lock(variants_mutex_);
+        auto c = variants.insert({variant, nullptr});
+        if (c.second) {
+          c.first->second = std::visit(
+              [=, this](auto var) {
+                return CreateVariantShader(cache->device, this, var);
+              },
+              variant);
+          if (low_priority)
+            cache->scheduler_.submit_low_priority(c.first->second.get());
+          else
+            cache->scheduler_.submit(c.first->second.get());
+        } else if (!low_priority && !c.first->second->GetIsDone()) {
+          promote_hit = true;
+        }
+        hit = c.first->second.get();
+      }
+      if (promote_hit)
+        cache->scheduler_.promote(hit);
+      return hit;
     }
     virtual const Sha1Digest &sha1() { return sha1_; };
 
@@ -732,33 +746,44 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
     desc.GSStripTopology = false;
 
+    MTLCompiledGraphicsPipeline *hit = nullptr;
     {
       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
       if (auto iter = pipelines_.find(desc); iter != pipelines_.end()) {
-        *ppPipeline = iter->second.get();
-        return;
+        hit = iter->second.get();
       }
+    }
+    if (hit) {
+      if (!low_priority)
+        promotePipeline(hit);
+      *ppPipeline = hit;
+      return;
     }
 
     bool inserted = false;
+    bool promote_hit = false;
     {
       std::unique_lock<dxmt::shared_mutex> lock(mutex_);
       if (auto iter = pipelines_.find(desc); iter != pipelines_.end()) {
-        *ppPipeline = iter->second.get();
-        return;
-      }
-      auto res = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, low_priority, &archive_manager_)});
-      inserted = res.second;
-      if (!inserted) {
-        D3D11_ASSERT(0 && "duplicated graphics pipeline");
+        hit = iter->second.get();
+        promote_hit = !low_priority;
       } else {
-        if (low_priority)
-          scheduler_.submit_low_priority(res.first->second.get());
-        else
-          scheduler_.submit(res.first->second.get());
+        auto res = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, low_priority, &archive_manager_)});
+        inserted = res.second;
+        if (!inserted) {
+          D3D11_ASSERT(0 && "duplicated graphics pipeline");
+        } else {
+          if (low_priority)
+            scheduler_.submit_low_priority(res.first->second.get());
+          else
+            scheduler_.submit(res.first->second.get());
+        }
+        hit = res.first->second.get();
       }
-      *ppPipeline = res.first->second.get();
     }
+    if (promote_hit)
+      promotePipeline(hit);
+    *ppPipeline = hit;
     if (inserted && prewarm_enabled_) {
       PipelineRecipe recipe;
       if (buildRecipeFromDesc(&desc, recipe))
@@ -814,27 +839,53 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     *ppPipeline = iter->second.get();
   }
 
+  template <typename PipelineT>
+  void
+  promotePipeline(PipelineT *pipeline) {
+    if (!pipeline || pipeline->GetIsDone())
+      return;
+    std::vector<ThreadpoolWork *> deps;
+    pipeline->CollectDependencies(deps);
+    for (auto *dep : deps) {
+      if (dep && !dep->GetIsDone())
+        scheduler_.promote(dep);
+    }
+    scheduler_.promote(pipeline);
+  }
+
   void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
                                   MTLCompiledComputePipeline **ppPipeline) override {
+    MTLCompiledComputePipeline *hit = nullptr;
     {
       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cs_);
       if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
-        *ppPipeline = iter->second.get();
-        return;
+        hit = iter->second.get();
       }
     }
-    std::unique_lock<dxmt::shared_mutex> lock(mutex_cs_);
-    if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
-      *ppPipeline = iter->second.get();
+    if (hit) {
+      promotePipeline(hit);
+      *ppPipeline = hit;
       return;
     }
-    auto [iter, inserted] = pipelines_cs_.insert({pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader, false, &archive_manager_)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated compute pipeline");
-    } else {
-      scheduler_.submit(iter->second.get());
+    bool promote_hit = false;
+    {
+      std::unique_lock<dxmt::shared_mutex> lock(mutex_cs_);
+      if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
+        hit = iter->second.get();
+        promote_hit = true;
+      } else {
+        auto res = pipelines_cs_.insert({pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader, false, &archive_manager_)});
+        if (!res.second) {
+          D3D11_ASSERT(0 && "duplicated compute pipeline");
+        } else {
+          scheduler_.submit(res.first->second.get());
+        }
+        hit = res.first->second.get();
+      }
     }
-    *ppPipeline = iter->second.get();
+    if (promote_hit)
+      promotePipeline(hit);
+    *ppPipeline = hit;
   }
 
 public:

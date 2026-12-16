@@ -130,6 +130,13 @@ public:
     return this;
   }
 
+  void CollectDependencies(std::vector<ThreadpoolWork *> &out) final {
+    if (VertexShader)
+      out.push_back(VertexShader);
+    if (PixelShader)
+      out.push_back(PixelShader);
+  }
+
   bool GetIsDone() { return ready_; }
 
   void SetIsDone(bool state) {
@@ -217,6 +224,11 @@ public:
     TRACE("Compiled 1 PSO");
 
     return this;
+  }
+
+  void CollectDependencies(std::vector<ThreadpoolWork *> &out) final {
+    if (ComputeShader)
+      out.push_back(ComputeShader);
   }
 
   bool GetIsDone() { return ready_; }

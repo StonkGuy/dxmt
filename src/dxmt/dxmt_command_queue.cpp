@@ -315,6 +315,10 @@ void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {
   constexpr size_t block_size = decltype(reftracker_storage_allocator)::block_size;
   while (unlikely(!tracker.track(allocation))) {
     auto [temp_buffer, _] = reftracker_storage_allocator.allocate(seq, cpu_coherent.signaledValue(), block_size, 1);
+    if (unlikely(!temp_buffer.ptr)) {
+      ERR("CommandQueue::Retain: failed to allocate reftracker storage");
+      break;
+    }
     tracker.addStorage(temp_buffer.ptr, block_size);
   }
 };

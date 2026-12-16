@@ -209,6 +209,7 @@ private:
   ) {
     if (!enabled_ || length == 0 || length > max_entry_bytes_)
       return false;
+    uint64_t actual_length = 0;
     {
       std::lock_guard<Mutex> lock(mutex_);
       const uint64_t max_slack_length =
@@ -232,18 +233,19 @@ private:
       if (best_idx == 0)
         return false;
       auto &e = entries_[best_idx - 1];
+      actual_length = e.length;
       out_buf = std::move(e.buffer);
       out_gpu_addr = e.gpu_address;
       out_mapped = e.mapped_memory;
       out_residency = std::move(e.residency);
       if (out_actual_length)
-        *out_actual_length = e.length;
-      total_bytes_ -= static_cast<size_t>(e.length);
+        *out_actual_length = actual_length;
+      total_bytes_ -= static_cast<size_t>(actual_length);
       entries_.erase(entries_.begin() + (best_idx - 1));
     }
     /* outside the lock: a large fill must not block other threads' allocations */
     if (zero_fill)
-      std::memset(out_mapped, 0, static_cast<size_t>(length));
+      std::memset(out_mapped, 0, static_cast<size_t>(actual_length));
     return true;
   }
 

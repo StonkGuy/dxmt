@@ -835,13 +835,10 @@ public:
   template <typename T, bool ComputeCommandEncoder = false>
   T *
   getMappedArgumentBuffer(size_t offset) {
-    if constexpr (ComputeCommandEncoder)
-      return reinterpret_cast<T *>(
-          (char *)static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf_mapping + offset
-      );
-    return reinterpret_cast<T *>(
-        (char *)static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf_mapping + offset
-    );
+    void *base = ComputeCommandEncoder
+                     ? static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf_mapping
+                     : static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf_mapping;
+    return base ? reinterpret_cast<T *>(static_cast<char *>(base) + offset) : nullptr;
   }
 
   template <bool ComputeCommandEncoder = false>

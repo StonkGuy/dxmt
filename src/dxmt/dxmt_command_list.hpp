@@ -98,6 +98,8 @@ public:
   template <CommandWithContext<Context> Fn>
   unsigned
   emit(Fn &&cmd, void *buffer) {
+    if (!buffer)
+      return 0;
     using command_t = impl::LambdaCommand<Context, Fn>;
     auto cmd_h = new (buffer) command_t(std::forward<Fn>(cmd));
     list_end->next = cmd_h;

@@ -129,7 +129,7 @@ public:
      * no visibility-result samples. The completion-only chunk must still
      * advance seq_id_issued once that command buffer has completed.
      */
-    if (numResults == 0) {
+    if (numResults == 0 || !readbackBuffer) {
       seq_id_issued = seqId;
       return;
     }
@@ -346,10 +346,11 @@ public:
       }
   ~VisibilityResultReadback() {
     void *mapped = visibility_result_heap_info.memory.get_accessible_or_null();
+    const uint64_t effective_results = mapped ? num_results : 0;
     for (auto query : queries) {
-      query->issue(seq_id, static_cast<uint64_t *>(mapped), num_results);
+      query->issue(seq_id, static_cast<uint64_t *>(mapped), effective_results);
     }
-    if (pool_.ptr() && visibility_result_heap) {
+    if (pool_.ptr() && visibility_result_heap && mapped) {
       VisibilityBufferPool::Entry entry;
       entry.buffer = std::move(visibility_result_heap);
       entry.mapped_memory = mapped;
@@ -360,8 +361,10 @@ public:
     } else {
       visibility_result_heap = nullptr;
 #ifdef __i386__
-      if (placed_memory_)
+      if (placed_memory_) {
         wsi::aligned_free(placed_memory_);
+        placed_memory_ = nullptr;
+      }
 #endif
     }
   }

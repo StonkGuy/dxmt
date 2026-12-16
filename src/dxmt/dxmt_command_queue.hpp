@@ -45,7 +45,7 @@ namespace dxmt {
 
 template <typename T> class moveonly_list {
 public:
-  moveonly_list(T *storage, size_t size) : storage(storage), size_(size) {
+  moveonly_list(T *storage, size_t size) : storage(storage), size_(storage ? size : 0) {
     for (unsigned i = 0; i < size_; i++) {
       new (storage + i) T();
     }
@@ -330,6 +330,8 @@ public:
   AllocateCommandData(size_t size, size_t alignment) {
     auto [block, offset] =
         cpu_command_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
+    if (unlikely(!block.ptr))
+      return nullptr;
     return ptr_add(block.ptr, offset);
   }
 

@@ -704,7 +704,8 @@ public:
   STDMETHODCALLTYPE
   ClearUnorderedAccessViewUint(D3D11UnorderedAccessView *pUAV, const UINT Values[4]) {
     InvalidateCurrentPass(true);
-    SwitchToComputeEncoder();
+    if (!SwitchToComputeEncoder())
+      return;
     D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
     pUAV->GetDesc(&desc);
     if (desc.ViewDimension == D3D11_UAV_DIMENSION_BUFFER)
@@ -774,7 +775,8 @@ public:
   STDMETHODCALLTYPE
   ClearUnorderedAccessViewFloat(D3D11UnorderedAccessView *pUAV, const FLOAT Values[4])  {
     InvalidateCurrentPass(true);
-    SwitchToComputeEncoder();
+    if (!SwitchToComputeEncoder())
+      return;
     D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
     pUAV->GetDesc(&desc);
     if (desc.ViewDimension == D3D11_UAV_DIMENSION_BUFFER)
@@ -1239,9 +1241,10 @@ public:
         }
         if (CopyFlags & D3D11_COPY_NO_OVERWRITE) {
           auto [allocation, sub] = TryGetDynamicBufferAllocation(dynamic);
-          if (likely(allocation != nullptr))
+          if (likely(allocation != nullptr)) {
             allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
-          return;
+            return;
+          }
         }
       }
       if (auto staging = GetStagingResource(pDstResource, DstSubresource); unlikely(staging)) {
@@ -1572,6 +1575,8 @@ public:
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=](ArgumentEncodingContext &enc) {
       DXMT_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
+      if (unlikely(!draw_argument))
+        return;
       draw_argument->StartVertex = StartVertexLocation;
       draw_argument->VertexCount = VertexCountPerInstance;
       draw_argument->InstanceCount = InstanceCount;
@@ -1612,6 +1617,8 @@ public:
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=](ArgumentEncodingContext &enc) {
       DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
+      if (unlikely(!draw_argument))
+        return;
       draw_argument->BaseVertex = BaseVertexLocation;
       draw_argument->IndexCount = IndexCountPerInstance;
       draw_argument->StartIndex = StartIndexLocation;
@@ -1655,6 +1662,8 @@ public:
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
       DXMT_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
+      if (unlikely(!draw_argument))
+        return;
       draw_argument->StartVertex = StartVertexLocation;
       draw_argument->VertexCount = VertexCountPerInstance;
       draw_argument->InstanceCount = InstanceCount;
@@ -1689,6 +1698,8 @@ public:
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
       DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
+      if (unlikely(!draw_argument))
+        return;
       draw_argument->BaseVertex = BaseVertexLocation;
       draw_argument->IndexCount = IndexCountPerInstance;
       draw_argument->StartIndex = StartIndexLocation;
@@ -2030,10 +2041,11 @@ public:
   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (ShouldSkipInputLayoutUpdate(state_.InputAssembler.RawInputLayoutPointer, pInputLayout, optimize_state_updates_)) {
+    if (ShouldSkipInputLayoutUpdate(
+            static_cast<ID3D11InputLayout *>(state_.InputAssembler.InputLayout.ptr()), pInputLayout, optimize_state_updates_
+        )) {
       return;
     }
-    state_.InputAssembler.RawInputLayoutPointer = pInputLayout;
     Com<IMTLD3D11InputLayout> target;
     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
       target = std::move(expected);
@@ -3091,8 +3103,7 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     bool should_invalidate_pipeline = false;
-    if (!optimize_state_updates_ || state_.OutputMerger.RawBlendStatePointer != pBlendState) {
-      state_.OutputMerger.RawBlendStatePointer = pBlendState;
+    if (!optimize_state_updates_ || static_cast<ID3D11BlendState *>(state_.OutputMerger.BlendState) != pBlendState) {
       if (auto expected = com_cast<IMTLD3D11BlendState>(pBlendState)) {
         if (expected.ptr() != state_.OutputMerger.BlendState) {
           state_.OutputMerger.BlendState = expected.ptr();
@@ -3142,8 +3153,8 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     IMTLD3D11DepthStencilState *target = state_.OutputMerger.DepthStencilState;
-    if (!optimize_state_updates_ || state_.OutputMerger.RawDepthStencilStatePointer != pDepthStencilState) {
-      state_.OutputMerger.RawDepthStencilStatePointer = pDepthStencilState;
+    if (!optimize_state_updates_ ||
+        static_cast<ID3D11DepthStencilState *>(state_.OutputMerger.DepthStencilState) != pDepthStencilState) {
       target = nullptr;
       if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
         target = expected.ptr();
@@ -3189,10 +3200,10 @@ public:
   RSSetState(ID3D11RasterizerState *pRasterizerState) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (optimize_state_updates_ && state_.Rasterizer.RawRasterizerStatePointer == pRasterizerState) {
+    if (optimize_state_updates_ &&
+        static_cast<ID3D11RasterizerState *>(state_.Rasterizer.RasterizerState) == pRasterizerState) {
       return;
     }
-    state_.Rasterizer.RawRasterizerStatePointer = pRasterizerState;
     if (pRasterizerState) {
       if (auto expected = com_cast<IMTLD3D11RasterizerState>(pRasterizerState)) {
         if (state_.Rasterizer.RasterizerState == expected.ptr())
@@ -3547,7 +3558,8 @@ public:
 
     auto &ShaderStage = state_.ShaderStages[stage];
 
-    if (optimize_state_updates_ && ShaderStage.RawShaderPointer == pShader) {
+    if (optimize_state_updates_ &&
+        ((pShader == nullptr && !ShaderStage.Shader) || (pShader != nullptr && ShaderStage.RawShaderPointer == pShader))) {
       if (NumClassInstances)
         ERR("Class instances not supported");
       return;
@@ -3555,7 +3567,8 @@ public:
 
     if (pShader) {
       if (auto expected = com_cast<IMTLD3D11Shader>(pShader)) {
-        ShaderStage.RawShaderPointer = pShader;
+        auto canonical = com_cast<IShader>(expected.ptr());
+        ShaderStage.RawShaderPointer = (canonical.ptr() == pShader) ? pShader : nullptr;
         if (ShaderStage.Shader.ptr() == expected.ptr()) {
           return;
         }
@@ -4701,6 +4714,8 @@ public:
           PromotePixelFormatView(rtv->texturePtr());
       }
       auto rtvs = AllocateCommandData<RENDER_TARGET_STATE>(state_.OutputMerger.NumRTVs);
+      if (unlikely(state_.OutputMerger.NumRTVs && !rtvs.data()))
+        return false;
       for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
         auto &rtv = state_.OutputMerger.RTVs[i];
         if (rtv) {
@@ -4758,6 +4773,8 @@ public:
       }
 
       auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
+      if (unlikely(!allocated_encoder_argbuf_size.data()))
+        return false;
       allocated_encoder_argbuf_size[0] = 0;
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.data();
 
@@ -4839,12 +4856,12 @@ public:
   /**
   Switch to compute encoder and set all states (expect for pipeline state)
   */
-  void
+  bool
   SwitchToComputeEncoder() {
     if (cmdbuf_state == CommandBufferState::ComputePipelineReady)
-      return;
+      return true;
     if (cmdbuf_state == CommandBufferState::ComputeEncoderActive)
-      return;
+      return true;
     InvalidateCurrentPass();
 
     // set dirty state
@@ -4854,6 +4871,8 @@ public:
     state_.ComputeStageUAV.UAVs.set_dirty();
 
     auto allocated_encoder_argbuf_size = AllocateCommandData<uint64_t>(1);
+    if (unlikely(!allocated_encoder_argbuf_size.data()))
+      return false;
     allocated_encoder_argbuf_size[0] = 0;
     allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.data();
 
@@ -4863,6 +4882,7 @@ public:
     });
 
     cmdbuf_state = CommandBufferState::ComputeEncoderActive;
+    return true;
   }
 
   template <PipelineStage Type>
@@ -5191,17 +5211,19 @@ public:
     bool allow_scissor = current_rs->IsScissorEnabled();
     if (dirty_state.any(DirtyState::Viewport)) {
       auto viewports = AllocateCommandData<WMTViewport>(state_.Rasterizer.NumViewports);
-      for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
-        auto &d3dViewport = state_.Rasterizer.viewports[i];
-        viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
-                        d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
+      if (likely(viewports.data() || state_.Rasterizer.NumViewports == 0)) {
+        for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+          auto &d3dViewport = state_.Rasterizer.viewports[i];
+          viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
+                          d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
+        }
+        EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
+          cmd.type = WMTRenderCommandSetViewports;
+          cmd.viewports.set(viewports.data());
+          cmd.viewport_count = viewports.size();
+        });
       }
-      EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
-        cmd.type = WMTRenderCommandSetViewports;
-        cmd.viewports.set(viewports.data());
-        cmd.viewport_count = viewports.size();
-      });
     }
     if (dirty_state.any(DirtyState::Scissors)) {
       auto render_target_width = state_.OutputMerger.RenderTargetWidth == 0
@@ -5211,28 +5233,30 @@ public:
                                       ? (UINT)state_.Rasterizer.viewports[0].Height
                                       : state_.OutputMerger.RenderTargetHeight;
       auto scissors = AllocateCommandData<WMTScissorRect>(state_.Rasterizer.NumViewports);
-      for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
-        if (allow_scissor) {
-          if (i < state_.Rasterizer.NumScissorRects) {
-            auto &d3d_rect = state_.Rasterizer.scissor_rects[i];
-            LONG left = std::clamp(d3d_rect.left, (LONG)0, (LONG)render_target_width);
-            LONG top = std::clamp(d3d_rect.top, (LONG)0, (LONG)render_target_height);
-            LONG right = std::clamp(d3d_rect.right, left, (LONG)render_target_width);
-            LONG bottom = std::clamp(d3d_rect.bottom, top, (LONG)render_target_height);
-            scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
+      if (likely(scissors.data() || state_.Rasterizer.NumViewports == 0)) {
+        for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+          if (allow_scissor) {
+            if (i < state_.Rasterizer.NumScissorRects) {
+              auto &d3d_rect = state_.Rasterizer.scissor_rects[i];
+              LONG left = std::clamp(d3d_rect.left, (LONG)0, (LONG)render_target_width);
+              LONG top = std::clamp(d3d_rect.top, (LONG)0, (LONG)render_target_height);
+              LONG right = std::clamp(d3d_rect.right, left, (LONG)render_target_width);
+              LONG bottom = std::clamp(d3d_rect.bottom, top, (LONG)render_target_height);
+              scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
+            } else {
+              scissors[i] = {0, 0, 0, 0};
+            }
           } else {
-            scissors[i] = {0, 0, 0, 0};
+            scissors[i] = {0, 0, render_target_width, render_target_height};
           }
-        } else {
-          scissors[i] = {0, 0, render_target_width, render_target_height};
         }
+        EmitST([scissors = std::move(scissors)](ArgumentEncodingContext& enc) {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setscissorrects>();
+          cmd.type = WMTRenderCommandSetScissorRects;
+          cmd.scissor_rects.set(scissors.data());
+          cmd.rect_count = scissors.size();
+        });
       }
-      EmitST([scissors = std::move(scissors)](ArgumentEncodingContext& enc) {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setscissorrects>();
-        cmd.type = WMTRenderCommandSetScissorRects;
-        cmd.scissor_rects.set(scissors.data());
-        cmd.rect_count = scissors.size();
-      });
     }
     dirty_state.clrAll();
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady) {
@@ -5260,7 +5284,8 @@ public:
     if (cmdbuf_state == CommandBufferState::ComputePipelineReady)
       return true;
 
-    SwitchToComputeEncoder();
+    if (!SwitchToComputeEncoder())
+      return false;
 
     auto CS = GetManagedShader<PipelineStage::Compute>();
 
@@ -5930,6 +5955,8 @@ public:
   void *
   allocate_cpu_heap(size_t size, size_t alignment) {
     auto [block, offset] = cpu_command_allocator.allocate(1, 0, size, alignment);
+    if (unlikely(!block.ptr))
+      return nullptr;
     return ptr_add(block.ptr, offset);
   }
 

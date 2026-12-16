@@ -557,19 +557,32 @@ public:
     bool keep_warm = false;
     {
       std::unique_lock<dxmt::mutex> lock(mutex);
-      keep_warm = free_commandlist.size() < kMaxWarmCommandLists;
+      if (warm_commandlist.size() + warm_in_flight < kMaxWarmCommandLists) {
+        keep_warm = true;
+        ++warm_in_flight;
+      }
     }
     cl->Reset(keep_warm);
     std::unique_lock<dxmt::mutex> lock(mutex);
-    free_commandlist.push_back(cl);
+    if (keep_warm) {
+      --warm_in_flight;
+      warm_commandlist.push_back(cl);
+    } else {
+      cold_commandlist.push_back(cl);
+    }
   };
 
   void
   CreateCommandList(ID3D11CommandList **ppCommandList) override {
     std::unique_lock<dxmt::mutex> lock(mutex);
-    if (!free_commandlist.empty()) {
-      free_commandlist.back()->QueryInterface(IID_PPV_ARGS(ppCommandList));
-      free_commandlist.pop_back();
+    if (!warm_commandlist.empty()) {
+      warm_commandlist.back()->QueryInterface(IID_PPV_ARGS(ppCommandList));
+      warm_commandlist.pop_back();
+      return;
+    }
+    if (!cold_commandlist.empty()) {
+      cold_commandlist.back()->QueryInterface(IID_PPV_ARGS(ppCommandList));
+      cold_commandlist.pop_back();
       return;
     }
     auto instance = std::make_unique<MTLD3D11CommandList>(device, this, 0);
@@ -579,7 +592,9 @@ public:
   };
 
 private:
-  std::vector<MTLD3D11CommandList *> free_commandlist;
+  std::vector<MTLD3D11CommandList *> warm_commandlist;
+  std::vector<MTLD3D11CommandList *> cold_commandlist;
+  size_t warm_in_flight = 0;
   std::vector<std::unique_ptr<MTLD3D11CommandList>> instances;
   MTLD3D11Device *device;
   dxmt::mutex mutex;

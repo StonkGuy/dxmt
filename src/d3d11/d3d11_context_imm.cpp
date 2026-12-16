@@ -610,6 +610,8 @@ public:
     promote_flush = cmdlist->promote_flush;
 
     auto query_list = AllocateCommandData<Rc<VisibilityResultQuery>>(cmdlist->visibility_query_count);
+    if (unlikely(cmdlist->visibility_query_count && !query_list.data()))
+      return;
     for (const auto &[query, index] : cmdlist->issued_visibility_query) {
       query_list[index] = new VisibilityResultQuery();
       query->DoDeferredQuery(query_list[index].ptr());

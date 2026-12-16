@@ -9,13 +9,13 @@ class d3d11_device_mutex {
 public:
   void
   lock() {
-    if (likely(!protected_))
+    if (likely(!protected_.load(std::memory_order_acquire)))
       return;
     lock_slow();
   }
   void
   unlock() noexcept {
-    if (likely(!protected_))
+    if (likely(!protected_.load(std::memory_order_acquire) && owner_.load(std::memory_order_relaxed) == 0))
       return;
     unlock_slow();
   }
@@ -27,7 +27,7 @@ private:
   void lock_slow();
   void unlock_slow() noexcept;
 
-  bool protected_ = false;
+  std::atomic<bool> protected_{false};
   std::atomic_uint32_t owner_ = 0;
   uint32_t counter_ = 0;
 };

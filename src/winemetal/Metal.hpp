@@ -1172,6 +1172,9 @@ InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
   info.num_binary_archives_for_lookup = 0;
   info.fail_on_binary_archive_miss = false;
   info.support_indirect_command_buffers = false;
+  info.compile_flags = 0;
+  for (unsigned i = 0; i < 4; i++)
+    info.padding[i] = 0;
 }
 
 inline void
@@ -1221,6 +1224,9 @@ InitializeMeshRenderPipelineInfo(WMTMeshRenderPipelineInfo &info) {
   info.num_binary_archives_for_lookup = 0;
   info.fail_on_binary_archive_miss = false;
   info.support_indirect_command_buffers = false;
+  info.compile_flags = 0;
+  for (unsigned i = 0; i < 4; i++)
+    info.padding[i] = 0;
 }
 
 inline void

@@ -1034,8 +1034,9 @@ public:
 
   HRESULT
   CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                         MTLCompiledGraphicsPipeline **ppPipeline) override {
-    pipeline_cache_->GetGraphicsPipeline(pDesc, ppPipeline);
+                         MTLCompiledGraphicsPipeline **ppPipeline,
+                         bool low_priority = false) override {
+    pipeline_cache_->GetGraphicsPipeline(pDesc, ppPipeline, low_priority);
     return S_OK;
   };
 

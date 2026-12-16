@@ -21,6 +21,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
 #include "log/log.hpp"
+#include "dxmt_tasks.hpp"
 
 namespace dxmt {
 
@@ -134,6 +135,8 @@ public:
     }
 
     info.raster_sample_count = SampleCount;
+    if (IsLowPriorityCompileThread())
+      info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
 
     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 

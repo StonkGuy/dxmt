@@ -42,7 +42,9 @@
 #include "dxmt_texture.hpp"
 #include "util_flags.hpp"
 #include "util_math.hpp"
+#include "util_env.hpp"
 #include "util_win32_compat.h"
+#include <array>
 
 namespace dxmt {
 
@@ -5023,15 +5025,31 @@ public:
       return DrawCallStatus::Invalid;
     }
 
-    MTLCompiledGraphicsPipeline *pipeline;
+    MTLCompiledGraphicsPipeline *pipeline = nullptr;
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
 
-    device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+    const size_t cache_hash =
+        std::hash<MTL_GRAPHICS_PIPELINE_DESC>{}(pipelineDesc) ^
+        (reinterpret_cast<size_t>(pipelineDesc.BlendState) * 0x9e3779b97f4a7c15ull) ^
+        (reinterpret_cast<size_t>(pipelineDesc.SOLayout) * 0x517cc1b727220a95ull);
+    auto &local_entry = local_graphics_pso_cache_[cache_hash & (local_graphics_pso_cache_.size() - 1)];
+    if (likely(local_entry.valid && std::equal_to<MTL_GRAPHICS_PIPELINE_DESC>{}(local_entry.key, pipelineDesc))) {
+      pipeline = local_entry.pipeline;
+    } else {
+      device->CreateGraphicsPipeline(&pipelineDesc, &pipeline, async_pipelines_enabled_);
+      local_entry.key = pipelineDesc;
+      local_entry.pipeline = pipeline;
+      local_entry.valid = true;
+    }
+    EmitST([pso = std::move(pipeline), async = async_pipelines_enabled_](ArgumentEncodingContext& enc) {
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline); // may block
+      if (async) {
+        (void)pso->TryGetPipeline(&GraphicsPipeline);
+      } else {
+        pso->GetPipeline(&GraphicsPipeline); // may block
+      }
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
@@ -5388,8 +5406,15 @@ protected:
   D3D11UserDefinedAnnotation annotation_;
   MTLD3D11ContextExt<ContextInternalState> ext_;
   uint64_t max_object_threadgroups_;
+  struct LocalGraphicsPSOCacheEntry {
+    MTL_GRAPHICS_PIPELINE_DESC key{};
+    MTLCompiledGraphicsPipeline *pipeline = nullptr;
+    bool valid = false;
+  };
+  std::array<LocalGraphicsPSOCacheEntry, 64> local_graphics_pso_cache_{};
   bool optimize_state_updates_;
   bool skip_copy_on_clear_deferred_pfv_;
+  bool async_pipelines_enabled_ = false;
   std::array<uint64_t, 5> non_pixel_uav_dirty_mask_ = {};
 
 public:
@@ -5414,6 +5439,7 @@ public:
     max_object_threadgroups_ = m_parent->GetDXMTDevice().maxObjectThreadgroups();
     optimize_state_updates_ = Config::getInstance().getOption<bool>("d3d11.optimizeStateUpdates", true);
     skip_copy_on_clear_deferred_pfv_ = Config::getInstance().getOption<bool>("d3d11.skipCopyOnClearDeferredPFV", true);
+    async_pipelines_enabled_ = env::getEnvVar("DXMT_ASYNC_PIPELINES") == "1";
   }
 };
 

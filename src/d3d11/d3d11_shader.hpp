@@ -207,11 +207,45 @@ public:
   virtual bool GetShader(MTL_COMPILED_SHADER *pShaderData) = 0;
 };
 
+class Shader;
+
+class ScopedSM50Handle {
+public:
+  ScopedSM50Handle() = default;
+  ScopedSM50Handle(Shader *owner, sm50_shader_t handle) : owner_(owner), handle_(handle) {}
+  ScopedSM50Handle(const ScopedSM50Handle &) = delete;
+  ScopedSM50Handle &operator=(const ScopedSM50Handle &) = delete;
+  ScopedSM50Handle(ScopedSM50Handle &&other) noexcept : owner_(other.owner_), handle_(other.handle_) {
+    other.owner_ = nullptr;
+    other.handle_ = nullptr;
+  }
+  ScopedSM50Handle &operator=(ScopedSM50Handle &&other) noexcept {
+    if (this != &other) {
+      reset();
+      owner_ = other.owner_;
+      handle_ = other.handle_;
+      other.owner_ = nullptr;
+      other.handle_ = nullptr;
+    }
+    return *this;
+  }
+  ~ScopedSM50Handle() { reset(); }
+
+  void reset();
+  explicit operator bool() const noexcept { return handle_ != nullptr; }
+  sm50_shader_t get() const noexcept { return handle_; }
+
+private:
+  Shader *owner_ = nullptr;
+  sm50_shader_t handle_ = nullptr;
+};
+
 class Shader {
 public:
   virtual ~Shader() {};
   /* FIXME: exposed implementation detail */
-  virtual sm50_shader_t handle() = 0;
+  virtual ScopedSM50Handle acquire_sm50() = 0;
+  virtual void release_sm50() = 0;
   /* FIXME: exposed implementation detail */
   virtual MTL_SHADER_REFLECTION &reflection() = 0;
   virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() = 0;
@@ -223,6 +257,14 @@ public:
   virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &key) = 0;
   virtual void update_cached_variant(Sha1Digest &key, WMT::DispatchData data) = 0;
 };
+
+inline void ScopedSM50Handle::reset() {
+  if (owner_) {
+    owner_->release_sm50();
+    owner_ = nullptr;
+    handle_ = nullptr;
+  }
+}
 
 template <typename Variant>
 std::unique_ptr<CompiledShader>

@@ -610,6 +610,9 @@ WINEMETAL_API uint64_t NSString_lengthOfBytesUsingEncoding(obj_handle_t str, enu
 
 WINEMETAL_API obj_handle_t NSObject_description(obj_handle_t nserror);
 
+#define WMT_COMPILE_FLAG_LOW_PRIORITY (1u << 0)
+#define WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY (1u << 31)
+
 struct WMTComputePipelineInfo {
   obj_handle_t compute_function;
   struct WMTConstMemoryPointer binary_archives_for_lookup;
@@ -828,7 +831,8 @@ struct WMTRenderPipelineInfo {
   uint8_t num_binary_archives_for_lookup;
   bool fail_on_binary_archive_miss;
   bool support_indirect_command_buffers;
-  uint8_t padding[5];
+  uint8_t compile_flags;
+  uint8_t padding[4];
 };
 
 struct WMTMeshRenderPipelineInfo {
@@ -854,7 +858,8 @@ struct WMTMeshRenderPipelineInfo {
   uint8_t num_binary_archives_for_lookup;
   bool fail_on_binary_archive_miss;
   bool support_indirect_command_buffers;
-  uint8_t padding[5];
+  uint8_t compile_flags;
+  uint8_t padding[4];
 };
 
 WINEMETAL_API obj_handle_t

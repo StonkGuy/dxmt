@@ -4,6 +4,7 @@
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
 #include "log/log.hpp"
+#include "dxmt_tasks.hpp"
 #include <atomic>
 
 namespace dxmt {
@@ -56,6 +57,13 @@ public:
     *pPipeline = {state_};
   }
 
+  bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+    if (!ready_.load(std::memory_order_acquire))
+      return false;
+    *pPipeline = {state_};
+    return true;
+  }
+
   ThreadpoolWork *RunThreadpoolWork() {
 
     TRACE("Start compiling 1 PSO");
@@ -100,6 +108,8 @@ public:
     info.raster_sample_count = SampleCount;
     info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
+    if (IsLowPriorityCompileThread())
+      info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
 
     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
@@ -177,6 +187,8 @@ public:
     info.compute_function = cs.Function;
     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
     info.immutable_buffers = (1 << 29) | (1 << 30);
+    if (IsLowPriorityCompileThread())
+      info.immutable_buffers |= WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY;
 
     state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
 

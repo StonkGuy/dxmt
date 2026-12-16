@@ -9,7 +9,7 @@
 /* Codegen revisions of this fork on top of upstream's AIRCONV_VERSION (bump with each fork change to airconv's
    output). Only the shader cache version mixes it in, above upstream's range, so a cache written by this fork never
    shares a version with an upstream build: upstream keeps numbering AIRCONV_VERSION on its own. */
-#define AIRCONV_FORK_REVISION 2
+#define AIRCONV_FORK_REVISION 3
 #define AIRCONV_CACHE_VERSION (AIRCONV_VERSION | (AIRCONV_FORK_REVISION << 16))
 
 #ifdef __cplusplus
@@ -242,6 +242,7 @@ enum SM50_SHADER_METAL_VERSION {
 enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO = 1 << 0,
   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
+  SM50_SHADER_FLAG_LOW_PRIORITY = 1 << 30,
 };
 
 struct SM50_SHADER_COMMON_DATA {

@@ -101,6 +101,19 @@ public:
       cache_version_(cache_version),
       metal_version_(metal_version) {}
 
+  ~PipelineCatalog() {
+    if (writer_started_) {
+      {
+        std::lock_guard<dxmt::mutex> lock(mutex_);
+        stop_writer_ = true;
+      }
+      writer_cv_.notify_one();
+      if (writer_thread_.joinable())
+        writer_thread_.join();
+    }
+    flush();
+  }
+
   bool
   loadFromFile(const std::string &path) {
     std::lock_guard<dxmt::mutex> lock(mutex_);
@@ -148,8 +161,8 @@ public:
   // new recipes when a path is set.
   bool
   record(const PipelineRecipe &recipe) {
-    bool should_flush = false;
     bool added = false;
+    bool notify_writer = false;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
       if (recipes_.size() >= kMaxRecipes)
@@ -157,12 +170,18 @@ public:
       added = addRecipeLocked(recipe, /*from_disk=*/false);
       if (added) {
         ++dirty_count_;
-        if (!path_.empty() && dirty_count_ >= kFlushBatch)
-          should_flush = true;
+        if (!path_.empty() && dirty_count_ >= kFlushBatch) {
+          if (!writer_started_) {
+            writer_started_ = true;
+            writer_thread_ = dxmt::thread([this]() { writerLoop(); });
+          }
+          flush_requested_ = true;
+          notify_writer = true;
+        }
       }
     }
-    if (should_flush)
-      flush();
+    if (notify_writer)
+      writer_cv_.notify_one();
     return added;
   }
 
@@ -192,6 +211,7 @@ public:
 
   bool
   flush() {
+    std::lock_guard<dxmt::mutex> write_lock(write_mutex_);
     std::string path;
     std::vector<PipelineRecipe> snapshot;
     {
@@ -201,8 +221,47 @@ public:
       path = path_;
       snapshot = recipes_;
       dirty_count_ = 0;
+      flush_requested_ = false;
     }
+    return writeSnapshot(path, snapshot);
+  }
 
+  size_t
+  size() {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    return recipes_.size();
+  }
+
+private:
+  void
+  writerLoop() {
+    for (;;) {
+      std::string path;
+      std::vector<PipelineRecipe> snapshot;
+      {
+        std::unique_lock<dxmt::mutex> lock(mutex_);
+        writer_cv_.wait(lock, [this]() { return stop_writer_ || flush_requested_; });
+        if (stop_writer_ && dirty_count_ == 0)
+          break;
+        flush_requested_ = false;
+        if (!path_.empty() && dirty_count_ > 0) {
+          path = path_;
+          snapshot = recipes_;
+          dirty_count_ = 0;
+        }
+      }
+      if (!path.empty()) {
+        std::lock_guard<dxmt::mutex> write_lock(write_mutex_);
+        (void)writeSnapshot(path, snapshot);
+      }
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (stop_writer_ && dirty_count_ == 0)
+        break;
+    }
+  }
+
+  bool
+  writeSnapshot(const std::string &path, const std::vector<PipelineRecipe> &snapshot) {
     FileHeader hdr{};
     hdr.magic = kMagic;
     hdr.format_version = kFormatVersion;
@@ -239,13 +298,6 @@ public:
     return true;
   }
 
-  size_t
-  size() {
-    std::lock_guard<dxmt::mutex> lock(mutex_);
-    return recipes_.size();
-  }
-
-private:
   static uint64_t
   computeChecksum(const PipelineRecipe *data, size_t count) noexcept {
     const auto *p = reinterpret_cast<const uint8_t *>(data);
@@ -316,6 +368,12 @@ private:
   std::unordered_set<Sha1Digest> loaded_ps_;
   std::unordered_set<Sha1Digest> loaded_il_;
   uint32_t dirty_count_ = 0;
+  dxmt::mutex write_mutex_;
+  dxmt::condition_variable writer_cv_;
+  dxmt::thread writer_thread_;
+  bool flush_requested_ = false;
+  bool stop_writer_ = false;
+  bool writer_started_ = false;
 };
 
 } // namespace dxmt

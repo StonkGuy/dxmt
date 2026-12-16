@@ -9,6 +9,28 @@
 
 namespace dxmt {
 
+inline thread_local bool g_low_priority_compile_thread = false;
+
+inline bool
+IsLowPriorityCompileThread() noexcept {
+  return g_low_priority_compile_thread;
+}
+
+class ScopedLowPriorityCompile {
+public:
+  explicit ScopedLowPriorityCompile(bool low_priority) : prev_(g_low_priority_compile_thread) {
+    g_low_priority_compile_thread = low_priority;
+  }
+  ~ScopedLowPriorityCompile() {
+    g_low_priority_compile_thread = prev_;
+  }
+  ScopedLowPriorityCompile(const ScopedLowPriorityCompile &) = delete;
+  ScopedLowPriorityCompile &operator=(const ScopedLowPriorityCompile &) = delete;
+
+private:
+  bool prev_;
+};
+
 template <typename Task> struct task_trait {
   Task run_task(Task task);
   bool get_done(Task task);
@@ -17,12 +39,14 @@ template <typename Task> struct task_trait {
 
 template <typename Task> class task_scheduler {
 public:
+  static constexpr uint64_t kMaxPrewarmInFlight = 3;
+
   void submit(Task task);
   void submit_low_priority(Task task);
 
   /* thread_limit: most compile workers; 0 = twice the CPUs the process sees (upstream's choice) */
 
-  explicit task_scheduler(uint64_t thread_limit = 0);
+  explicit task_scheduler(uint64_t thread_limit = 0, uint64_t max_low_priority_inflight = kMaxPrewarmInFlight);
 
   uint64_t thread_count();
   ~task_scheduler();
@@ -45,18 +69,23 @@ private:
   std::queue<Task> low_priority_queue_;
 
   dxmt::mutex deps_mutex_;
-  std::unordered_multimap<Task, Task> task_continuation_;
+  std::unordered_multimap<Task, std::pair<Task, bool>> task_continuation_;
 
   std::vector<dxmt::thread> workers_;
 
   std::atomic_bool destroyed = false;
   std::atomic_uint64_t running = 0;
+  uint64_t low_priority_running_ = 0;
   uint64_t threads;
   uint64_t max_threads;
+  uint64_t max_low_priority_inflight_;
 };
 
-template <typename Task> task_scheduler<Task>::task_scheduler(uint64_t thread_limit) {
+template <typename Task>
+task_scheduler<Task>::task_scheduler(uint64_t thread_limit, uint64_t max_low_priority_inflight) {
   max_threads = thread_limit ? thread_limit : dxmt::thread::hardware_concurrency() * 2;
+  max_low_priority_inflight_ =
+      std::min<uint64_t>(max_low_priority_inflight ? max_low_priority_inflight : max_threads, max_threads);
   workers_.reserve(max_threads);
   threads = std::min<uint64_t>(2, max_threads);
 
@@ -93,18 +122,20 @@ template <typename Task>
 void
 task_scheduler<Task>::worker_func() {
   struct task_trait<Task> task_trait;
-  std::vector<Task> continuation_buffer;
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  std::vector<std::pair<Task, bool>> continuation_buffer;
+  int current_priority = THREAD_PRIORITY_NORMAL;
   while (!destroyed.load()) {
     Task task;
+    bool is_low_priority = false;
     {
       std::unique_lock<dxmt::mutex> lock(worker_mutex_);
 
-      if (task_queue_.empty() && task_continuation_queue_.empty() && low_priority_queue_.empty()) {
-        worker_cond_.wait(lock, [this]() {
-          return task_queue_.size() || task_continuation_queue_.size() ||
-                 low_priority_queue_.size() || destroyed.load();
-        });
+      auto has_work = [this]() {
+        return destroyed.load() || !task_continuation_queue_.empty() || !task_queue_.empty() ||
+               (!low_priority_queue_.empty() && low_priority_running_ < max_low_priority_inflight_);
+      };
+      if (!has_work()) {
+        worker_cond_.wait(lock, has_work);
       }
 
       if (destroyed.load())
@@ -116,43 +147,62 @@ task_scheduler<Task>::worker_func() {
       } else if (!task_queue_.empty()) {
         task = task_queue_.front();
         task_queue_.pop();
-      } else if (!low_priority_queue_.empty()) {
+      } else if (!low_priority_queue_.empty() && low_priority_running_ < max_low_priority_inflight_) {
         task = low_priority_queue_.front();
         low_priority_queue_.pop();
+        is_low_priority = true;
+        ++low_priority_running_;
       } else {
+        continue;
+      }
+    }
+    int desired_priority = is_low_priority ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_ABOVE_NORMAL;
+    if (desired_priority != current_priority) {
+      SetThreadPriority(GetCurrentThread(), desired_priority);
+      current_priority = desired_priority;
+    }
+    running.fetch_add(1, std::memory_order_relaxed);
+    {
+      ScopedLowPriorityCompile low_prio_scope(is_low_priority);
+      while (true) {
+        Task continuation = task_trait.run_task(task);
+        if (continuation == task) {
+          {
+            std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+            auto range = task_continuation_.equal_range(continuation);
+            for (auto itr = range.first; itr != range.second; ++itr) {
+              continuation_buffer.push_back(itr->second);
+            }
+            task_continuation_.erase(range.first, range.second);
+            task_trait.set_done(continuation);
+          }
+          if (!continuation_buffer.empty()) {
+            std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+            for (auto &[cont_task, cont_low_prio] : continuation_buffer) {
+              if (cont_low_prio)
+                low_priority_queue_.push(cont_task);
+              else
+                task_continuation_queue_.push(cont_task);
+            }
+          }
+          worker_cond_.notify_all();
+          continuation_buffer.clear();
+        } else {
+          std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+          // spurious dependency
+          if (task_trait.get_done(continuation)) {
+            continue;
+          }
+          task_continuation_.insert({continuation, {task, is_low_priority}});
+        }
         break;
       }
     }
-    running.fetch_add(1, std::memory_order_relaxed);
-    while (true) {
-      Task continuation = task_trait.run_task(task);
-      if (continuation == task) {
-        {
-          std::unique_lock<dxmt::mutex> lock(deps_mutex_);
-          auto range = task_continuation_.equal_range(continuation);
-          for (auto itr = range.first; itr != range.second; ++itr) {
-            continuation_buffer.push_back(itr->second);
-          }
-          task_continuation_.erase(range.first, range.second);
-          task_trait.set_done(continuation);
-        }
-        {
-          std::unique_lock<dxmt::mutex> lock(worker_mutex_);
-          for (auto &task : continuation_buffer) {
-            task_continuation_queue_.push(task);
-          }
-        }
-        worker_cond_.notify_all();
-        continuation_buffer.clear();
-      } else {
-        std::unique_lock<dxmt::mutex> lock(deps_mutex_);
-        // spurious dependency
-        if (task_trait.get_done(continuation)) {
-          continue;
-        }
-        task_continuation_.insert({continuation, task});
-      }
-      break;
+    if (is_low_priority) {
+      std::lock_guard<dxmt::mutex> lock(worker_mutex_);
+      --low_priority_running_;
+      if (!low_priority_queue_.empty())
+        worker_cond_.notify_one();
     }
     running.fetch_sub(1, std::memory_order_relaxed);
   }
@@ -182,7 +232,7 @@ task_scheduler<Task>::submit_low_priority(Task task) {
     return;
   low_priority_queue_.push(task);
 
-  if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
+  if (running.load(std::memory_order_relaxed) == threads && threads < std::min(max_threads, max_low_priority_inflight_)) {
     workers_.emplace_back([this]() { worker_func(); });
     threads++;
   }

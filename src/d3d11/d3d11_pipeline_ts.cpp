@@ -23,6 +23,7 @@
 #include "d3d11_pipeline.hpp"
 #include "d3d11_shader.hpp"
 #include "log/log.hpp"
+#include "dxmt_tasks.hpp"
 #include "thread.hpp"
 
 namespace dxmt {
@@ -174,6 +175,8 @@ public:
     // total threads is 32
     // FIXME: might be different on AMD GPU, if it's ever supported
     info.object_tgsize_is_multiple_of_sgwidth = true;
+    if (IsLowPriorityCompileThread())
+      info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
 
     {
       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);

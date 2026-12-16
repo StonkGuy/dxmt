@@ -73,7 +73,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
+    dxmt::mutex sm50_mutex_;
     sm50_shader_t shader = nullptr;
+    uint32_t sm50_refcount_ = 0;
+    std::vector<uint8_t> bytecode_;
     Sha1Digest sha1_;
     MTL_SHADER_REFLECTION reflection_;
     MTL_SM50_SHADER_ARGUMENT *arguments_info_buffer;
@@ -81,35 +84,73 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
 
   public:
-    CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transferred,
-                     const Sha1Digest &hash, MTL_SHADER_REFLECTION &reflection)
-        : cache(cache), shader(shader_transferred), sha1_(hash),
-          reflection_(reflection) {
+    CachedSM50Shader(
+        PipelineCache *cache, sm50_shader_t shader_transferred, const void *pBytecode, uint32_t BytecodeLength,
+        const Sha1Digest &hash, MTL_SHADER_REFLECTION &reflection
+    ) :
+        cache(cache),
+        bytecode_(
+            static_cast<const uint8_t *>(pBytecode), static_cast<const uint8_t *>(pBytecode) + BytecodeLength
+        ),
+        sha1_(hash),
+        reflection_(reflection) {
       if (reflection_.NumConstantBuffers + reflection_.NumArguments) {
-        arguments_info_buffer = (MTL_SM50_SHADER_ARGUMENT *)malloc(
-            sizeof(MTL_SM50_SHADER_ARGUMENT) *
-            (reflection_.NumConstantBuffers + reflection_.NumArguments));
-        SM50GetArgumentsInfo(shader, arguments_info_buffer,
-                             arguments_info_buffer +
-                                 reflection_.NumConstantBuffers);
+        arguments_info_buffer = (MTL_SM50_SHADER_ARGUMENT *)calloc(
+            reflection_.NumConstantBuffers + reflection_.NumArguments, sizeof(MTL_SM50_SHADER_ARGUMENT)
+        );
+        SM50GetArgumentsInfo(
+            shader_transferred, arguments_info_buffer, arguments_info_buffer + reflection_.NumConstantBuffers
+        );
       } else {
         arguments_info_buffer = nullptr;
       }
+      if (shader_transferred)
+        SM50Destroy(shader_transferred);
     }
 
     ~CachedSM50Shader() {
       if (shader) {
         SM50Destroy(shader);
-        if (arguments_info_buffer)
-          free(arguments_info_buffer);
         shader = nullptr;
+      }
+      if (arguments_info_buffer) {
+        free(arguments_info_buffer);
+        arguments_info_buffer = nullptr;
       }
     };
 
     CachedSM50Shader(CachedSM50Shader &&moved) = delete;
     CachedSM50Shader(const CachedSM50Shader &copy) = delete;
 
-    virtual sm50_shader_t handle() { return shader; };
+    virtual ScopedSM50Handle
+    acquire_sm50() override {
+      std::lock_guard<dxmt::mutex> lock(sm50_mutex_);
+      if (!shader) {
+        sm50_error_t err = nullptr;
+        MTL_SHADER_REFLECTION dummy_refl{};
+        if (SM50Initialize(bytecode_.data(), bytecode_.size(), &shader, &dummy_refl, &err)) {
+          ERR("Failed to re-initialize shader: ", SM50GetErrorMessageString(err));
+          SM50FreeError(err);
+          return {};
+        }
+      }
+      ++sm50_refcount_;
+      return ScopedSM50Handle(this, shader);
+    }
+
+    virtual void
+    release_sm50() override {
+      sm50_shader_t to_destroy = nullptr;
+      {
+        std::lock_guard<dxmt::mutex> lock(sm50_mutex_);
+        if (sm50_refcount_ == 0 || --sm50_refcount_ > 0)
+          return;
+        to_destroy = shader;
+        shader = nullptr;
+      }
+      if (to_destroy)
+        SM50Destroy(to_destroy);
+    }
     virtual MTL_SHADER_REFLECTION &reflection() { return reflection_; }
     virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() {
       return arguments_info_buffer;
@@ -136,15 +177,12 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     virtual const Sha1Digest &sha1() { return sha1_; };
 
 #ifdef DXMT_DEBUG
-    void *bytecode;
-    size_t bytecode_length;
-
     virtual void dump() {
       std::fstream dump_out;
       dump_out.open("shader_dump_" + sha1_.string() + ".cso",
                     std::ios::out | std::ios::binary);
       if (dump_out) {
-        dump_out.write((char *)bytecode, bytecode_length);
+        dump_out.write(reinterpret_cast<const char *>(bytecode_.data()), bytecode_.size());
       }
       dump_out.close();
       WARN("shader dumped to ./shader_dump_" + sha1_.string() + ".cso");
@@ -236,7 +274,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       std::shared_lock<std::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
+        return result->second.get();
       }
     }
     sm50_error_t err;
@@ -247,18 +285,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       SM50FreeError(err);
       return nullptr;
     }
-    auto shader = std::make_unique<CachedSM50Shader>(this, sm50, sha1, reflection);
+    auto shader = std::make_unique<CachedSM50Shader>(this, sm50, pBytecode, BytecodeLength, sha1, reflection);
     {
       std::unique_lock<std::shared_mutex> lock(mutex_shares);
       auto result = shaders_.find(sha1);
       if (result != shaders_.end()) {
-        return shaders_.at(sha1).get();
+        return result->second.get();
       }
-#ifdef DXMT_DEBUG
-      shader->bytecode = malloc(BytecodeLength);
-      shader->bytecode_length = BytecodeLength;
-      memcpy(shader->bytecode, pBytecode, BytecodeLength);
-#endif
       return shaders_.emplace(sha1, std::move(shader)).first->second.get();
     }
   }
@@ -559,7 +592,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   }
 
   void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                           MTLCompiledGraphicsPipeline **ppPipeline) override {
+                           MTLCompiledGraphicsPipeline **ppPipeline,
+                           bool low_priority = false) override {
     bool inserted = false;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
@@ -567,12 +601,15 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
         *ppPipeline = iter->second.get();
         return;
       }
-      auto res = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc)});
+      auto res = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc, low_priority)});
       inserted = res.second;
       if (!inserted) {
         D3D11_ASSERT(0 && "duplicated graphics pipeline");
       } else {
-        scheduler_.submit(res.first->second.get());
+        if (low_priority)
+          scheduler_.submit_low_priority(res.first->second.get());
+        else
+          scheduler_.submit(res.first->second.get());
       }
       *ppPipeline = res.first->second.get();
     }

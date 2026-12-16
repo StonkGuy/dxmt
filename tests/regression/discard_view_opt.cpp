@@ -146,4 +146,26 @@ int main() {
     assert(r0.depth.store_action == WMTStoreActionStore);
     assert(r0.stencil.store_action == WMTStoreActionDontCare);
   }
+
+  // 7. GenericAccessTracker::discardedPlanes() and OptimizeClearToDiscard.
+  {
+    dxmt::GenericAccessTracker tracker{};
+    tracker.markDiscarded(1);
+    assert(tracker.discardedPlanes() == 1);
+    tracker.markDiscarded(2);
+    assert(tracker.discardedPlanes() == 3);
+
+    FakeClear clr_color{&c0_slice0, 0, 1};
+    FakeDiscard d_color{&c0_full, 1, true};
+    assert(dxmt::OptimizeClearToDiscard(&clr_color, &d_color));
+    assert(clr_color.attachment == nullptr);
+
+    FakeClear clr_ds{&d0, 3, 1};
+    FakeDiscard d_depth{&d0, 1, false};
+    assert(!dxmt::OptimizeClearToDiscard(&clr_ds, &d_depth));
+    assert(clr_ds.clear_dsv == 2 && clr_ds.attachment != nullptr);
+    FakeDiscard d_stencil{&d0, 2, false};
+    assert(dxmt::OptimizeClearToDiscard(&clr_ds, &d_stencil));
+    assert(clr_ds.clear_dsv == 0 && clr_ds.attachment == nullptr);
+  }
 }

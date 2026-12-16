@@ -20,6 +20,16 @@ main() {
   std::remove(path.c_str());
   std::remove(tmp_path.c_str());
 
+  // Reject recipes with invalid num_color_attachments > 8.
+  {
+    dxmt::PipelineCatalog bad_cat(/*cache_version=*/3, /*metal_version=*/320);
+    dxmt::PipelineRecipe bad{};
+    bad.num_color_attachments = 9;
+    bad.sample_count = 1;
+    assert(!bad_cat.record(bad));
+    assert(bad_cat.size() == 0);
+  }
+
   const uint32_t total = dxmt::PipelineCatalog::kFlushBatch * 2 + 5;
   {
     dxmt::PipelineCatalog catalog(/*cache_version=*/3, /*metal_version=*/320);
@@ -59,6 +69,26 @@ main() {
     auto ready = reloaded.onInputLayoutLoaded(il0);
     assert(ready.size() == 1);
     assert(ready[0].vs_sha1 == vs0 && ready[0].ps_sha1 == ps0 && ready[0].il_sha1 == il0);
+  }
+
+  // Concurrent flush and record monotonicity.
+  {
+    std::remove(path.c_str());
+    dxmt::PipelineCatalog conc(/*cache_version=*/3, /*metal_version=*/320);
+    conc.setPath(path);
+    for (uint32_t i = 0; i < 40; ++i) {
+      dxmt::PipelineRecipe r{};
+      r.vs_sha1 = make_digest(5000 + i);
+      r.num_color_attachments = 1;
+      r.sample_count = 1;
+      conc.record(r);
+      if ((i % 7) == 0)
+        conc.flush();
+    }
+    conc.flush();
+    dxmt::PipelineCatalog check(/*cache_version=*/3, /*metal_version=*/320);
+    assert(check.loadFromFile(path));
+    assert(check.size() == 40);
   }
 
   std::remove(path.c_str());

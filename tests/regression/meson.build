@@ -96,6 +96,10 @@ test('sm50-ir-reclaim', executable('sm50-ir-reclaim',
 test('pipeline-catalog-async', executable('pipeline-catalog-async',
      'pipeline_catalog_async.cpp',
      include_directories: inc, dependencies: threads), timeout: 30)
+test('w6b-bone-fixes', executable('w6b-bone-fixes',
+     'w6b_bone_fixes.cpp',
+     include_directories: [inc, include_directories('../../include')],
+     dependencies: threads), timeout: 30)
 if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',

@@ -25,6 +25,7 @@ struct PromoTask {
 
 template <> struct dxmt::task_trait<PromoTask *> {
   PromoTask *run_task(PromoTask *t) {
+    t->started.set_value();
     if (t->seq)
       t->order = t->seq->fetch_add(1, std::memory_order_relaxed);
     if (t->gate.valid())
@@ -80,12 +81,12 @@ int main() {
   // 1. BufferPool slack-bucket reuse (<= 1.25x), out_actual_length, and detachResidencySet.
   {
     dxmt::BufferPool<PoolFakeBuf, std::mutex, NullResidencyTracker> pool(true, 8, 1 << 20, 1 << 20);
-    std::vector<uint8_t> mem(2560, 0xaa);
+    std::vector<uint8_t> mem(4096, 0xaa);
     NullResidencyTracker tracker_a, tracker_b;
     pool.release(1, 2560, 0, PoolFakeBuf(1), 0x1000, mem.data(), dxmt::Rc<NullResidencyTracker>(&tracker_a), {}, 2560);
     pool.release(1, 4096, 0, PoolFakeBuf(2), 0x2000, mem.data(), dxmt::Rc<NullResidencyTracker>(&tracker_b), {}, 4096);
 
-    // 2048 + 2048/4 = 2560 matches buf 1 via slack bucket and reports actual_length = 2560.
+    // 2048 + 2048/4 = 2560 matches buf 1 via slack bucket and zero-fills full actual_length = 2560.
     PoolFakeBuf out_buf;
     uint64_t gpu = 0, actual = 0, res_bytes = 0;
     void *mapped = nullptr;
@@ -93,7 +94,7 @@ int main() {
     WMT::Allocation out_alloc{};
     assert(pool.acquire(1, 2048, 0, out_buf, gpu, mapped, out_set, out_alloc, &res_bytes, true, &actual));
     assert(out_buf.id == 1 && actual == 2560 && res_bytes == 2560);
-    assert(mem[0] == 0 && mem[2047] == 0);
+    assert(mem[0] == 0 && mem[2047] == 0 && mem[2048] == 0 && mem[2559] == 0 && mem[2560] == 0xaa);
     out_set = nullptr;
 
     // detaching tracker_b removes residency from buf 2 while keeping buf 2 in the pool for reuse.
@@ -143,8 +144,7 @@ int main() {
     PromoTask promoted_low_2{{}, {}, false, -1, &seq};
 
     sched.submit_low_priority(&blocker);
-    // Give blocker a moment to occupy the single low-priority slot.
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    assert(blocker.started.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     sched.submit_low_priority(&queued_low_1);
     sched.submit_low_priority(&promoted_low_2);
     sched.promote(&promoted_low_2);

@@ -73,6 +73,38 @@ ImmediateContextBase::UseCopySource(Rc<StagingResource> &staging) {
 }
 
 template <>
+void
+ImmediateContextBase::DiscardDynamicBuffer(Rc<DynamicBuffer> &dynamic, ID3D11Resource *pResource, UINT bind_flag) {
+  MarkResourceDirtyOnDiscard(
+      state_, GetResourceCommon(pResource),
+      (bind_flag & D3D11_BIND_VERTEX_BUFFER) != 0,
+      (bind_flag & D3D11_BIND_CONSTANT_BUFFER) != 0,
+      (bind_flag & D3D11_BIND_SHADER_RESOURCE) != 0,
+      optimize_state_updates_
+  );
+  if (auto next_sub = dynamic->nextSuballocation()) {
+    EmitST([allocation = dynamic->immediateName(), next_sub](ArgumentEncodingContext &enc) mutable {
+      allocation->useSuballocation(next_sub);
+    });
+  } else {
+    auto current_seq_id = ctx_state.cmd_queue.CurrentSeqId();
+    auto coherent_seq_id = ctx_state.cmd_queue.CoherentSeqId();
+    dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), 0, false);
+    EmitST([allocation = dynamic->immediateName(),
+            buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
+      allocation->useSuballocation(0);
+      auto _ = buffer->rename(forward_rc(allocation));
+    });
+  }
+}
+
+template <>
+std::pair<BufferAllocation *, uint32_t>
+ImmediateContextBase::TryGetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
+  return {dynamic->immediateName().ptr(), dynamic->immediateSuballocation()};
+}
+
+template <>
 std::pair<BufferAllocation *, uint32_t>
 ImmediateContextBase::GetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
   return {dynamic->immediateName().ptr(), dynamic->immediateSuballocation()};

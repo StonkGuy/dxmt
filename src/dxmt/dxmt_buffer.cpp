@@ -61,7 +61,9 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
   constexpr uint64_t kMaxSuballocSlabBytes = 1024 * 1024;
   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= kMaxSuballocBufferBytes) {
     suballocation_size_ = align(info_.length, 16);
-    uint64_t slab_bytes = std::max<uint64_t>(DXMT_PAGE_SIZE, align(suballocation_size_ * 4, DXMT_PAGE_SIZE));
+    const uint64_t min_slab =
+        flags_.test(BufferAllocationFlag::SuballocLargeSlab) ? (64ull * 1024) : (16ull * 1024);
+    uint64_t slab_bytes = std::max<uint64_t>(min_slab, align(suballocation_size_ * 4, DXMT_PAGE_SIZE));
     slab_bytes = std::min<uint64_t>(slab_bytes, kMaxSuballocSlabBytes);
     suballocation_count_ = slab_bytes / suballocation_size_;
     info_.length = slab_bytes;

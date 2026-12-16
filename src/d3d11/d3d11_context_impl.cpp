@@ -1210,9 +1210,10 @@ public:
     if (!pDstResource)
       return;
 
-    BlitObject Dst(device, pDstResource);
+    D3D11_RESOURCE_DIMENSION dim;
+    pDstResource->GetType(&dim);
 
-    if (Dst.Dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+    if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
       D3D11_BUFFER_DESC desc;
       ((ID3D11Buffer *)pDstResource)->GetDesc(&desc);
       uint32_t copy_offset = 0;
@@ -1224,22 +1225,22 @@ public:
         copy_offset = pDstBox->left;
         copy_len = pDstBox->right - copy_offset;
       }
+      if (unlikely(!pSrcData))
+        return;
       UINT buffer_len = 0;
-      UINT unused_bind_flag = 0;
-      if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &unused_bind_flag)) {
-        D3D11_MAPPED_SUBRESOURCE mapped;
+      UINT bind_flag = 0;
+      if (auto dynamic = GetDynamicBuffer(pDstResource, &buffer_len, &bind_flag)) {
         if ((CopyFlags & D3D11_COPY_DISCARD) || (copy_len == buffer_len && copy_offset == 0)) {
-          Map(pDstResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-          auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
-          allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
-          Unmap(pDstResource, 0);
+          DiscardDynamicBuffer(dynamic, pDstResource, bind_flag);
+          auto [allocation, sub] = TryGetDynamicBufferAllocation(dynamic);
+          if (likely(allocation != nullptr))
+            allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
           return;
         }
         if (CopyFlags & D3D11_COPY_NO_OVERWRITE) {
-          Map(pDstResource, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped);
-          auto [allocation, sub] = GetDynamicBufferAllocation(dynamic);
-          allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
-          Unmap(pDstResource, 0);
+          auto [allocation, sub] = TryGetDynamicBufferAllocation(dynamic);
+          if (likely(allocation != nullptr))
+            allocation->updateContents(copy_offset, pSrcData, copy_len, sub);
           return;
         }
       }
@@ -1287,6 +1288,7 @@ public:
       return;
     }
 
+    BlitObject Dst(device, pDstResource);
     UpdateTexture(TextureUpdateCommand(Dst, DstSubresource, pDstBox), pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
   }
 
@@ -2018,6 +2020,10 @@ public:
   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    if (ShouldSkipInputLayoutUpdate(state_.InputAssembler.RawInputLayoutPointer, pInputLayout, optimize_state_updates_)) {
+      return;
+    }
+    state_.InputAssembler.RawInputLayoutPointer = pInputLayout;
     Com<IMTLD3D11InputLayout> target;
     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
       target = std::move(expected);
@@ -3074,19 +3080,22 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     bool should_invalidate_pipeline = false;
-    if (auto expected = com_cast<IMTLD3D11BlendState>(pBlendState)) {
-      if (expected.ptr() != state_.OutputMerger.BlendState) {
-        state_.OutputMerger.BlendState = expected.ptr();
-        should_invalidate_pipeline = true;
-      }
-    } else {
-      if (state_.OutputMerger.BlendState) {
-        state_.OutputMerger.BlendState = nullptr;
-        should_invalidate_pipeline = true;
+    if (!optimize_state_updates_ || state_.OutputMerger.RawBlendStatePointer != pBlendState) {
+      state_.OutputMerger.RawBlendStatePointer = pBlendState;
+      if (auto expected = com_cast<IMTLD3D11BlendState>(pBlendState)) {
+        if (expected.ptr() != state_.OutputMerger.BlendState) {
+          state_.OutputMerger.BlendState = expected.ptr();
+          should_invalidate_pipeline = true;
+        }
+      } else {
+        if (state_.OutputMerger.BlendState) {
+          state_.OutputMerger.BlendState = nullptr;
+          should_invalidate_pipeline = true;
+        }
       }
     }
     if (UpdateBlendFactor(state_.OutputMerger.BlendFactor, BlendFactor, optimize_state_updates_)) {
-      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
+      dirty_state.set(DirtyState::BlendFactor);
     }
     if (state_.OutputMerger.SampleMask != SampleMask) {
       state_.OutputMerger.SampleMask = SampleMask;
@@ -3121,9 +3130,13 @@ public:
   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    IMTLD3D11DepthStencilState *target = nullptr;
-    if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
-      target = expected.ptr();
+    IMTLD3D11DepthStencilState *target = state_.OutputMerger.DepthStencilState;
+    if (!optimize_state_updates_ || state_.OutputMerger.RawDepthStencilStatePointer != pDepthStencilState) {
+      state_.OutputMerger.RawDepthStencilStatePointer = pDepthStencilState;
+      target = nullptr;
+      if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
+        target = expected.ptr();
+      }
     }
     switch (UpdateDepthStencilState(
         state_.OutputMerger.DepthStencilState, state_.OutputMerger.StencilRef, target, StencilRef,
@@ -3134,7 +3147,7 @@ public:
       dirty_state.set(DirtyState::DepthStencilState);
       break;
     case DepthStencilDirtyAction::StencilRefOnly:
-      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
+      dirty_state.set(DirtyState::StencilRef);
       break;
     }
   }
@@ -3165,6 +3178,10 @@ public:
   RSSetState(ID3D11RasterizerState *pRasterizerState) override {
     std::lock_guard<mutex_t> lock(mutex);
 
+    if (optimize_state_updates_ && state_.Rasterizer.RawRasterizerStatePointer == pRasterizerState) {
+      return;
+    }
+    state_.Rasterizer.RawRasterizerStatePointer = pRasterizerState;
     if (pRasterizerState) {
       if (auto expected = com_cast<IMTLD3D11RasterizerState>(pRasterizerState)) {
         if (state_.Rasterizer.RasterizerState == expected.ptr())
@@ -3381,6 +3398,8 @@ public:
   void UseCopyDestination(Rc<StagingResource> &);
   void UseCopySource(Rc<StagingResource> &);
 
+  void DiscardDynamicBuffer(Rc<DynamicBuffer> &dynamic, ID3D11Resource *pResource, UINT bind_flag);
+  std::pair<BufferAllocation *, uint32_t> TryGetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic);
   std::pair<BufferAllocation *, uint32_t>
   GetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic);
 
@@ -3517,8 +3536,15 @@ public:
 
     auto &ShaderStage = state_.ShaderStages[stage];
 
+    if (optimize_state_updates_ && ShaderStage.RawShaderPointer == pShader) {
+      if (NumClassInstances)
+        ERR("Class instances not supported");
+      return;
+    }
+
     if (pShader) {
       if (auto expected = com_cast<IMTLD3D11Shader>(pShader)) {
+        ShaderStage.RawShaderPointer = pShader;
         if (ShaderStage.Shader.ptr() == expected.ptr()) {
           return;
         }
@@ -3541,6 +3567,7 @@ public:
         D3D11_ASSERT(0 && "unexpected shader object");
       }
     } else {
+      ShaderStage.RawShaderPointer = nullptr;
       ShaderStage.Shader = nullptr;
     }
 
@@ -4640,7 +4667,7 @@ public:
     state_.OutputMerger.UAVs.set_dirty();
     non_pixel_uav_dirty_mask_.fill(~0ull);
     dirty_state.set(
-        DirtyState::BlendFactorAndStencilRef, DirtyState::RasterizerState, DirtyState::DepthStencilState,
+        DirtyState::BlendFactor, DirtyState::RasterizerState, DirtyState::DepthStencilState,
         DirtyState::Viewport, DirtyState::Scissors
     );
 
@@ -5126,16 +5153,21 @@ public:
         state->SetupRasterizerState(cmd);
       });
     }
-    if (dirty_state.any(DirtyState::BlendFactorAndStencilRef)) {
+    if (dirty_state.any(DirtyState::BlendFactor)) {
       EmitST([r = state_.OutputMerger.BlendFactor[0], g = state_.OutputMerger.BlendFactor[1],
-            b = state_.OutputMerger.BlendFactor[2], a = state_.OutputMerger.BlendFactor[3],
-            stencil_ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext &enc) {
+            b = state_.OutputMerger.BlendFactor[2], a = state_.OutputMerger.BlendFactor[3]](ArgumentEncodingContext &enc) {
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setblendcolor>();
-        cmd.type = WMTRenderCommandSetBlendFactorAndStencilRef;
+        cmd.type = WMTRenderCommandSetBlendFactor;
         cmd.red = r;
         cmd.green = g;
         cmd.blue = b;
         cmd.alpha = a;
+      });
+    }
+    if (dirty_state.any(DirtyState::StencilRef) && !dirty_state.any(DirtyState::DepthStencilState)) {
+      EmitST([stencil_ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext &enc) {
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setstencilref>();
+        cmd.type = WMTRenderCommandSetStencilRef;
         cmd.stencil_ref = stencil_ref;
       });
     }
@@ -5448,7 +5480,8 @@ public:
   enum class DirtyState {
     DepthStencilState,
     RasterizerState,
-    BlendFactorAndStencilRef,
+    BlendFactor,
+    StencilRef,
     Viewport,
     Scissors,
   };

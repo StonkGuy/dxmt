@@ -37,6 +37,8 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id) {
   if (!ret.ptr()) {
     auto alloc_flags = flags_;
     alloc_flags.set(BufferAllocationFlag::NoZeroInit);
+    if (alloc_flags.test(BufferAllocationFlag::SuballocateFromOnePage) && buffer->length() <= 16384)
+      alloc_flags.set(BufferAllocationFlag::SuballocLargeSlab);
     ret = buffer->allocate(alloc_flags);
   }
   return ret;

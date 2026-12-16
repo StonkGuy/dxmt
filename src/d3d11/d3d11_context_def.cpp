@@ -72,6 +72,58 @@ void DeferredContextBase::UseCopySource(Rc<StagingResource> &staging) {
 }
 
 template <>
+void
+DeferredContextBase::DiscardDynamicBuffer(Rc<DynamicBuffer> &dynamic, ID3D11Resource *pResource, UINT bind_flag) {
+  MarkResourceDirtyOnDiscard(
+      state_, GetResourceCommon(pResource),
+      (bind_flag & D3D11_BIND_VERTEX_BUFFER) != 0,
+      (bind_flag & D3D11_BIND_CONSTANT_BUFFER) != 0,
+      (bind_flag & D3D11_BIND_SHADER_RESOURCE) != 0,
+      optimize_state_updates_
+  );
+  auto ret = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
+  if (ret != ctx_state.current_dynamic_buffer_allocations.end()) {
+    auto &allocation_state = ret->second;
+    auto allocation = allocation_state.allocation;
+    auto allocation_id = allocation_state.allocation_id;
+    auto &suballocation = allocation_state.suballocation;
+    if (allocation->hasSuballocatoin(suballocation + 1)) {
+      suballocation += 1;
+      ctx_state.current_cmdlist->used_dynamic_buffers[allocation_id].suballocation = suballocation;
+      EmitST([allocation, sub = suballocation](ArgumentEncodingContext &enc) mutable {
+        allocation->useSuballocation(sub);
+      });
+      return;
+    }
+  }
+  Rc<BufferAllocation> new_allocation = dynamic->allocate(ctx_state.cmd_queue.CoherentSeqId());
+  uint32_t id = ctx_state.current_cmdlist->used_dynamic_buffers.size();
+  if (ret == ctx_state.current_dynamic_buffer_allocations.end()) {
+    ctx_state.current_dynamic_buffer_allocations.insert(ret, {dynamic.ptr(), {new_allocation.ptr(), id, 0}});
+  } else {
+    auto previous_allocation_id = ret->second.allocation_id;
+    ctx_state.current_cmdlist->used_dynamic_buffers[previous_allocation_id].latest = false;
+    ret->second = {new_allocation.ptr(), id, 0};
+  }
+  ctx_state.current_cmdlist->used_dynamic_buffers.push_back(
+      used_dynamic_buffer{dynamic.ptr(), new_allocation, 0, true}
+  );
+  EmitST([allocation = new_allocation, buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
+    allocation->useSuballocation(0);
+    auto _ = buffer->rename(forward_rc(allocation));
+  });
+}
+
+template <>
+std::pair<BufferAllocation *, uint32_t>
+DeferredContextBase::TryGetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
+  auto ret = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
+  if (ret == ctx_state.current_dynamic_buffer_allocations.end())
+    return {nullptr, 0};
+  return {ret->second.allocation, ret->second.suballocation};
+}
+
+template <>
 std::pair<BufferAllocation *, uint32_t>
 DeferredContextBase::GetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
   D3D11_ASSERT(

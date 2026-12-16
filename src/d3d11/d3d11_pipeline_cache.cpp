@@ -329,6 +329,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       uint32_t pending = pending_count_.exchange(0, std::memory_order_acq_rel);
       if (pending == 0)
         return;
+      auto pool = WMT::MakeAutoreleasePool();
       WMT::Reference<WMT::Error> err;
       serialize_archive.serialize(path_.c_str(), err);
     }

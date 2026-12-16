@@ -428,38 +428,40 @@ _NSObject_description(void *obj) {
 
 static NTSTATUS
 _MTLDevice_newComputePipelineState(void *obj) {
-  struct unixcall_mtldevice_newcomputepso *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  const struct WMTComputePipelineInfo *info = params->info.ptr;
-  MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
-  NSError *err = NULL;
-  descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
-  descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
-  descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
-  for (unsigned i = 0; i < 31; i++) {
-    if (info->immutable_buffers & (1u << i))
-      descriptor.buffers[i].mutability = MTLMutabilityImmutable;
+  @autoreleasepool {
+    struct unixcall_mtldevice_newcomputepso *params = obj;
+    id<MTLDevice> device = (id<MTLDevice>)params->device;
+    const struct WMTComputePipelineInfo *info = params->info.ptr;
+    MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
+    NSError *err = NULL;
+    descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
+    descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
+    descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+    for (unsigned i = 0; i < 31; i++) {
+      if (info->immutable_buffers & (1u << i))
+        descriptor.buffers[i].mutability = MTLMutabilityImmutable;
+    }
+    bool low_priority =
+        g_wmt_low_priority_compile || ((info->immutable_buffers & WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY) != 0);
+    (void)low_priority;
+    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                      count:info->num_binary_archives_for_lookup];
+    MTLPipelineOption options =
+        info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+    params->ret_pso =
+        (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+    params->ret_error = (obj_handle_t)[err retain];
+    if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+      NSError *archive_err = NULL;
+      pthread_mutex_lock(&binary_archive_lock);
+      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
+                                                                                                        error:&archive_err];
+      pthread_mutex_unlock(&binary_archive_lock);
+    }
+    [descriptor release];
+    return STATUS_SUCCESS;
   }
-  bool low_priority =
-      g_wmt_low_priority_compile || ((info->immutable_buffers & WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY) != 0);
-  (void)low_priority;
-  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-    descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                    count:info->num_binary_archives_for_lookup];
-  MTLPipelineOption options =
-      info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  params->ret_pso =
-      (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  if (!err && info->binary_archive_for_serialization) {
-    NSError *archive_err = NULL;
-    pthread_mutex_lock(&binary_archive_lock);
-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
-                                                                                                      error:&archive_err];
-    pthread_mutex_unlock(&binary_archive_lock);
-  }
-  [descriptor release];
-  return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -695,153 +697,157 @@ MTLMeshRenderPipelineDescriptor ()
 
 static NTSTATUS
 _MTLDevice_newRenderPipelineState(void *obj) {
-  struct unixcall_mtldevice_newrenderpso *params = obj;
-  const struct WMTRenderPipelineInfo *info = params->info.ptr;
-  MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+  @autoreleasepool {
+    struct unixcall_mtldevice_newrenderpso *params = obj;
+    const struct WMTRenderPipelineInfo *info = params->info.ptr;
+    MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
 
-  for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
-    descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
-    descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
+    for (unsigned i = 0; i < 8; i++) {
+      descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
+      descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
+      descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
 
-    descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
-    descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
+      descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
+      descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
 
-    descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
-    descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
-    descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
-    descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
-  }
+      descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
+      descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
+      descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
+      descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
+    }
 
-  for (unsigned i = 0; i < 31; i++) {
-    if (info->immutable_fragment_buffers & (1 << i))
-      descriptor.fragmentBuffers[i].mutability = MTLMutabilityImmutable;
-    if (info->immutable_vertex_buffers & (1 << i))
-      descriptor.vertexBuffers[i].mutability = MTLMutabilityImmutable;
-  }
+    for (unsigned i = 0; i < 31; i++) {
+      if (info->immutable_fragment_buffers & (1 << i))
+        descriptor.fragmentBuffers[i].mutability = MTLMutabilityImmutable;
+      if (info->immutable_vertex_buffers & (1 << i))
+        descriptor.vertexBuffers[i].mutability = MTLMutabilityImmutable;
+    }
 
 #ifndef DXMT_NO_PRIVATE_API
-  [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
-  [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
+    [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
+    [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
 #endif
-  descriptor.depthAttachmentPixelFormat = to_metal_pixel_format(info->depth_pixel_format);
-  descriptor.stencilAttachmentPixelFormat = to_metal_pixel_format(info->stencil_pixel_format);
-  descriptor.alphaToCoverageEnabled = info->alpha_to_coverage_enabled;
-  descriptor.rasterizationEnabled = info->rasterization_enabled;
-  descriptor.rasterSampleCount = info->raster_sample_count;
-  descriptor.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)info->input_primitive_topology;
-  descriptor.tessellationPartitionMode = (MTLTessellationPartitionMode)info->tessellation_partition_mode;
-  descriptor.tessellationFactorStepFunction = (MTLTessellationFactorStepFunction)info->tessellation_factor_step;
-  descriptor.tessellationOutputWindingOrder = (MTLWinding)info->tessellation_output_winding_order;
-  descriptor.maxTessellationFactor = info->max_tessellation_factor;
+    descriptor.depthAttachmentPixelFormat = to_metal_pixel_format(info->depth_pixel_format);
+    descriptor.stencilAttachmentPixelFormat = to_metal_pixel_format(info->stencil_pixel_format);
+    descriptor.alphaToCoverageEnabled = info->alpha_to_coverage_enabled;
+    descriptor.rasterizationEnabled = info->rasterization_enabled;
+    descriptor.rasterSampleCount = info->raster_sample_count;
+    descriptor.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)info->input_primitive_topology;
+    descriptor.tessellationPartitionMode = (MTLTessellationPartitionMode)info->tessellation_partition_mode;
+    descriptor.tessellationFactorStepFunction = (MTLTessellationFactorStepFunction)info->tessellation_factor_step;
+    descriptor.tessellationOutputWindingOrder = (MTLWinding)info->tessellation_output_winding_order;
+    descriptor.maxTessellationFactor = info->max_tessellation_factor;
 
-  descriptor.vertexFunction = (id<MTLFunction>)info->vertex_function;
-  descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
-  descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
-  bool low_priority = g_wmt_low_priority_compile || ((info->compile_flags & WMT_COMPILE_FLAG_LOW_PRIORITY) != 0);
-  (void)low_priority;
+    descriptor.vertexFunction = (id<MTLFunction>)info->vertex_function;
+    descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
+    descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+    bool low_priority = g_wmt_low_priority_compile || ((info->compile_flags & WMT_COMPILE_FLAG_LOW_PRIORITY) != 0);
+    (void)low_priority;
 
-  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-    descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                    count:info->num_binary_archives_for_lookup];
-  NSError *err = NULL;
-  MTLPipelineOption options =
-      info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
-                                                                                              options:options
-                                                                                           reflection:nil
-                                                                                                error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  if (!err && info->binary_archive_for_serialization) {
-    NSError *archive_err = NULL;
-    pthread_mutex_lock(&binary_archive_lock);
-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
-                                                                                                     error:&archive_err];
-    pthread_mutex_unlock(&binary_archive_lock);
+    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                      count:info->num_binary_archives_for_lookup];
+    NSError *err = NULL;
+    MTLPipelineOption options =
+        info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
+                                                                                                options:options
+                                                                                             reflection:nil
+                                                                                                  error:&err];
+    params->ret_error = (obj_handle_t)[err retain];
+    if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+      NSError *archive_err = NULL;
+      pthread_mutex_lock(&binary_archive_lock);
+      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+                                                                                                       error:&archive_err];
+      pthread_mutex_unlock(&binary_archive_lock);
+    }
+    [descriptor release];
+    return STATUS_SUCCESS;
   }
-  [descriptor release];
-  return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _MTLDevice_newMeshRenderPipelineState(void *obj) {
-  struct unixcall_mtldevice_newmeshrenderpso *params = obj;
-  const struct WMTMeshRenderPipelineInfo *info = params->info.ptr;
-  MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
+  @autoreleasepool {
+    struct unixcall_mtldevice_newmeshrenderpso *params = obj;
+    const struct WMTMeshRenderPipelineInfo *info = params->info.ptr;
+    MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
 
-  for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
-    descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
-    descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
+    for (unsigned i = 0; i < 8; i++) {
+      descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
+      descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
+      descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
 
-    descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
-    descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
+      descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
+      descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
 
-    descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
-    descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
-    descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
-    descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
-  }
+      descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
+      descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
+      descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
+      descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
+    }
 
-  for (unsigned i = 0; i < 31; i++) {
-    if (info->immutable_fragment_buffers & (1 << i))
-      descriptor.fragmentBuffers[i].mutability = MTLMutabilityImmutable;
-    if (info->immutable_mesh_buffers & (1 << i))
-      descriptor.meshBuffers[i].mutability = MTLMutabilityImmutable;
-    if (info->immutable_object_buffers & (1 << i))
-      descriptor.objectBuffers[i].mutability = MTLMutabilityImmutable;
-  }
+    for (unsigned i = 0; i < 31; i++) {
+      if (info->immutable_fragment_buffers & (1 << i))
+        descriptor.fragmentBuffers[i].mutability = MTLMutabilityImmutable;
+      if (info->immutable_mesh_buffers & (1 << i))
+        descriptor.meshBuffers[i].mutability = MTLMutabilityImmutable;
+      if (info->immutable_object_buffers & (1 << i))
+        descriptor.objectBuffers[i].mutability = MTLMutabilityImmutable;
+    }
 
 #ifndef DXMT_NO_PRIVATE_API
-  [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
-  [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
+    [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
+    [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
 #endif
-  descriptor.depthAttachmentPixelFormat = to_metal_pixel_format(info->depth_pixel_format);
-  descriptor.stencilAttachmentPixelFormat = to_metal_pixel_format(info->stencil_pixel_format);
-  descriptor.alphaToCoverageEnabled = info->alpha_to_coverage_enabled;
-  descriptor.rasterizationEnabled = info->rasterization_enabled;
-  descriptor.rasterSampleCount = info->raster_sample_count;
+    descriptor.depthAttachmentPixelFormat = to_metal_pixel_format(info->depth_pixel_format);
+    descriptor.stencilAttachmentPixelFormat = to_metal_pixel_format(info->stencil_pixel_format);
+    descriptor.alphaToCoverageEnabled = info->alpha_to_coverage_enabled;
+    descriptor.rasterizationEnabled = info->rasterization_enabled;
+    descriptor.rasterSampleCount = info->raster_sample_count;
 
-  descriptor.objectFunction = (id<MTLFunction>)info->object_function;
-  descriptor.meshFunction = (id<MTLFunction>)info->mesh_function;
-  descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
-  descriptor.payloadMemoryLength = info->payload_memory_length;
+    descriptor.objectFunction = (id<MTLFunction>)info->object_function;
+    descriptor.meshFunction = (id<MTLFunction>)info->mesh_function;
+    descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
+    descriptor.payloadMemoryLength = info->payload_memory_length;
 
-  descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->mesh_tgsize_is_multiple_of_sgwidth;
-  descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
-  descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
-  bool low_priority = g_wmt_low_priority_compile || ((info->compile_flags & WMT_COMPILE_FLAG_LOW_PRIORITY) != 0);
-  (void)low_priority;
+    descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->mesh_tgsize_is_multiple_of_sgwidth;
+    descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
+    descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+    bool low_priority = g_wmt_low_priority_compile || ((info->compile_flags & WMT_COMPILE_FLAG_LOW_PRIORITY) != 0);
+    (void)low_priority;
 
-  MTLPipelineOption options = MTLPipelineOptionNone;
+    MTLPipelineOption options = MTLPipelineOptionNone;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                      count:info->num_binary_archives_for_lookup];
-    options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  }
-#endif
-  NSError *err = NULL;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithMeshDescriptor:descriptor
-                                                                                                  options:options
-                                                                                               reflection:nil
-                                                                                                    error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (!err && info->binary_archive_for_serialization) {
-      NSError *archive_err = NULL;
-      pthread_mutex_lock(&binary_archive_lock);
-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
-          addMeshRenderPipelineFunctionsWithDescriptor:descriptor
-                                                 error:&archive_err];
-      pthread_mutex_unlock(&binary_archive_lock);
+    if (@available(macOS 15, *)) {
+      if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+        descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                        count:info->num_binary_archives_for_lookup];
+      options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
     }
-  }
 #endif
-  [descriptor release];
-  return STATUS_SUCCESS;
+    NSError *err = NULL;
+    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                                                                    options:options
+                                                                                                 reflection:nil
+                                                                                                      error:&err];
+    params->ret_error = (obj_handle_t)[err retain];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15, *)) {
+      if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+        NSError *archive_err = NULL;
+        pthread_mutex_lock(&binary_archive_lock);
+        [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
+            addMeshRenderPipelineFunctionsWithDescriptor:descriptor
+                                                   error:&archive_err];
+        pthread_mutex_unlock(&binary_archive_lock);
+      }
+    }
+#endif
+    [descriptor release];
+    return STATUS_SUCCESS;
+  }
 }
 
 static NTSTATUS
@@ -2971,52 +2977,61 @@ resolve_binary_archive_path(const char *path) {
 
 static NTSTATUS
 _MTLDevice_newBinaryArchive(void *obj) {
-  struct unixcall_mtldevice_newbinaryarchive *params = obj;
-  NSURL *url = NULL;
-  MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
-  if (params->url.ptr != NULL) {
-    NSString *resolved = resolve_binary_archive_path(params->url.ptr);
-    if (resolved) {
+  @autoreleasepool {
+    struct unixcall_mtldevice_newbinaryarchive *params = obj;
+    NSURL *url = NULL;
+    MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+    if (params->url.ptr != NULL) {
+      NSString *resolved = resolve_binary_archive_path(params->url.ptr);
+      if (!resolved) {
+        params->ret_archive = 0;
+        params->ret_error = 0;
+        [desc release];
+        return STATUS_SUCCESS;
+      }
       url = [[NSURL alloc] initFileURLWithPath:resolved];
       desc.url = url;
     }
+    NSError *err = NULL;
+    params->ret_archive = (obj_handle_t)[(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
+    params->ret_error = (obj_handle_t)[err retain];
+    [desc release];
+    if (url)
+      [url release];
+    return STATUS_SUCCESS;
   }
-  NSError *err = NULL;
-  params->ret_archive = (obj_handle_t)[(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  [desc release];
-  if (url)
-    [url release];
-  return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _MTLBinaryArchive_serialize(void *obj) {
-  struct unixcall_mtlbinaryarchive_serialize *params = obj;
-  NSString *resolved = resolve_binary_archive_path(params->url.ptr);
-  if (!resolved) {
-    params->ret_error = 0;
-    return STATUS_UNSUCCESSFUL;
-  }
-  static atomic_uint_fast64_t tmp_seq = 0;
-  uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
-  NSString *tmp_path = [NSString stringWithFormat:@"%@.tmp.%d.%llu", resolved, (int)getpid(), (unsigned long long)seq];
-  NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_path];
-  NSError *err = NULL;
-  pthread_mutex_lock(&binary_archive_lock);
-  BOOL ok = [(id<MTLBinaryArchive>)params->archive serializeToURL:tmp_url error:&err];
-  if (ok) {
-    if (rename([tmp_path fileSystemRepresentation], [resolved fileSystemRepresentation]) != 0) {
-      unlink([tmp_path fileSystemRepresentation]);
-      err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+  @autoreleasepool {
+    struct unixcall_mtlbinaryarchive_serialize *params = obj;
+    NSString *resolved = resolve_binary_archive_path(params->url.ptr);
+    if (!resolved) {
+      params->ret_error = 0;
+      return STATUS_SUCCESS;
     }
-  } else {
-    unlink([tmp_path fileSystemRepresentation]);
+    static atomic_uint_fast64_t tmp_seq = 0;
+    uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
+    NSString *tmp_path = [NSString stringWithFormat:@"%@.tmp.%d.%llu", resolved, (int)getpid(), (unsigned long long)seq];
+    NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_path];
+    NSError *err = NULL;
+    pthread_mutex_lock(&binary_archive_lock);
+    BOOL ok = [(id<MTLBinaryArchive>)params->archive serializeToURL:tmp_url error:&err];
+    if (ok) {
+      if (rename([tmp_path fileSystemRepresentation], [resolved fileSystemRepresentation]) != 0) {
+        int saved_errno = errno;
+        unlink([tmp_path fileSystemRepresentation]);
+        err = [NSError errorWithDomain:NSPOSIXErrorDomain code:saved_errno userInfo:nil];
+      }
+    } else {
+      unlink([tmp_path fileSystemRepresentation]);
+    }
+    pthread_mutex_unlock(&binary_archive_lock);
+    params->ret_error = (obj_handle_t)[err retain];
+    [tmp_url release];
+    return STATUS_SUCCESS;
   }
-  pthread_mutex_unlock(&binary_archive_lock);
-  params->ret_error = (obj_handle_t)[err retain];
-  [tmp_url release];
-  return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -3228,54 +3243,56 @@ _MTLCommandBuffer_property(void *obj) {
 
 static NTSTATUS
 _MTLDevice_newTileRenderPipelineState(void *obj) {
-  struct unixcall_mtldevice_newrenderpso *params = obj;
-  const struct WMTTileRenderPipelineInfo *info = params->info.ptr;
-  MTLTileRenderPipelineDescriptor *descriptor = [[MTLTileRenderPipelineDescriptor alloc] init];
+  @autoreleasepool {
+    struct unixcall_mtldevice_newrenderpso *params = obj;
+    const struct WMTTileRenderPipelineInfo *info = params->info.ptr;
+    MTLTileRenderPipelineDescriptor *descriptor = [[MTLTileRenderPipelineDescriptor alloc] init];
 
-  for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->color_formats[i]);
-  }
-
-  for (unsigned i = 0; i < 31; i++) {
-    if (info->immutable_tile_buffers & (1 << i))
-      descriptor.tileBuffers[i].mutability = MTLMutabilityImmutable;
-  }
-
-  descriptor.rasterSampleCount = info->raster_sample_count;
-  descriptor.threadgroupSizeMatchesTileSize = info->tgsize_matches_tile_size;
-
-
-  descriptor.tileFunction = (id<MTLFunction>)info->tile_function;
-
-  MTLPipelineOption options = MTLPipelineOptionNone;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                      count:info->num_binary_archives_for_lookup];
-    options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  }
-#endif
-  NSError *err = NULL;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithTileDescriptor:descriptor
-                                                                                                  options:options
-                                                                                               reflection:nil
-                                                                                                    error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (!err && info->binary_archive_for_serialization) {
-      NSError *archive_err = NULL;
-      pthread_mutex_lock(&binary_archive_lock);
-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
-          addTileRenderPipelineFunctionsWithDescriptor:descriptor
-                                                 error:&archive_err];
-      pthread_mutex_unlock(&binary_archive_lock);
+    for (unsigned i = 0; i < 8; i++) {
+      descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->color_formats[i]);
     }
-  }
+
+    for (unsigned i = 0; i < 31; i++) {
+      if (info->immutable_tile_buffers & (1 << i))
+        descriptor.tileBuffers[i].mutability = MTLMutabilityImmutable;
+    }
+
+    descriptor.rasterSampleCount = info->raster_sample_count;
+    descriptor.threadgroupSizeMatchesTileSize = info->tgsize_matches_tile_size;
+
+
+    descriptor.tileFunction = (id<MTLFunction>)info->tile_function;
+
+    MTLPipelineOption options = MTLPipelineOptionNone;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15, *)) {
+      if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+        descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                        count:info->num_binary_archives_for_lookup];
+      options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+    }
 #endif
-  [descriptor release];
-  return STATUS_SUCCESS;
+    NSError *err = NULL;
+    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithTileDescriptor:descriptor
+                                                                                                    options:options
+                                                                                                 reflection:nil
+                                                                                                      error:&err];
+    params->ret_error = (obj_handle_t)[err retain];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15, *)) {
+      if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+        NSError *archive_err = NULL;
+        pthread_mutex_lock(&binary_archive_lock);
+        [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
+            addTileRenderPipelineFunctionsWithDescriptor:descriptor
+                                                   error:&archive_err];
+        pthread_mutex_unlock(&binary_archive_lock);
+      }
+    }
+#endif
+    [descriptor release];
+    return STATUS_SUCCESS;
+  }
 }
 
 static NTSTATUS

@@ -1002,6 +1002,7 @@ MTLBinaryArchive_serialize(obj_handle_t archive, const char *url, obj_handle_t *
   struct unixcall_mtlbinaryarchive_serialize params;
   params.archive = archive;
   WMT_MEMPTR_SET(params.url, url);
+  params.ret_error = 0;
   UNIX_CALL(113, &params);
   if (err_out)
     *err_out = params.ret_error;

@@ -900,6 +900,16 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip
     return;
   }
 
+  const size_t n_trackers = std::min(old_allocation->fenceTrackers.size(), new_allocation->fenceTrackers.size());
+  std::vector<uint8_t> saved_discarded;
+  for (size_t i = 0; i < n_trackers; ++i) {
+    if (uint8_t planes = old_allocation->fenceTrackers[i].discardedPlanes()) {
+      if (saved_discarded.empty())
+        saved_discarded.resize(n_trackers, 0);
+      saved_discarded[i] = planes;
+    }
+  }
+
   startBlitPass();
   retainAllocation(old_allocation);
   for (auto &tracker : old_allocation->fenceTrackers)
@@ -915,7 +925,56 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip
     track<PipelineStage::Compute>(tracker, ResourceAccess::Write);
   endPass();
 
+  for (size_t i = 0; i < saved_discarded.size(); ++i) {
+    if (saved_discarded[i])
+      allocation->fenceTrackers[i].markDiscarded(saved_discarded[i]);
+  }
+
   texture->markPixelFormatViewPromoted();
+}
+
+void
+ArgumentEncodingContext::emitDiscard(
+    TextureAllocation *allocation, TextureViewKey view, unsigned planeMask, bool fullResource
+) {
+  for (unsigned slice = view.array_start; slice < view.array_end; slice++) {
+    for (unsigned level = view.mip_start; level < view.mip_end; level++) {
+      allocation->fenceTrackers[slice * view.mip_count + level].markDiscarded(planeMask);
+    }
+  }
+
+  retainAllocation(allocation);
+  auto encoder_info = allocate<DiscardEncoderData>();
+  encoder_info->type = EncoderType::Discard;
+  encoder_info->next = nullptr;
+  encoder_info->id = ~0ull;
+  encoder_info->fence_wait = {};
+  encoder_info->fence_update = {};
+  encoder_info->attachment = DiscardTarget{allocation, view};
+  encoder_info->discard_planes = planeMask;
+  encoder_info->full_resource = fullResource;
+  encoder_last->next = encoder_info;
+  encoder_last = encoder_info;
+  encoder_count_++;
+}
+
+void
+ArgumentEncodingContext::flushPendingDiscards() {
+  for (const auto &pending : pending_discards_) {
+    emitDiscard(pending.allocation, pending.view, pending.plane_mask, pending.full_resource);
+  }
+  pending_discards_.clear();
+}
+
+void
+ArgumentEncodingContext::cancelPendingDiscard(
+    TextureAllocation *allocation, unsigned slice_start, unsigned slice_end, unsigned mip_start, unsigned mip_end
+) {
+  std::erase_if(pending_discards_, [&](const PendingDiscard &d) {
+    return d.allocation == allocation &&
+           d.view.array_start < slice_end && slice_start < d.view.array_end &&
+           d.view.mip_start < mip_end && mip_start < d.view.mip_end;
+  });
 }
 
 void
@@ -934,26 +993,13 @@ ArgumentEncodingContext::discardTexture(
     return;
 
   TextureViewKey view = viewId;
-  for (unsigned slice = view.array_start; slice < view.array_end; slice++) {
-    for (unsigned level = view.mip_start; level < view.mip_end; level++) {
-      allocation->fenceTrackers[slice * view.mip_count + level].markDiscarded(planeMask);
-    }
+  if (encoder_current != nullptr) {
+    // Keep temporal order [..., active encoder, Discard] without splitting unrelated passes.
+    retainAllocation(allocation);
+    pending_discards_.push_back({allocation, view, planeMask, fullResource});
+    return;
   }
-
-  retainAllocation(allocation);
-  auto encoder_info = allocate<DiscardEncoderData>();
-  encoder_info->type = EncoderType::Discard;
-  encoder_info->next = nullptr;
-  encoder_info->id = ~0ull;
-  encoder_info->fence_wait = {};
-  encoder_info->fence_update = {};
-  encoder_info->attachment = DiscardTarget{allocation, view};
-  encoder_info->discard_planes = planeMask;
-  encoder_info->full_resource = fullResource;
-  // Append to completed encoders directly without ending an unrelated active encoder.
-  encoder_last->next = encoder_info;
-  encoder_last = encoder_info;
-  encoder_count_++;
+  emitDiscard(allocation, view, planeMask, fullResource);
 }
 
 bool
@@ -1189,6 +1235,8 @@ ArgumentEncodingContext::endPass() {
 
   encoder_current = nullptr;
   encoder_count_++;
+  if (unlikely(!pending_discards_.empty()))
+    flushPendingDiscards();
 }
 
 std::pair<WMT::Buffer, size_t>
@@ -1320,6 +1368,8 @@ constexpr unsigned kEncoderOptimizerThreshold = 64;
 QueryReadbacks
 ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
   assert(!encoder_current);
+  if (unlikely(!pending_discards_.empty()))
+    flushPendingDiscards();
   flushPendingDummyClears(cmdbuf);
 
   unsigned encoder_count = encoder_count_;
@@ -1346,7 +1396,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       for (i = j + 1; i < encoder_count; i++) {
         if (encoders[i]->type == EncoderType::Null)
           continue;
-        if (checkEncoderRelation(encoders[j], encoders[i]) == DXMT_ENCODER_LIST_OP_SYNCHRONIZE)
+        if (checkEncoderRelation(encoders, encoder_count, j, i) == DXMT_ENCODER_LIST_OP_SYNCHRONIZE)
           break;
       }
     }
@@ -1900,7 +1950,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 }
 
 DXMT_ENCODER_LIST_OP
-ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *latter) {
+ArgumentEncodingContext::checkEncoderRelation(
+    EncoderData **encoders, unsigned encoder_count, unsigned former_idx, unsigned latter_idx
+) {
+  EncoderData *former = encoders[former_idx];
+  EncoderData *latter = encoders[latter_idx];
 
   if (former->type == EncoderType::Null)
     return DXMT_ENCODER_LIST_OP_SWAP;
@@ -1926,9 +1980,22 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       auto render = reinterpret_cast<RenderEncoderData *>(former);
       OptimizeRenderToDiscardStoreActions(render, discard);
     } else if (former->type == EncoderType::Clear) {
-      auto clear = reinterpret_cast<ClearEncoderData *>(former);
-      if (clear->fence_wait.empty() && clear->fence_update.empty() &&
-          OptimizeClearToDiscard(clear, discard)) {
+      auto is_null = [](const EncoderData *e) { return e->type == EncoderType::Null; };
+      auto is_discard = [](const EncoderData *e) { return e->type == EncoderType::Discard; };
+      auto is_fence_carrier = [](const EncoderData *e) {
+        return e->type == EncoderType::Render || e->type == EncoderType::Compute ||
+               e->type == EncoderType::Blit || e->type == EncoderType::Clear ||
+               e->type == EncoderType::Resolve;
+      };
+      auto is_barrier = [](const EncoderData *e) {
+        return e->type == EncoderType::SignalEvent || e->type == EncoderType::WaitForEvent ||
+               e->type == EncoderType::SampleTimestamp;
+      };
+      auto is_render = [](const EncoderData *e) { return e->type == EncoderType::Render; };
+      if (TryEliminateClearWithDiscard<EncoderData, ClearEncoderData, DiscardEncoderData, RenderEncoderData>(
+              encoders, encoder_count, former_idx, latter_idx,
+              is_null, is_discard, is_fence_carrier, is_barrier, is_render)) {
+        auto clear = reinterpret_cast<ClearEncoderData *>(former);
         currentFrameStatistics().clear_pass_optimized++;
         clear->~ClearEncoderData();
         clear->next = nullptr;

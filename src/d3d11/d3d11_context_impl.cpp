@@ -1308,10 +1308,11 @@ public:
         return;
       if (IsTextureBoundToCurrentPass(tex.ptr()))
         InvalidateCurrentPass(true);
-      EmitOP([texture = std::move(tex)](ArgumentEncodingContext &enc) mutable {
+      EmitOP([texture = tex](ArgumentEncodingContext &enc) mutable {
         auto full_view = texture->fullView;
         enc.discardTexture(forward_rc(texture), full_view, 3, true);
       });
+      PromotePixelFormatView(tex.ptr(), skip_copy_on_clear_deferred_pfv_);
     }
   }
 
@@ -5467,6 +5468,10 @@ public:
   bool
   IsTextureBoundToCurrentPass(Texture *texture) const noexcept {
     if (!texture || cmdbuf_state == CommandBufferState::Idle)
+      return false;
+    if (cmdbuf_state == CommandBufferState::BlitEncoderActive ||
+        cmdbuf_state == CommandBufferState::UpdateBlitEncoderActive ||
+        cmdbuf_state == CommandBufferState::ReadbackBlitEncoderActive)
       return false;
     if (cmdbuf_state == CommandBufferState::ComputeEncoderActive ||
         cmdbuf_state == CommandBufferState::ComputePipelineReady) {

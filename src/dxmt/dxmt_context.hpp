@@ -390,6 +390,8 @@ public:
   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
     auto allocation = texture->current();
     retainAllocation(allocation);
+    if (unlikely(!pending_discards_.empty()) && (flags & ResourceAccess::Write))
+      cancelPendingDiscard(allocation, slice, slice + 1, level, level + 1);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -408,6 +410,10 @@ public:
     auto allocation = texture->current();
     retainAllocation(allocation);
     auto &view = texture->view(viewId, allocation);
+    if (unlikely(!pending_discards_.empty()) && (flags & ResourceAccess::Write)) {
+      TextureViewKey v = viewId;
+      cancelPendingDiscard(allocation, v.array_start, v.array_end, v.mip_start, v.mip_end);
+    }
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -551,6 +557,7 @@ public:
       pending_queries_.clear();
       active_visibility_query_count_ = 0;
       deferred_visibility_query_stack_.clear();
+      pending_discards_.clear();
     }
   }
 
@@ -934,7 +941,15 @@ public:
   TileBarrierContext tile_barrier_cmd;
 
 private:
-  DXMT_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
+  void emitDiscard(TextureAllocation *allocation, TextureViewKey view, unsigned planeMask, bool fullResource);
+  void flushPendingDiscards();
+  void cancelPendingDiscard(
+      TextureAllocation *allocation, unsigned slice_start, unsigned slice_end, unsigned mip_start, unsigned mip_end
+  );
+
+  DXMT_ENCODER_LIST_OP checkEncoderRelation(
+      EncoderData **encoders, unsigned encoder_count, unsigned former_idx, unsigned latter_idx
+  );
   bool hasDataDependency(EncoderData* from, EncoderData* to);
   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
   RenderEncoderColorAttachmentData *isClearColorSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
@@ -987,6 +1002,14 @@ private:
   void *dummy_cbuffer_host_;
   WMTBufferInfo dummy_cbuffer_info_;
   bool dummy_cbuffer_resident_ = false;
+
+  struct PendingDiscard {
+    TextureAllocation *allocation;
+    TextureViewKey view;
+    unsigned plane_mask;
+    bool full_resource;
+  };
+  std::vector<PendingDiscard> pending_discards_;
 
   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
   EncoderData *encoder_last = &encoder_head;

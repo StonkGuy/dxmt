@@ -182,4 +182,101 @@ OptimizeClearToDiscard(ClearData *clear, const DiscardData *discard) {
   return false;
 }
 
+/**
+ * Safely applies OptimizeClearToDiscard between encoders[clear_idx] and
+ * encoders[discard_idx] while preserving Metal fence invariants (including
+ * FenceLocalityCheck's WEAK_FENCE_MASK 64-encoder lookback).
+ *
+ * - Partial DSV discard: Clear stays live and keeps its own fences.
+ * - Full Clear elimination: transfers clear's fence_wait / fence_update onto
+ *   a surviving fence-capable carrier encoder in the same command buffer
+ *   (earliest carrier after clear_idx, or latest carrier before clear_idx whose
+ *   fence_update already satisfies clear->fence_wait). If no carrier exists,
+ *   keeps Clear intact so no fence update is ever dropped.
+ *
+ * Returns true iff the Clear encoder was fully eliminated (caller must mark
+ * it Null and destroy it).
+ */
+template <
+    typename EncoderBase, typename ClearData, typename DiscardData, typename RenderData,
+    typename IsNullFn, typename IsDiscardFn, typename IsFenceCarrierFn, typename IsBarrierFn, typename IsRenderFn>
+inline bool
+TryEliminateClearWithDiscard(
+    EncoderBase **encoders, unsigned encoder_count, unsigned clear_idx, unsigned discard_idx,
+    IsNullFn &&is_null, IsDiscardFn &&is_discard, IsFenceCarrierFn &&is_fence_carrier,
+    IsBarrierFn &&is_barrier, IsRenderFn &&is_render
+) {
+  auto *clear = static_cast<ClearData *>(encoders[clear_idx]);
+  const auto *discard = static_cast<const DiscardData *>(encoders[discard_idx]);
+  if (!discard->attachment || !discard->discard_planes || !clear->attachment)
+    return false;
+  if (!IsAttachmentContainedInView(clear->attachment, discard->attachment))
+    return false;
+
+  if (clear->clear_dsv) {
+    unsigned remaining = clear->clear_dsv & ~discard->discard_planes;
+    if (remaining == clear->clear_dsv)
+      return false;
+    if (remaining != 0) {
+      // Partial DSV discard: Clear still runs and signals its own fences.
+      return OptimizeClearToDiscard(clear, discard);
+    }
+  } else if ((discard->discard_planes & 1) == 0) {
+    return false;
+  }
+
+  // Full Clear elimination: find a surviving fence-capable carrier encoder.
+  // 1. Prefer earliest surviving carrier after clear_idx (before any event/timestamp barrier).
+  EncoderBase *carrier = nullptr;
+  for (unsigned k = clear_idx + 1; k < encoder_count; ++k) {
+    EncoderBase *cand = encoders[k];
+    if (is_null(cand) || is_discard(cand))
+      continue;
+    if (is_barrier(cand))
+      break;
+    if (is_fence_carrier(cand)) {
+      carrier = cand;
+      break;
+    }
+    break;
+  }
+  if (carrier) {
+    if (is_render(carrier)) {
+      auto *r = static_cast<RenderData *>(carrier);
+      if (r->fence_wait_vertex.intersectedWith(clear->fence_update)) {
+        r->fence_wait_vertex.merge(clear->fence_wait);
+        r->fence_wait_vertex.subtract(clear->fence_update);
+      }
+    }
+    carrier->fence_wait.merge(clear->fence_wait);
+    carrier->fence_wait.subtract(clear->fence_update);
+    carrier->fence_update.merge(clear->fence_update);
+    return OptimizeClearToDiscard(clear, discard);
+  }
+
+  // 2. Fallback: latest surviving carrier before clear_idx (after any event/timestamp barrier),
+  //    valid when clear->fence_wait is empty or already satisfied by carrier's fence_update.
+  for (unsigned k = clear_idx; k > 0; --k) {
+    EncoderBase *cand = encoders[k - 1];
+    if (is_null(cand) || is_discard(cand))
+      continue;
+    if (is_barrier(cand))
+      break;
+    if (is_fence_carrier(cand)) {
+      auto carrier_updates = cand->fence_update;
+      if (is_render(cand)) {
+        carrier_updates.merge(static_cast<RenderData *>(cand)->fence_update_vertex);
+      }
+      if (clear->fence_wait.empty() || carrier_updates.contains(clear->fence_wait)) {
+        cand->fence_update.merge(clear->fence_update);
+        return OptimizeClearToDiscard(clear, discard);
+      }
+    }
+    break;
+  }
+
+  // No carrier available in this command buffer; keep Clear so fence_update is never dropped.
+  return false;
+}
+
 } // namespace dxmt

@@ -2053,7 +2053,12 @@ public:
     if (ShouldSkipInputLayoutUpdate(state_.InputAssembler.InputLayout.ptr(), target.ptr(), optimize_state_updates_)) {
       return;
     }
+    const uint32_t old_slot_mask =
+        state_.InputAssembler.InputLayout ? state_.InputAssembler.InputLayout->GetManagedInputLayout()->input_slot_mask() : 0u;
+    const uint32_t new_slot_mask = target ? target->GetManagedInputLayout()->input_slot_mask() : 0u;
     state_.InputAssembler.InputLayout = std::move(target);
+    if (old_slot_mask != new_slot_mask)
+      state_.InputAssembler.VertexBuffers.set_dirty();
     InvalidateRenderPipeline();
   }
   void
@@ -3576,9 +3581,6 @@ public:
         ShaderStage.ConstantBuffers.set_dirty();
         ShaderStage.SRVs.set_dirty();
         ShaderStage.Samplers.set_dirty();
-        if constexpr (stage == PipelineStage::Vertex) {
-          state_.InputAssembler.VertexBuffers.set_dirty();
-        }
         if constexpr (stage == PipelineStage::Compute) {
           state_.ComputeStageUAV.UAVs.set_dirty();
         } else if constexpr (stage == PipelineStage::Pixel) {
@@ -3659,14 +3661,12 @@ public:
           continue;
         }
         entry.FirstConstant = pFirstConstant ? pFirstConstant[slot - StartSlot] : 0;
+        entry.Buffer = GetResourceCommon(pConstantBuffer);
         if (pNumConstants) {
           entry.NumConstants = pNumConstants[slot - StartSlot];
         } else {
-          D3D11_BUFFER_DESC desc;
-          pConstantBuffer->GetDesc(&desc);
-          entry.NumConstants = desc.ByteWidth >> 4;
+          entry.NumConstants = static_cast<UINT>(entry.Buffer->buffer()->length() >> 4);
         }
-        entry.Buffer = GetResourceCommon(pConstantBuffer);
         EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.FirstConstant << 4](ArgumentEncodingContext &enc
              ) mutable { enc.bindConstantBuffer<Stage>(slot, offset, forward_rc(buffer)); });
       } else {
@@ -3956,8 +3956,6 @@ public:
   SetVertexBuffers(
       UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppVertexBuffers, const UINT *pStrides, const UINT *pOffsets
   ) {
-    std::lock_guard<mutex_t> lock(mutex);
-
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
     for (unsigned slot = StartSlot; slot < StartSlot + NumBuffers; slot++) {
       auto pVertexBuffer = GetResourceCommon(ppVertexBuffers[slot - StartSlot]);
@@ -4004,8 +4002,6 @@ public:
 
   void
   GetVertexBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppVertexBuffers, UINT *pStrides, UINT *pOffsets) {
-    std::lock_guard<mutex_t> lock(mutex);
-
     auto &VertexBuffers = state_.InputAssembler.VertexBuffers;
     for (unsigned i = 0; i < NumBuffers; i++) {
       if (!VertexBuffers.test_bound(i + StartSlot)) {

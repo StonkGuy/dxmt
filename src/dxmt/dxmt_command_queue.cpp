@@ -33,8 +33,21 @@
 namespace dxmt {
 
 void *
-CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
-  return queue->AllocateCommandData(size, alignment);
+CommandChunk::allocate_cpu_heap_slow(size_t size, size_t alignment) {
+  constexpr size_t kChunkSliceSize = 65536;
+  constexpr size_t kChunkSliceAlign = 64;
+  if (unlikely(size > 32768 || alignment > kChunkSliceAlign))
+    return queue->AllocateCommandData(size, alignment);
+  void *slice = queue->AllocateCommandData(kChunkSliceSize, kChunkSliceAlign);
+  if (unlikely(!slice))
+    return nullptr;
+  cpu_cursor_ = static_cast<char *>(slice);
+  cpu_end_ = cpu_cursor_ + kChunkSliceSize;
+  const uintptr_t cur = reinterpret_cast<uintptr_t>(cpu_cursor_);
+  const uintptr_t mask = alignment - 1;
+  const uintptr_t aligned = (cur + mask) & ~mask;
+  cpu_cursor_ = reinterpret_cast<char *>(aligned + size);
+  return reinterpret_cast<void *>(aligned);
 }
 
 CommandQueue::CommandQueue(WMT::Device device) :
@@ -180,7 +193,8 @@ CommandQueue::CommitCurrentChunk() {
   auto chunk_id = ready_for_encode.load(std::memory_order_relaxed);
   auto &chunk = chunks[chunk_id % kCommandChunkCount];
   chunk.chunk_id = chunk_id;
-  chunk.chunk_event_id = GetNextEventSeqId();
+  chunk.chunk_event_id = pending_chunk_event_id_ ? pending_chunk_event_id_ : GetNextEventSeqId();
+  pending_chunk_event_id_ = 0;
   chunk.frame_ = frame_count;
   chunk.resource_initializer_event_id = initializer.flushToWait();
   statistics.command_buffer_count++;

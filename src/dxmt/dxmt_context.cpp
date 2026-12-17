@@ -505,7 +505,7 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
           makeResident<stage, kind>(dummy_cbuffer_, GetResidencyMask<kind>(stage, true, false));
         continue;
       }
-      auto argbuf = cbuf.buffer;
+      const auto &argbuf = cbuf.buffer;
       auto valid_length = argbuf->length() > cbuf.offset ? argbuf->length() - cbuf.offset : 0;
       auto [argbuf_alloc, argbuf_offset] = access<stage>(argbuf, cbuf.offset, valid_length, ResourceAccess::Read);
       encoded_buffer[arg.StructurePtrOffset] = argbuf_alloc->gpuAddress() + argbuf_offset + cbuf.offset;
@@ -1655,8 +1655,9 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       EncoderData *cur = encoders[idx];
       if (cur->type == EncoderType::Null)
         continue;
-      if (prev && prev->type == cur->type && !hasDataDependency(cur, prev)) {
-        if (cur->type == EncoderType::Blit) {
+      if (prev && prev->type == cur->type) {
+        const bool dep = hasDataDependency(cur, prev);
+        if (cur->type == EncoderType::Blit && !dep) {
           auto b0 = static_cast<BlitEncoderData *>(prev);
           auto b1 = static_cast<BlitEncoderData *>(cur);
           PrependCommandList(b0->cmd_head, b0->cmd_tail, b1->cmd_head, b1->cmd_tail);
@@ -1675,16 +1676,23 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           bool c0_has_cmds = c0->cmd_head.next.get() != nullptr;
           bool c1_has_cmds = c1->cmd_head.next.get() != nullptr;
           if (c0_has_cmds) {
-            if (c1_has_cmds && c0->tail_argbuf != c1->allocated_argbuf) {
-              auto splice_compute_buf = [&](uint8_t index) {
-                auto &cmd = appendCommand<wmtcmd_compute_setbuffer>(c0);
-                cmd.type = WMTComputeCommandSetBuffer;
-                cmd.buffer = c1->allocated_argbuf;
-                cmd.offset = 0;
-                cmd.index = index;
-              };
-              splice_compute_buf(SM50_BINDING_INDEX_CONSTANT_BUFFER);
-              splice_compute_buf(SM50_BINDING_INDEX_ARGUMENT_TABLE);
+            if (c1_has_cmds) {
+              if (dep) {
+                auto &barrier = appendCommand<wmtcmd_compute_memory_barrier>(c0);
+                barrier.type = WMTComputeCommandMemoryBarrier;
+                barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+              }
+              if (c0->tail_argbuf != c1->allocated_argbuf) {
+                auto splice_compute_buf = [&](uint8_t index) {
+                  auto &cmd = appendCommand<wmtcmd_compute_setbuffer>(c0);
+                  cmd.type = WMTComputeCommandSetBuffer;
+                  cmd.buffer = c1->allocated_argbuf;
+                  cmd.offset = 0;
+                  cmd.index = index;
+                };
+                splice_compute_buf(SM50_BINDING_INDEX_CONSTANT_BUFFER);
+                splice_compute_buf(SM50_BINDING_INDEX_ARGUMENT_TABLE);
+              }
             }
             PrependCommandList(c0->cmd_head, c0->cmd_tail, c1->cmd_head, c1->cmd_tail);
             c1->allocated_argbuf = c0->allocated_argbuf;

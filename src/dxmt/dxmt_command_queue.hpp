@@ -98,8 +98,20 @@ class CommandChunk {
 public:
   CommandChunk(const CommandChunk &) = delete; // delete copy constructor
 
-  void *
-  allocate_cpu_heap(size_t size, size_t alignment);
+  inline void *
+  allocate_cpu_heap(size_t size, size_t alignment) {
+    const uintptr_t cur = reinterpret_cast<uintptr_t>(cpu_cursor_);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(cpu_end_);
+    const uintptr_t mask = alignment - 1;
+    const uintptr_t aligned = (cur + mask) & ~mask;
+    if (likely(aligned >= cur && aligned <= end && size <= end - aligned)) {
+      cpu_cursor_ = reinterpret_cast<char *>(aligned + size);
+      return reinterpret_cast<void *>(aligned);
+    }
+    return allocate_cpu_heap_slow(size, alignment);
+  }
+
+  void *allocate_cpu_heap_slow(size_t size, size_t alignment);
 
   template <CommandWithContext<ArgumentEncodingContext> F>
   void
@@ -134,6 +146,8 @@ public:
 private:
   CommandQueue *queue;
   WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
+  char *cpu_cursor_ = nullptr;
+  char *cpu_end_ = nullptr;
   
   CommandList<ArgumentEncodingContext> list_enc;
   AllocationRefTracking ref_tracker;
@@ -150,6 +164,8 @@ public:
     list_enc.reset();
     ref_tracker.clear();
     attached_cmdbuf = nullptr;
+    cpu_cursor_ = nullptr;
+    cpu_end_ = nullptr;
   }
 };
 
@@ -165,6 +181,7 @@ private:
   std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
   std::atomic_uint64_t ready_for_commit = 1;
   std::atomic_uint64_t chunk_ongoing = 0;
+  uint64_t pending_chunk_event_id_ = 0;
   CpuFence cpu_coherent;
   EventSeqMirror signaled_event_seq;
   CpuFence frame_latency_fence_;
@@ -239,6 +256,13 @@ public:
   uint64_t
   GetCurrentEventSeqId() {
     return current_event_seq_id;
+  };
+
+  uint64_t
+  GetCurrentChunkEventId() {
+    if (!pending_chunk_event_id_)
+      pending_chunk_event_id_ = GetNextEventSeqId();
+    return pending_chunk_event_id_;
   };
 
 

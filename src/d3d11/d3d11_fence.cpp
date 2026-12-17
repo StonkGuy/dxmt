@@ -95,6 +95,7 @@ CreateFence(MTLD3D11Device *pDevice, UINT64 InitialValue, D3D11_FENCE_FLAG Flags
   bool shared = !!(Flags & (D3D11_FENCE_FLAG_SHARED | D3D11_FENCE_FLAG_SHARED_CROSS_ADAPTER));
   auto event = pDevice->GetMTLDevice().newSharedEvent();
   D3DKMT_HANDLE local_kmt = 0;
+#ifdef _WIN32
   if (shared) {
     if (!(pDevice->GetLocalD3DKMT() & 0xc0000000)) {
       ERR("D3D11Fence: Invalid device handle");
@@ -132,6 +133,9 @@ CreateFence(MTLD3D11Device *pDevice, UINT64 InitialValue, D3D11_FENCE_FLAG Flags
       return E_FAIL;
     }
   }
+#else
+  (void)shared;
+#endif
   event.signalValue(InitialValue);
   auto fence = Com(new MTLD3D11FenceImpl(pDevice, std::move(event), local_kmt));
   return fence->QueryInterface(riid, ppFence);

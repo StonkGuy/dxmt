@@ -51,6 +51,10 @@ d3d11_deps = [
   winemetal_dep,
   util_dep ]
 
+if not dxmt_crossbuild
+  d3d11_src += 'd3d11_native_exports.cpp'
+endif
+
 if dxmt_crossbuild
   d3d11_lib = shared_library('d3d11', d3d11_src, d3d10_src, d3d11_res,
     name_prefix         : '',

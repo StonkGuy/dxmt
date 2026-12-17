@@ -285,6 +285,11 @@ public:
   allocateFromBuffer(
       WMT::Reference<WMT::Buffer> &&buffer, void *mapped, unsigned offset, Flags<TextureAllocationFlag> flags
   );
+  Rc<TextureAllocation>
+  allocateIOSurface(
+      Flags<TextureAllocationFlag> flags, uint32_t iosurface_pixel_format, uint32_t bytes_per_element,
+      uint32_t import_mach_port, uint32_t &out_iosurface_id, uint64_t &out_stride, uint64_t &out_alloc_size
+  );
 
   TextureView &view(TextureViewKey key);
   TextureView &view(TextureViewKey key, TextureAllocation *allocation);

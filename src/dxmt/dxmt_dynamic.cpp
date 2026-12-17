@@ -30,8 +30,11 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id) {
     if (entry.will_free_at > coherent_seq_id) {
       break;
     }
-    ret = std::move(entry.allocation);
     fifo.pop();
+    if (entry.allocation->flags().test(BufferAllocationFlag::ExternalShm)) {
+      continue;
+    }
+    ret = std::move(entry.allocation);
     break;
   }
   if (!ret.ptr())

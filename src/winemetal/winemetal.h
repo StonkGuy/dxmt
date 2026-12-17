@@ -2159,4 +2159,13 @@ WINEMETAL_API void MTLTexture_getBytes(
     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
 );
 
+WINEMETAL_API obj_handle_t MTLDevice_newIOSurfaceTexture(
+    obj_handle_t device, struct WMTTextureInfo *info, uint32_t iosurface_pixel_format, uint32_t bytes_per_element,
+    uint32_t import_mach_port, uint32_t *out_iosurface_id, uint64_t *out_stride, uint64_t *out_alloc_size
+);
+
+WINEMETAL_API uint32_t MTLTexture_iosurfaceID(obj_handle_t texture);
+
+WINEMETAL_API mach_port_t MTLTexture_createIOSurfaceMachPort(obj_handle_t texture);
+
 #endif

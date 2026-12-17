@@ -28,6 +28,8 @@
 #include "util_win32_compat.h"
 #ifndef _WIN32
 #include "d3d11_texture_shared_native.hpp"
+#include "util_env.hpp"
+#include <mach/mach.h>
 #include <unistd.h>
 #endif
 
@@ -43,9 +45,9 @@ private:
   D3DKMT_HANDLE local_kmt_ = 0;
   D3DKMT_HANDLE global_kmt_ = 0;
 #ifndef _WIN32
-  /* Native shm sharing: legacy-handle POD returned by GetSharedHandle;
-   * owns its fd.  magic == 0 when this texture is not shared. */
-  shm_texture_pod shm_pod_ = {};
+  /* Native sharing: v2 shm or v3 IOSurface POD returned by GetSharedHandle.
+   * magic == 0 when this texture is not shared. */
+  shm_texture_pod_v3 shm_pod_ = {};
 #endif
 
   using SRVBase =
@@ -168,6 +170,14 @@ public:
   DeviceTexture(
       const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, const shm_texture_pod &pod, MTLD3D11Device *pDevice
   ) :
+      TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice) {
+        this->texture_ = std::move(u_texture);
+        shm_pod_.base = pod;
+      }
+
+  DeviceTexture(
+      const tag_texture::DESC1 *pDesc, Rc<Texture> &&u_texture, const shm_texture_pod_v3 &pod, MTLD3D11Device *pDevice
+  ) :
       TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice),
       shm_pod_(pod) {
         this->texture_ = std::move(u_texture);
@@ -176,8 +186,12 @@ public:
 
   ~DeviceTexture() {
 #ifndef _WIN32
-    if (shm_pod_.magic == DXMT_SHARED_TEXTURE_MAGIC && shm_pod_.fd >= 0)
-      close(shm_pod_.fd);
+    if (shm_pod_.base.magic == DXMT_SHARED_TEXTURE_MAGIC) {
+      if (shm_pod_.base.fd >= 0)
+        close(shm_pod_.base.fd);
+      if (shm_pod_.base.version == DXMT_SHARED_HANDLE_VERSION_V3 && shm_pod_.iosurface_mach_port != 0)
+        mach_port_deallocate(mach_task_self(), static_cast<mach_port_t>(shm_pod_.iosurface_mach_port));
+    }
 #endif
     if (local_kmt_) {
       D3DKMT_DESTROYALLOCATION destroy = {};
@@ -326,7 +340,7 @@ public:
 #ifndef _WIN32
     /* Legacy-handle semantics: the same POD pointer every call, valid for
      * the texture's lifetime, never closed by the caller. */
-    if (shm_pod_.magic == DXMT_SHARED_TEXTURE_MAGIC) {
+    if (shm_pod_.base.magic == DXMT_SHARED_TEXTURE_MAGIC) {
       *pSharedHandle = reinterpret_cast<HANDLE>(&shm_pod_);
       return S_OK;
     }
@@ -445,6 +459,24 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     if constexpr (!std::is_same_v<typename tag::DESC1, D3D11_TEXTURE2D_DESC1>) {
       WARN("DeviceTexture: only Texture2D can be shared natively, creating it unshared");
     } else {
+      constexpr UINT kNptMiscLinearExport = 0x40000000u;
+      bool force_linear =
+          (finalDesc.MiscFlags & kNptMiscLinearExport) != 0 || env::getEnvVar("DXMT_NATIVE_SHARED_LINEAR") == "1";
+      if (!force_linear) {
+        Rc<Texture> iosurf_texture;
+        Rc<TextureAllocation> iosurf_allocation;
+        shm_texture_pod_v3 pod_v3;
+        if (SUCCEEDED(AllocateIOSurfaceTexture2D(
+                pDevice, finalDesc, info, 0, iosurf_texture, iosurf_allocation, pod_v3
+            ))) {
+          texture = std::move(iosurf_texture);
+          initialize(std::move(iosurf_allocation));
+          *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+              ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pod_v3, pDevice))
+          );
+          return S_OK;
+        }
+      }
       Rc<Texture> shm_texture;
       Rc<TextureAllocation> shm_allocation;
       shm_texture_pod pod;
@@ -620,7 +652,20 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
     return S_FALSE;
 
   const auto *pod = reinterpret_cast<const shm_texture_pod *>(hResource);
-  if (pod->magic != DXMT_SHARED_TEXTURE_MAGIC || pod->version != DXMT_SHARED_HANDLE_VERSION || pod->fd < 0) {
+  if (pod->magic != DXMT_SHARED_TEXTURE_MAGIC ||
+      (pod->version != DXMT_SHARED_HANDLE_VERSION && pod->version != DXMT_SHARED_HANDLE_VERSION_V3)) {
+    WARN("ImportSharedTexture: bad shared descriptor");
+    return E_INVALIDARG;
+  }
+
+  const auto *pod_v3 =
+      pod->version == DXMT_SHARED_HANDLE_VERSION_V3 ? reinterpret_cast<const shm_texture_pod_v3 *>(hResource) : nullptr;
+  if (pod_v3) {
+    if (pod_v3->iosurface_mach_port == 0 && pod->fd < 0) {
+      WARN("ImportSharedTexture: v3 descriptor missing IOSurface mach port and shm fd");
+      return E_INVALIDARG;
+    }
+  } else if (pod->fd < 0) {
     WARN("ImportSharedTexture: bad shm descriptor");
     return E_INVALIDARG;
   }
@@ -648,6 +693,19 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
 
   Rc<Texture> texture;
   Rc<TextureAllocation> allocation;
+  if (pod_v3 && pod_v3->iosurface_mach_port != 0) {
+    shm_texture_pod_v3 own_pod_v3;
+    HRESULT hr = AllocateIOSurfaceTexture2D(
+        pDevice, finalDesc, info, pod_v3->iosurface_mach_port, texture, allocation, own_pod_v3
+    );
+    if (FAILED(hr))
+      return hr;
+    texture->rename(std::move(allocation));
+    Com<DeviceTexture<tag_texture_2d>> device_texture =
+        ref(new DeviceTexture<tag_texture_2d>(&finalDesc, std::move(texture), own_pod_v3, pDevice));
+    return device_texture->QueryInterface(riid, ppTexture);
+  }
+
   shm_texture_pod own_pod;
   HRESULT hr = AllocateShmLinearTexture2D(
       pDevice, finalDesc, info, pod->fd, pod->stride, pod->size, pod->offset, texture, allocation, own_pod

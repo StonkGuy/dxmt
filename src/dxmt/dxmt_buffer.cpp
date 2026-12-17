@@ -70,6 +70,21 @@ BufferAllocation::BufferAllocation(
   mappedMemory_ = info_.memory.get_accessible_or_null();
 }
 
+BufferAllocation::BufferAllocation(
+    WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, void *mapped_memory, uint64_t base_offset,
+    uint64_t logical_length, Flags<BufferAllocationFlag> flags
+) :
+    obj_(std::move(buffer)),
+    info_(info),
+    flags_(flags),
+    mappedMemory_(mapped_memory),
+    gpuAddress_(info.gpu_address),
+    suballocation_size_(std::max<uint64_t>(logical_length, 256ull)),
+    suballocation_count_(1),
+    base_offset_(base_offset) {
+  fenceTrackers.resize(1);
+}
+
 void
 BufferAllocation::free() {
   if (placed_buffer) {
@@ -145,7 +160,7 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
     }
     info.usage = usage;
 
-    auto view = allocation->obj_.newTexture(info, 0, total_length);
+    auto view = allocation->obj_.newTexture(info, allocation->base_offset_, total_length);
 
     allocation->cached_view_.push_back(std::make_unique<BufferView>(
         std::move(view), info.gpu_resource_id, allocation->suballocation_size_ / texel_size
@@ -206,6 +221,14 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t hea
   flags.set(BufferAllocationFlag::AllocatedOnHeap);
   return new BufferAllocation(device_, info, flags, heap, heap_offset);
 };
+
+Rc<BufferAllocation>
+Buffer::allocateFromBuffer(
+    WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, void *mapped_memory, uint64_t base_offset,
+    Flags<BufferAllocationFlag> flags
+) {
+  return new BufferAllocation(std::move(buffer), info, mapped_memory, base_offset, length_, flags);
+}
 
 Rc<BufferAllocation>
 Buffer::rename(Rc<BufferAllocation> &&newAllocation) {

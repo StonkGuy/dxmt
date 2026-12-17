@@ -20,10 +20,13 @@ DEFINE_COM_INTERFACE("3a3f085a-d0fe-4324-b0ae-fe04de18571c",
   virtual void SOGetTargetsWithOffsets(UINT NumBuffers, REFIID riid, void ** ppSOTargets, UINT *pOffsets) = 0;
   virtual HRESULT AcquireSync(ID3D11Resource *pResource, UINT64 Key, DWORD dwMilliseconds) = 0;
   virtual HRESULT ReleaseSync(ID3D11Resource *pResource, UINT64 Key) = 0;
+  virtual HRESULT ImportBufferShm(ID3D11Resource *pResource, dxmt::Rc<dxmt::BufferAllocation> &&allocation) = 0;
 };
 
 namespace dxmt {
 
+class BufferAllocation;
+template <typename T> class Rc;
 class MTLCompiledGraphicsPipeline;
 class MTLCompiledComputePipeline;
 class MTLCompiledGeometryPipeline;

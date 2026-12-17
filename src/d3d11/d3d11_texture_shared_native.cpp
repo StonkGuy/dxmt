@@ -199,6 +199,117 @@ AllocateShmLinearTexture2D(
   return S_OK;
 }
 
+static bool
+GetIOSurfaceFormatInfo(WMTPixelFormat fmt, uint32_t &out_fourcc, uint32_t &out_bpe) {
+  switch (ORIGINAL_FORMAT(fmt)) {
+  case WMTPixelFormatBGRA8Unorm:
+  case WMTPixelFormatBGRA8Unorm_sRGB:
+    out_fourcc = 0x42475241u; /* 'BGRA' */
+    out_bpe = 4;
+    return true;
+  case WMTPixelFormatRGBA8Unorm:
+  case WMTPixelFormatRGBA8Unorm_sRGB:
+    out_fourcc = 0x52474241u; /* 'RGBA' */
+    out_bpe = 4;
+    return true;
+  case WMTPixelFormatRGBA16Float:
+    out_fourcc = 0x52476841u; /* 'RGhA' */
+    out_bpe = 8;
+    return true;
+  case WMTPixelFormatRGBA32Float:
+    out_fourcc = 0x52476641u; /* 'RGfA' */
+    out_bpe = 16;
+    return true;
+  case WMTPixelFormatR8Unorm:
+    out_fourcc = 0x4C303038u; /* 'L008' */
+    out_bpe = 1;
+    return true;
+  case WMTPixelFormatRG8Unorm:
+    out_fourcc = 0x32433038u; /* '2C08' */
+    out_bpe = 2;
+    return true;
+  case WMTPixelFormatR16Float:
+    out_fourcc = 0x4C303068u; /* 'L00h' */
+    out_bpe = 2;
+    return true;
+  case WMTPixelFormatRG16Float:
+    out_fourcc = 0x32433068u; /* '2C0h' */
+    out_bpe = 4;
+    return true;
+  case WMTPixelFormatBGR10A2Unorm:
+    out_fourcc = 0x6C313072u; /* 'l10r' */
+    out_bpe = 4;
+    return true;
+  default:
+    return false;
+  }
+}
+
+HRESULT
+AllocateIOSurfaceTexture2D(
+    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info,
+    uint32_t import_mach_port, Rc<Texture> &out_texture, Rc<TextureAllocation> &out_allocation,
+    shm_texture_pod_v3 &out_pod
+) {
+  if (finalDesc.MipLevels != 1 || finalDesc.ArraySize != 1 || finalDesc.SampleDesc.Count > 1 ||
+      (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE)) {
+    return E_FAIL;
+  }
+
+  uint32_t fourcc = 0;
+  uint32_t bpe = 0;
+  if (!GetIOSurfaceFormatInfo(info.pixel_format, fourcc, bpe)) {
+    return E_FAIL;
+  }
+
+  WMTTextureInfo iosurf_info = info;
+  iosurf_info.mach_port = 0;
+  iosurf_info.options = WMTResourceHazardTrackingModeUntracked;
+
+  Flags<TextureAllocationFlag> flags;
+  flags.set(TextureAllocationFlag::Shared);
+  if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
+    flags.set(TextureAllocationFlag::GpuReadonly);
+  if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
+    flags.set(TextureAllocationFlag::ShaderReadonly);
+
+  Rc<Texture> texture = new Texture(iosurf_info, pDevice->GetMTLDevice());
+  uint32_t iosurf_id = 0;
+  uint64_t stride = 0;
+  uint64_t alloc_size = 0;
+  Rc<TextureAllocation> allocation = texture->allocateIOSurface(
+      flags, fourcc, bpe, import_mach_port, iosurf_id, stride, alloc_size
+  );
+  if (!allocation || !allocation->texture()) {
+    return E_FAIL;
+  }
+
+  out_pod = {};
+  out_pod.base.magic = DXMT_SHARED_TEXTURE_MAGIC;
+  out_pod.base.version = DXMT_SHARED_HANDLE_VERSION_V3;
+  out_pod.base.fd = -1;
+  out_pod.base.width = finalDesc.Width;
+  out_pod.base.height = finalDesc.Height;
+  out_pod.base.dxgi_format = finalDesc.Format;
+  out_pod.base.mip_levels = finalDesc.MipLevels;
+  out_pod.base.array_size = finalDesc.ArraySize;
+  out_pod.base.sample_count = finalDesc.SampleDesc.Count;
+  out_pod.base.bind_flags = finalDesc.BindFlags;
+  out_pod.base.misc_flags = finalDesc.MiscFlags;
+  out_pod.base.cpu_access = finalDesc.CPUAccessFlags;
+  out_pod.base.stride = stride;
+  out_pod.base.size = alloc_size;
+  out_pod.base.offset = 0;
+  out_pod.iosurface_id = iosurf_id;
+  out_pod.iosurface_mach_port = static_cast<uint32_t>(allocation->machPort);
+  out_pod.shared_event_mach_port = 0;
+  out_pod.flags = DXMT_SHARED_FLAG_IOSURFACE;
+
+  out_texture = std::move(texture);
+  out_allocation = std::move(allocation);
+  return S_OK;
+}
+
 } // namespace dxmt
 
 #endif /* !_WIN32 */

@@ -476,6 +476,10 @@ public:
   ReleaseSync(ID3D11Resource *pResource, UINT64 Key) override {
     return DXGI_ERROR_INVALID_CALL;
   }
+  HRESULT
+  ImportBufferShm(ID3D11Resource *pResource, Rc<BufferAllocation> &&allocation) override {
+    return E_NOTIMPL;
+  }
 
 private:
   DeferredContextInternalState ctx_state;

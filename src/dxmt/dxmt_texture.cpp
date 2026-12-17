@@ -215,6 +215,22 @@ Texture::allocateFromBuffer(
 }
 
 Rc<TextureAllocation>
+Texture::allocateIOSurface(
+    Flags<TextureAllocationFlag> flags, uint32_t iosurface_pixel_format, uint32_t bytes_per_element,
+    uint32_t import_mach_port, uint32_t &out_iosurface_id, uint64_t &out_stride, uint64_t &out_alloc_size
+) {
+  WMTTextureInfo info = info_;
+  info.mach_port = 0;
+  info.options = WMTResourceHazardTrackingModeUntracked; // StorageModeShared
+  auto tex = device_.newIOSurfaceTexture(
+      info, iosurface_pixel_format, bytes_per_element, import_mach_port, &out_iosurface_id, &out_stride, &out_alloc_size
+  );
+  if (!tex)
+    return {};
+  return new TextureAllocation(this, std::move(tex), info, flags);
+}
+
+Rc<TextureAllocation>
 Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset) {
   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
   WMTTextureInfo info = info_; // copy

@@ -4,6 +4,7 @@
 #import <ColorSync/ColorSync.h>
 #import <CoreFoundation/CFRunLoop.h>
 #import <Metal/Metal.h>
+#import <IOSurface/IOSurface.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
 #include "objc/objc-runtime.h"
@@ -2804,6 +2805,97 @@ _MTLDevice_newSharedTexture(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS
+_MTLDevice_newIOSurfaceTexture(void *obj) {
+#ifdef DXMT_NATIVE
+  struct unixcall_mtldevice_newiosurfacetexture *params = obj;
+  id<MTLDevice> device = (id<MTLDevice>)params->device;
+  struct WMTTextureInfo *info = params->info.ptr;
+  if (!device || !info || !info->width || !info->height || !params->bytes_per_element) {
+    params->ret = 0;
+    return STATUS_SUCCESS;
+  }
+
+  IOSurfaceRef surf = NULL;
+  if (params->import_mach_port != 0) {
+    surf = IOSurfaceLookupFromMachPort((mach_port_t)params->import_mach_port);
+  } else {
+    size_t bpr = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)info->width * params->bytes_per_element);
+    if (!bpr)
+      bpr = (size_t)info->width * params->bytes_per_element;
+    size_t alloc_size = IOSurfaceAlignProperty(kIOSurfaceAllocSize, bpr * (size_t)info->height);
+    if (!alloc_size)
+      alloc_size = bpr * (size_t)info->height;
+    NSMutableDictionary *props = [[NSMutableDictionary alloc] initWithCapacity:6];
+    [props setObject:[NSNumber numberWithUnsignedInteger:info->width] forKey:(id)kIOSurfaceWidth];
+    [props setObject:[NSNumber numberWithUnsignedInteger:info->height] forKey:(id)kIOSurfaceHeight];
+    [props setObject:[NSNumber numberWithUnsignedInteger:params->bytes_per_element] forKey:(id)kIOSurfaceBytesPerElement];
+    [props setObject:[NSNumber numberWithUnsignedInteger:bpr] forKey:(id)kIOSurfaceBytesPerRow];
+    [props setObject:[NSNumber numberWithUnsignedInteger:alloc_size] forKey:(id)kIOSurfaceAllocSize];
+    if (params->iosurface_pixel_format != 0) {
+      [props setObject:[NSNumber numberWithUnsignedInt:params->iosurface_pixel_format]
+                forKey:(id)kIOSurfacePixelFormat];
+    }
+    surf = IOSurfaceCreate((CFDictionaryRef)props);
+    [props release];
+  }
+
+  if (!surf) {
+    params->ret = 0;
+    return STATUS_SUCCESS;
+  }
+
+  MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+  fill_texture_descriptor(desc, info);
+  desc.storageMode = MTLStorageModeShared;
+
+  id<MTLTexture> tex = [device newTextureWithDescriptor:desc iosurface:surf plane:0];
+  [desc release];
+
+  if (tex) {
+    info->gpu_resource_id = [tex gpuResourceID]._impl;
+    info->mach_port = (mach_port_t)IOSurfaceCreateMachPort(surf);
+    params->ret_iosurface_id = (uint32_t)IOSurfaceGetID(surf);
+    params->ret_stride = (uint64_t)IOSurfaceGetBytesPerRow(surf);
+    params->ret_alloc_size = (uint64_t)IOSurfaceGetAllocSize(surf);
+    params->ret = (obj_handle_t)tex;
+  } else {
+    params->ret = 0;
+  }
+  CFRelease(surf);
+#else
+  struct unixcall_mtldevice_newiosurfacetexture *params = obj;
+  params->ret = 0;
+#endif
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLTexture_iosurfaceID(void *obj) {
+  struct unixcall_generic_obj_uint64_ret *params = obj;
+#ifdef DXMT_NATIVE
+  id<MTLTexture> tex = (id<MTLTexture>)params->handle;
+  IOSurfaceRef surf = tex ? [tex iosurface] : NULL;
+  params->ret = surf ? (uint64_t)IOSurfaceGetID(surf) : 0;
+#else
+  params->ret = 0;
+#endif
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLTexture_createIOSurfaceMachPort(void *obj) {
+  struct unixcall_generic_obj_uint64_ret *params = obj;
+#ifdef DXMT_NATIVE
+  id<MTLTexture> tex = (id<MTLTexture>)params->handle;
+  IOSurfaceRef surf = tex ? [tex iosurface] : NULL;
+  params->ret = surf ? (uint64_t)IOSurfaceCreateMachPort(surf) : 0;
+#else
+  params->ret = 0;
+#endif
+  return STATUS_SUCCESS;
+}
+
 /* Private API to register a mach port with the bootstrap server */
 extern kern_return_t bootstrap_register2(mach_port_t bp, name_t service_name, mach_port_t sp, int flags);
 
@@ -2850,15 +2942,22 @@ static NTSTATUS
 _MTLSharedEvent_createMachPort(void *obj) {
   struct unixcall_mtlsharedevent_createmachport *params = obj;
   id<MTLSharedEvent> event = (id<MTLSharedEvent>)params->event;
+  if (!event) {
+    params->ret_mach_port = 0;
+    return STATUS_SUCCESS;
+  }
   MTLSharedEventHandle *handle = [event newSharedEventHandle];
+  if (!handle) {
+    params->ret_mach_port = 0;
+    return STATUS_SUCCESS;
+  }
   mach_port_t port = [handle eventPort];
-  
-  // The eventPort method returns a send right that's owned by the handle.
-  // We need to add our own send right since we're keeping the port but releasing the handle.
-  // This increments the send right count so the port remains valid.
-  mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1);
-  
-  params->ret_mach_port = port;
+  if (port != MACH_PORT_NULL &&
+      mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS) {
+    params->ret_mach_port = port;
+  } else {
+    params->ret_mach_port = 0;
+  }
   [handle release];
   return STATUS_SUCCESS;
 }
@@ -3385,6 +3484,9 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
     &_MTLDevice_newBufferMapped,
+    &_MTLDevice_newIOSurfaceTexture,
+    &_MTLTexture_iosurfaceID,
+    &_MTLTexture_createIOSurfaceMachPort,
 };
 
 #ifndef DXMT_NATIVE
@@ -3536,5 +3638,8 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
     &_MTLDevice_newBufferMapped,
+    &_MTLDevice_newIOSurfaceTexture,
+    &_MTLTexture_iosurfaceID,
+    &_MTLTexture_createIOSurfaceMachPort,
 };
 #endif

@@ -1341,3 +1341,46 @@ MTLDevice_newBufferMapped(obj_handle_t device, struct WMTBufferInfo *info) {
   UNIX_CALL(146, &params);
   return params.ret;
 }
+
+WINEMETAL_API obj_handle_t
+MTLDevice_newIOSurfaceTexture(
+    obj_handle_t device, struct WMTTextureInfo *info, uint32_t iosurface_pixel_format, uint32_t bytes_per_element,
+    uint32_t import_mach_port, uint32_t *out_iosurface_id, uint64_t *out_stride, uint64_t *out_alloc_size
+) {
+  struct unixcall_mtldevice_newiosurfacetexture params;
+  params.device = device;
+  WMT_MEMPTR_SET(params.info, info);
+  params.iosurface_pixel_format = iosurface_pixel_format;
+  params.bytes_per_element = bytes_per_element;
+  params.import_mach_port = import_mach_port;
+  params.ret_iosurface_id = 0;
+  params.ret_stride = 0;
+  params.ret_alloc_size = 0;
+  params.ret = 0;
+  UNIX_CALL(147, &params);
+  if (out_iosurface_id)
+    *out_iosurface_id = params.ret_iosurface_id;
+  if (out_stride)
+    *out_stride = params.ret_stride;
+  if (out_alloc_size)
+    *out_alloc_size = params.ret_alloc_size;
+  return params.ret;
+}
+
+WINEMETAL_API uint32_t
+MTLTexture_iosurfaceID(obj_handle_t texture) {
+  struct unixcall_generic_obj_uint64_ret params;
+  params.handle = texture;
+  params.ret = 0;
+  UNIX_CALL(148, &params);
+  return (uint32_t)params.ret;
+}
+
+WINEMETAL_API mach_port_t
+MTLTexture_createIOSurfaceMachPort(obj_handle_t texture) {
+  struct unixcall_generic_obj_uint64_ret params;
+  params.handle = texture;
+  params.ret = 0;
+  UNIX_CALL(149, &params);
+  return (mach_port_t)params.ret;
+}

@@ -435,6 +435,18 @@ struct unixcall_mtldevice_newicb {
   obj_handle_t ret;
 };
 
+struct unixcall_mtldevice_newiosurfacetexture {
+  obj_handle_t device;
+  struct WMTMemoryPointer info;
+  uint32_t iosurface_pixel_format;
+  uint32_t bytes_per_element;
+  uint32_t import_mach_port;
+  uint32_t ret_iosurface_id;
+  uint64_t ret_stride;
+  uint64_t ret_alloc_size;
+  obj_handle_t ret;
+};
+
 #pragma pack(pop)
 
 #endif

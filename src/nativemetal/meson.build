@@ -11,6 +11,7 @@ winemetal_ld_args = [
   '-framework', 'MetalFX', '-weak_framework', 'Foundation',
   '-weak_framework', 'CoreGraphics', '-weak_framework', 'QuartzCore',
   '-weak_framework', 'ColorSync',   '-weak_framework', 'Cocoa',
+  '-weak_framework', 'IOSurface',
   '-lsqlite3',
 ]
 

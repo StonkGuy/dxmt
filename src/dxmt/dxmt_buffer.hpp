@@ -41,6 +41,7 @@ enum class BufferAllocationFlag : uint32_t {
   SuballocateFromOnePage = 5,
   CpuPlaced = 6,
   AllocatedOnHeap = 7,
+  ExternalShm = 8,
 };
 
 struct BufferViewKey {
@@ -122,7 +123,7 @@ public:
 
   uint64_t
   currentSuballocationOffset() const noexcept {
-    return current_suballocation_ * suballocation_size_;
+    return base_offset_ + current_suballocation_ * suballocation_size_;
   }
 
   uint64_t
@@ -140,7 +141,7 @@ public:
       memcpy(reinterpret_cast<char *>(mappedMemory_) + suballocation * suballocation_size_ + offset, data, length);
       return;
     }
-    obj_.updateContents(suballocation * suballocation_size_ + offset, data, length);
+    obj_.updateContents(base_offset_ + suballocation * suballocation_size_ + offset, data, length);
   }
 
   DXMT_RESOURCE_RESIDENCY_STATE residencyState;
@@ -151,6 +152,10 @@ private:
   BufferAllocation(
       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
       uint64_t heap_offset
+  );
+  BufferAllocation(
+      WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, void *mapped_memory, uint64_t base_offset,
+      uint64_t logical_length, Flags<BufferAllocationFlag> flags
   );
   void free();
 
@@ -167,6 +172,7 @@ private:
   uint32_t current_suballocation_ = 0;
   uint32_t suballocation_size_;
   uint32_t suballocation_count_ = 1;
+  uint64_t base_offset_ = 0;
 
   void * placed_buffer = nullptr;
 };
@@ -185,6 +191,10 @@ public:
 
   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags);
   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset);
+  Rc<BufferAllocation> allocateFromBuffer(
+      WMT::Reference<WMT::Buffer> &&buffer, const WMTBufferInfo &info, void *mapped_memory, uint64_t base_offset,
+      Flags<BufferAllocationFlag> flags
+  );
 
   Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
 

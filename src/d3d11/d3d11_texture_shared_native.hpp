@@ -24,8 +24,11 @@ namespace dxmt {
 /* The GetSharedHandle/OpenSharedResource wire format is the embedder
  * handle type; alias it so the internal code has one source of truth. */
 using shm_texture_pod = dxmt_shared_texture_handle;
+using shm_texture_pod_v3 = dxmt_shared_texture_handle_v3;
 
 static_assert(sizeof(shm_texture_pod) == 72, "wire format");
+static_assert(sizeof(shm_texture_pod_v3) == 88, "v3 wire format");
+static_assert(offsetof(shm_texture_pod_v3, base) == 0, "v3 base offset");
 
 /*
  * Build a linear shm-backed texture for `finalDesc` (already normalized by
@@ -45,6 +48,12 @@ HRESULT AllocateShmLinearTexture2D(
     MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info, int import_fd,
     uint64_t import_stride, uint64_t import_size, uint64_t import_offset, Rc<Texture> &out_texture,
     Rc<TextureAllocation> &out_allocation, shm_texture_pod &out_pod
+);
+
+HRESULT AllocateIOSurfaceTexture2D(
+    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info,
+    uint32_t import_mach_port, Rc<Texture> &out_texture, Rc<TextureAllocation> &out_allocation,
+    shm_texture_pod_v3 &out_pod
 );
 
 } // namespace dxmt

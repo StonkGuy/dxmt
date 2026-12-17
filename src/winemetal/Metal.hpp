@@ -294,6 +294,16 @@ public:
     data.set((void *)pixelBytes);
     return MTLTexture_getBytes(handle, origin, size, level, slice, data, bytesPerRow, bytesPerImage);
   }
+
+  uint32_t
+  iosurfaceID() const {
+    return MTLTexture_iosurfaceID(handle);
+  }
+
+  mach_port_t
+  createIOSurfaceMachPort() const {
+    return MTLTexture_createIOSurfaceMachPort(handle);
+  }
 };
 
 class Buffer : public Resource {
@@ -1003,6 +1013,17 @@ public:
   Reference<Texture>
   newSharedTexture(WMTTextureInfo &info) {
     return Reference<Texture>(MTLDevice_newSharedTexture(handle, &info));
+  }
+
+  Reference<Texture>
+  newIOSurfaceTexture(
+      WMTTextureInfo &info, uint32_t iosurface_pixel_format, uint32_t bytes_per_element, uint32_t import_mach_port,
+      uint32_t *out_iosurface_id, uint64_t *out_stride, uint64_t *out_alloc_size
+  ) {
+    return Reference<Texture>(MTLDevice_newIOSurfaceTexture(
+        handle, &info, iosurface_pixel_format, bytes_per_element, import_mach_port, out_iosurface_id, out_stride,
+        out_alloc_size
+    ));
   }
 
   Reference<CounterSampleBuffer>

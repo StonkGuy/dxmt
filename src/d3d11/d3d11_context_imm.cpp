@@ -703,6 +703,41 @@ public:
     );
   }
 
+  HRESULT
+  ImportBufferShm(ID3D11Resource *pResource, Rc<BufferAllocation> &&allocation) override {
+    std::lock_guard<d3d11_device_mutex> lock(mutex);
+    if (!pResource || !allocation)
+      return E_INVALIDARG;
+    auto common = GetResourceCommon(pResource);
+    auto buffer = common->buffer();
+    if (!buffer)
+      return E_INVALIDARG;
+
+    UINT buffer_length = 0;
+    UINT bind_flag = common->bindFlags();
+    if (bind_flag & D3D11_BIND_VERTEX_BUFFER)
+      state_.InputAssembler.VertexBuffers.set_dirty();
+    if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
+      for (auto &stage : state_.ShaderStages)
+        stage.ConstantBuffers.set_dirty();
+    }
+    if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
+      for (auto &stage : state_.ShaderStages)
+        stage.SRVs.set_dirty();
+    }
+    if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
+      dynamic->updateImmediateName(cmd_queue.CurrentSeqId(), Rc(allocation), 0, false);
+    }
+
+    EmitST([allocation = std::move(allocation), buffer = Rc(buffer)](ArgumentEncodingContext &enc) mutable {
+      allocation->useSuballocation(0);
+      auto old = buffer->rename(std::move(allocation));
+      if (old)
+        enc.retainAllocation(old.ptr());
+    });
+    return S_OK;
+  }
+
 private:
   std::vector<Com<MTLD3D11OcclusionQuery>> pending_occlusion_queries;
   CommandQueue &cmd_queue;

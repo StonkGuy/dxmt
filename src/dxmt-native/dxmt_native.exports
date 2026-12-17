@@ -29,3 +29,7 @@ _dxmt_event_clear
 _dxmt_event_close
 _dxmt_event_dup_fd
 _dxmt_event_wait
+_dxmt_texture_iosurface_id
+_dxmt_texture_create_iosurface_mach_port
+_dxmt_fence_create_shared_event_mach_port
+_dxmt_buffer_import_shm

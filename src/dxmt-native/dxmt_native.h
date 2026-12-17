@@ -44,6 +44,9 @@ dxmt_wait_status dxmt_event_wait(void* handle, uint64_t timeout_ns);
 
 #define DXMT_SHARED_TEXTURE_MAGIC 0x58544D44u /* 'DMTX' */
 #define DXMT_SHARED_HANDLE_VERSION 2u
+#define DXMT_SHARED_HANDLE_VERSION_V3 3u
+#define DXMT_SHARED_FLAG_IOSURFACE    (1u << 0)
+#define DXMT_SHARED_FLAG_SHARED_EVENT (1u << 1)
 
 typedef struct dxmt_shared_texture_handle {
     uint32_t magic;         /* DXMT_SHARED_TEXTURE_MAGIC */
@@ -61,6 +64,31 @@ typedef struct dxmt_shared_texture_handle {
                                object backs the heap). Not necessarily
                                page-aligned. */
 } dxmt_shared_texture_handle;
+
+typedef struct dxmt_shared_texture_handle_v3 {
+    dxmt_shared_texture_handle base;
+    uint32_t iosurface_id;
+    uint32_t iosurface_mach_port;
+    uint32_t shared_event_mach_port;
+    uint32_t flags;
+} dxmt_shared_texture_handle_v3;
+
+/* == Direct Metal / SHM embedder interop =================================== */
+
+/* Return the IOSurfaceID backing an ID3D11Texture2D* (or 0 if not IOSurface-backed). */
+uint32_t dxmt_texture_iosurface_id(void *texture);
+
+/* Create a new Mach send right for the IOSurface backing an ID3D11Texture2D*
+ * (caller owns the right and must mach_port_deallocate it), or 0. */
+uint32_t dxmt_texture_create_iosurface_mach_port(void *texture);
+
+/* Create a new Mach send right for the MTLSharedEvent backing an ID3D11Fence*
+ * (caller owns the right and must mach_port_deallocate it), or 0. */
+uint32_t dxmt_fence_create_shared_event_mach_port(void *fence);
+
+/* Alias a persistent SHM fd slice directly into an ID3D11Buffer* without copies.
+ * Returns S_OK (0) on success or a negative HRESULT on failure. */
+int32_t dxmt_buffer_import_shm(void *device, void *resource, int fd, uint64_t offset, uint64_t size);
 
 #ifdef __cplusplus
 }

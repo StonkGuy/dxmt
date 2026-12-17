@@ -183,6 +183,67 @@ OptimizeClearToDiscard(ClearData *clear, const DiscardData *discard) {
 }
 
 /**
+ * Folds a Clear depth/stencil encoder into a subsequent Render encoder only when
+ * every cleared plane in `clear->clear_dsv` matches a writable DSV plane.
+ * Read-only planes are never folded (they use WMTStoreActionDontCare), and a
+ * combined `clear_dsv == 3` clear is never partially folded so `clear->fence_update`
+ * is never dropped.
+ */
+template <typename ClearData, typename RenderData, typename DepthMatchFn, typename StencilMatchFn>
+inline bool
+TryFoldClearDepthStencilIntoRender(
+    ClearData *clear, RenderData *render, DepthMatchFn &&match_depth, StencilMatchFn &&match_stencil
+) {
+  if (!clear->clear_dsv || render->render_target_array_length != clear->array_length)
+    return false;
+
+  const bool need_depth = (clear->clear_dsv & 1) != 0;
+  const bool need_stencil = (clear->clear_dsv & 2) != 0;
+
+  auto *depth_attachment =
+      (need_depth && !(render->dsv_readonly_flags & 1)) ? match_depth(clear, render) : nullptr;
+  auto *stencil_attachment =
+      (need_stencil && !(render->dsv_readonly_flags & 2)) ? match_stencil(clear, render) : nullptr;
+
+  if ((need_depth && !depth_attachment) || (need_stencil && !stencil_attachment))
+    return false;
+
+  if (depth_attachment) {
+    if (depth_attachment->load_action == WMTLoadActionLoad) {
+      depth_attachment->clear_depth = clear->depth_stencil.first;
+      depth_attachment->load_action = WMTLoadActionClear;
+    }
+    depth_attachment->store_action = WMTStoreActionStore;
+    render->depth_written = true;
+    clear->clear_dsv &= ~1;
+  }
+  if (stencil_attachment) {
+    if (stencil_attachment->load_action == WMTLoadActionLoad) {
+      stencil_attachment->clear_stencil = clear->depth_stencil.second;
+      stencil_attachment->load_action = WMTLoadActionClear;
+    }
+    stencil_attachment->store_action = WMTStoreActionStore;
+    render->stencil_written = true;
+    clear->clear_dsv &= ~2;
+  }
+  return clear->clear_dsv == 0;
+}
+
+template <typename ClearData, typename RenderData>
+inline bool
+TryFoldClearDepthStencilIntoRender(ClearData *clear, RenderData *render) {
+  return TryFoldClearDepthStencilIntoRender(
+      clear, render,
+      [](ClearData *c, RenderData *r) {
+        return (!(r->dsv_readonly_flags & 1) && r->depth.attachment == c->attachment) ? &r->depth : nullptr;
+      },
+      [](ClearData *c, RenderData *r) {
+        return (!(r->dsv_readonly_flags & 2) && r->stencil.attachment == c->attachment) ? &r->stencil : nullptr;
+      }
+  );
+}
+
+/**
  * Safely applies OptimizeClearToDiscard between encoders[clear_idx] and
  * encoders[discard_idx] while preserving Metal fence invariants (including
  * FenceLocalityCheck's WEAK_FENCE_MASK 64-encoder lookback).

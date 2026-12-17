@@ -42,6 +42,7 @@ public:
       std::lock_guard<dxmt::mutex> lock(mutex_);
       pending_add_.clear();
       tracked_.clear();
+      epoch_closing_seq_.clear();
       evicting_ = false;
       pending_removals_ = 0;
       pending_removal_bytes_ = 0;
@@ -219,16 +220,21 @@ public:
   }
 
   size_t
-  advanceEpochAndEvict(uint64_t coherent_seq) {
+  advanceEpochAndEvict(uint64_t coherent_seq, uint64_t current_seq) {
     std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
     std::vector<WMT::Allocation> evict_list;
     std::vector<WMT::Allocation> adds;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
-      uint64_t new_epoch = current_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+      uint64_t old_epoch = current_epoch_.fetch_add(1, std::memory_order_acq_rel);
+      uint64_t new_epoch = old_epoch + 1;
+      epoch_closing_seq_[old_epoch] = current_seq;
       if (new_epoch < 3)
         return 0;
       uint64_t cutoff_epoch = new_epoch - 1;
+      auto closing_it = epoch_closing_seq_.find(cutoff_epoch - 1);
+      if (closing_it == epoch_closing_seq_.end() || closing_it->second > coherent_seq)
+        return 0;
       auto is_pending_add = [this](obj_handle_t handle) {
         for (const auto &pending : pending_add_) {
           if (pending.handle == handle)
@@ -248,6 +254,12 @@ public:
         }
       }
       min_resident_epoch_.store(cutoff_epoch, std::memory_order_release);
+      for (auto eit = epoch_closing_seq_.begin(); eit != epoch_closing_seq_.end();) {
+        if (eit->first < cutoff_epoch - 1)
+          eit = epoch_closing_seq_.erase(eit);
+        else
+          ++eit;
+      }
       if (evict_list.empty())
         return 0;
       evicting_ = true;
@@ -379,6 +391,7 @@ private:
   ResidencyBudget budget_{};
   std::vector<WMT::Allocation> pending_add_;
   std::unordered_map<obj_handle_t, TrackedEntry> tracked_;
+  std::unordered_map<uint64_t, uint64_t> epoch_closing_seq_;
   std::atomic<uint64_t> current_epoch_{1};
   std::atomic<uint64_t> min_resident_epoch_{1};
   bool evicting_ = false;

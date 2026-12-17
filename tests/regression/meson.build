@@ -147,6 +147,7 @@ test('track-a-opt', executable('track-a-opt',
        meson.current_source_dir() / '../../src/d3d11/d3d11_context_impl.cpp',
        meson.current_source_dir() / '../../src/d3d11/d3d11_context_imm.cpp',
        meson.current_source_dir() / '../../src/dxmt/dxmt_command_queue.cpp',
+       meson.current_source_dir() / '../../src/dxmt/dxmt_command.cpp',
      ], timeout: 30)
 if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])

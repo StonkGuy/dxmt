@@ -4,6 +4,7 @@
 #include "../../src/dxmt/dxmt_deptrack.hpp"
 #include "../../src/dxmt/dxmt_dynamic.hpp"
 #include "../../src/dxmt/dxmt_pipeline_catalog.hpp"
+#include "../../src/dxmt/dxmt_render_pass_opt.hpp"
 #include "../../src/dxmt/dxmt_residency.hpp"
 #include "../../src/dxmt/dxmt_resource_initializer.hpp"
 #include "../../src/dxmt/dxmt_ring_bump_allocator.hpp"
@@ -23,6 +24,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -46,10 +48,12 @@ struct MockObj {
   uint32_t refcount = 1;
   uint64_t gpu_address = 0;
   std::vector<uint8_t> storage;
+  void *placed_ptr = nullptr;
 };
 
 static uint64_t g_next_handle = 1000;
 static std::unordered_map<obj_handle_t, MockObj> g_objs;
+static std::unordered_map<void *, obj_handle_t> g_placed_buffers;
 static std::unordered_map<obj_handle_t, uint64_t> g_event_signaled;
 static std::unordered_map<obj_handle_t, std::unordered_set<obj_handle_t>> g_staged_residency;
 static std::unordered_map<obj_handle_t, std::unordered_set<obj_handle_t>> g_committed_residency;
@@ -124,6 +128,8 @@ aligned_malloc(size_t size, size_t alignment) {
 
 void
 aligned_free(void *ptr) {
+  if (ptr)
+    assert(!g_placed_buffers.contains(ptr));
   std::free(ptr);
 }
 
@@ -148,7 +154,10 @@ NSObject_release(obj_handle_t obj) {
     return;
   assert(it->second.refcount > 0);
   if (--it->second.refcount == 0) {
-    if (it->second.kind == ObjKind::Buffer && g_live_zero_buffers > 0 && it->second.storage.empty())
+    if (it->second.placed_ptr)
+      g_placed_buffers.erase(it->second.placed_ptr);
+    if (it->second.kind == ObjKind::Buffer && g_live_zero_buffers > 0 && it->second.storage.empty() &&
+        !it->second.placed_ptr)
       --g_live_zero_buffers;
     g_objs.erase(it);
   }
@@ -232,6 +241,8 @@ MTLDevice_newBuffer(obj_handle_t, struct WMTBufferInfo *info) {
   obj_handle_t h = alloc_obj(ObjKind::Buffer);
   auto &o = g_objs.at(h);
   if (info->memory.ptr) {
+    o.placed_ptr = info->memory.ptr;
+    g_placed_buffers[o.placed_ptr] = h;
     info->gpu_address = o.gpu_address;
   } else if ((info->options & 0xf0u) != WMTResourceStorageModePrivate) {
     o.storage.assign(static_cast<size_t>(info->length), 0);
@@ -461,28 +472,109 @@ test_ring_bump_and_idle_trimming() {
 
   WMT::Device dev(alloc_obj(ObjKind::Queue));
 
-  // RingBumpState: MRU reuse + oversized eviction + sweep keeping at most 1 warm block.
+  // RingBumpState: value snapshot isolation across concurrent free_blocks(),
+  // MRU reuse, oversized eviction, sweep keeping at most 1 warm block, and
+  // StagingBufferBlockAllocator::Block::operator= release ordering.
   {
     RingBumpState<StagingBufferBlockAllocator, 4096> ring(
         StagingBufferBlockAllocator(dev, WMTResourceStorageModeShared, false)
     );
     auto [b1, o1] = ring.allocate(1, 0, 3000, 16);
-    auto [b2, o2] = ring.allocate(2, 0, 3000, 16);
-    auto [b3, o3] = ring.allocate(3, 0, 3000, 16);
+    auto [b2, o2] = ring.allocate(2, 0, 5000, 16); // oversized in middle of deque
+    auto [b3, o3] = ring.allocate(5, 0, 3000, 16); // live at back()
     obj_handle_t h3 = b3.buffer.handle;
+    void *m3 = b3.mapped_address;
     assert(b1.buffer.handle != b2.buffer.handle && b2.buffer.handle != h3);
-    // MRU reuse when coherent_id == 3 picks b3 (most recently used at back).
-    auto [reused, roff] = ring.allocate(4, 3, 3000, 16);
-    assert(reused.buffer.handle == h3 && roff == 0);
+    // Erasing interior element b2 shifts fifo.back(); value snapshot b3 must remain intact!
+    ring.free_blocks(2);
+    assert(b3.buffer.handle == h3 && b3.mapped_address == m3 && o3 == 0);
+
     // Oversized block is dropped immediately on free_blocks when coherent.
-    auto [big, boff] = ring.allocate(5, 3, 8192, 16);
+    auto [big, boff] = ring.allocate(6, 5, 8192, 16);
     obj_handle_t big_h = big.buffer.handle;
     assert(boff == 0);
-    ring.free_blocks(5);
+    ring.free_blocks(6);
     assert(g_objs.find(big_h) == g_objs.end());
+    // MRU reuse when coherent_id == 6 picks remaining standard block at back.
+    auto [reused, roff] = ring.allocate(7, 6, 3000, 16);
+    assert(reused.buffer.handle == h3 && roff == 0);
     // Idle > 60 chunks sweeps extra blocks down to at most 1 warm block.
-    ring.free_blocks(5 + 62);
+    ring.free_blocks(7 + 62);
     ring.free_blocks(~0ull);
+  }
+
+  // StagingBufferBlockAllocator::Block::operator= releases MTLBuffer strictly before aligned_free(placed_address).
+  {
+    StagingBufferBlockAllocator placed_alloc(dev, WMTResourceStorageModeShared, true);
+    auto blk_a = placed_alloc.allocate(1024);
+    auto blk_b = placed_alloc.allocate(1024);
+    void *old_placed = blk_a.placed_address;
+    assert(old_placed != nullptr && g_placed_buffers.contains(old_placed));
+    blk_a = std::move(blk_b);
+    assert(!g_placed_buffers.contains(old_placed));
+  }
+
+  // Multi-threaded RingBumpState allocate() vs concurrent free_blocks() interior deque erasures.
+  {
+    struct ConcurrentSnapAlloc {
+      struct Block {
+        std::vector<uint8_t> *buf = nullptr;
+        uint64_t id = 0;
+        struct BlockView {
+          uint8_t *data = nullptr;
+          uint64_t id = 0;
+          bool is_valid() const noexcept { return data != nullptr; }
+        };
+        Block() = default;
+        explicit Block(size_t sz, uint64_t bid) : buf(new std::vector<uint8_t>(sz, 0)), id(bid) {}
+        Block(const Block &) = delete;
+        Block &operator=(const Block &) = delete;
+        Block(Block &&o) noexcept : buf(o.buf), id(o.id) {
+          o.buf = nullptr;
+          o.id = 0;
+        }
+        Block &operator=(Block &&o) noexcept {
+          if (this != &o) {
+            delete buf;
+            buf = o.buf;
+            id = o.id;
+            o.buf = nullptr;
+            o.id = 0;
+          }
+          return *this;
+        }
+        ~Block() { delete buf; }
+        BlockView snapshot() const noexcept { return {buf ? buf->data() : nullptr, id}; }
+        bool is_valid() const noexcept { return buf != nullptr; }
+      };
+      std::atomic<uint64_t> *next_id = nullptr;
+      Block allocate(size_t sz) { return Block(sz, next_id->fetch_add(1, std::memory_order_relaxed)); }
+    };
+
+    std::atomic<uint64_t> alloc_id{1};
+    RingBumpState<ConcurrentSnapAlloc, 64> mt_ring{ConcurrentSnapAlloc{&alloc_id}};
+    std::atomic<uint64_t> prod_seq{1};
+    std::atomic<bool> done{false};
+    std::thread reaper([&]() {
+      while (!done.load(std::memory_order_acquire)) {
+        uint64_t cur = prod_seq.load(std::memory_order_acquire);
+        if (cur > 8)
+          mt_ring.free_blocks(cur - 8);
+        std::this_thread::yield();
+      }
+    });
+    for (uint64_t s = 1; s <= 400; ++s) {
+      size_t req = (s % 5 == 0) ? 96 : 48; // mix standard and oversized blocks to force interior erases
+      uint64_t cur = prod_seq.load(std::memory_order_relaxed);
+      uint64_t coh = cur > 10 ? cur - 10 : 0;
+      auto [snap, off] = mt_ring.allocate(s, coh, req, 16);
+      assert(snap.is_valid() && snap.data != nullptr && snap.id != 0);
+      snap.data[off] = static_cast<uint8_t>(s & 0xffu);
+      prod_seq.store(s, std::memory_order_release);
+    }
+    done.store(true, std::memory_order_release);
+    reaper.join();
+    mt_ring.free_blocks(~0ull);
   }
 
   // StagingResource & DynamicBuffer & RenamableTexturePool idle trimming (> 120).
@@ -584,38 +676,121 @@ test_residency_lru_eviction() {
   tracker->commit();
   assert(tracker->residentBytes() == 9216);
 
-  // Epoch 1 -> 2 (cutoff 1; nothing < 1 evicted).
-  assert(tracker->advanceEpochAndEvict(10) == 0);
+  // Epoch 1 -> 2, closing epoch 1 at current_seq = 10.
+  assert(tracker->advanceEpochAndEvict(10, 10) == 0);
   // Touch hot in epoch 2.
   assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 20));
   assert(!alloc_cold->isResidentInCurrentEpoch(tracker.ptr()));
   assert(alloc_hot->isResidentInCurrentEpoch(tracker.ptr()));
 
-  // Epoch 2 -> 3 with coherent_seq = 5 (too low for seq 10): cold not yet evicted!
-  assert(tracker->advanceEpochAndEvict(5) == 0);
-  // Advance epoch 3 -> 4 with coherent_seq = 25: cold (epoch 1 < 3, seq 10 <= 25) is evicted, hot (epoch 2? wait: 2 < 3 also evicted unless touched in 3)
-  // Re-touch hot in epoch 3 first so only cold is stale!
-  assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 22));
-  assert(tracker->advanceEpochAndEvict(25) == 1);
+  // Epoch 2 -> 3 with coherent_seq = 5 (too low for epoch 1 closing seq 10): cold not yet evicted!
+  assert(tracker->advanceEpochAndEvict(5, 25) == 0);
+  // Re-touch hot in epoch 3 first so only cold is stale; epoch 2 closes at seq 25.
+  assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 25));
+  // Even if entry last_used_seq <= coherent_seq, eviction waits until closing_seq[cutoff_epoch - 1] <= coherent_seq!
+  assert(tracker->advanceEpochAndEvict(20, 40) == 0);
+  // Re-touch hot in epoch 4 so epoch 3 closes at seq 40, then evict with coherent_seq = 40 >= epoch_closing_seq[2] (25) and [3] (40).
+  assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 40));
+  assert(tracker->advanceEpochAndEvict(40, 45) == 1);
   assert(tracker->residentBytes() == 5120); // pinned(1024) + hot(4096)
   assert(!g_committed_residency[kSet].contains(alloc_cold->buffer().handle));
   assert(g_committed_residency[kSet].contains(alloc_hot->buffer().handle));
   assert(g_committed_residency[kSet].contains(pinned.handle));
 
   // Evicted cold allocation refreshes cleanly and re-adds when needed again.
-  assert(!alloc_cold->refreshResidencyEpoch(tracker.ptr(), 30));
-  assert(alloc_cold->tryUseResidencySet(tracker.ptr(), alloc_cold->buffer(), 4096, 30));
+  assert(!alloc_cold->refreshResidencyEpoch(tracker.ptr(), 50));
+  assert(alloc_cold->tryUseResidencySet(tracker.ptr(), alloc_cold->buffer(), 4096, 50));
   tracker->commit();
   assert(tracker->residentBytes() == 9216);
   assert(g_committed_residency[kSet].contains(alloc_cold->buffer().handle));
 
   // Releasing cold after manual eviction does not double-remove or double-decrement.
-  assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 31));
-  tracker->advanceEpochAndEvict(40); // leaves 3 -> cutoff 4? No, epoch 5 -> cutoff 4, evicts cold (epoch 4? cold was added at epoch 4, keep until next).
+  assert(alloc_hot->refreshResidencyEpoch(tracker.ptr(), 55));
+  tracker->advanceEpochAndEvict(55, 60);
   uint32_t removes_before_drop = g_residency_remove_calls;
   alloc_cold = nullptr; // either in GlobalBufferPool or removed; verify no negative underflow
   assert(tracker->residentBytes() <= 9216);
   (void)removes_before_drop;
+}
+
+void
+test_readonly_dsv_clear_non_folding() {
+  using namespace dxmt;
+  struct MockAtt {
+    void *attachment = nullptr;
+    WMTLoadAction load_action = WMTLoadActionLoad;
+    WMTStoreAction store_action = WMTStoreActionDontCare;
+    float clear_depth = 0.0f;
+    uint8_t clear_stencil = 0;
+  };
+  struct MockClear {
+    void *attachment = nullptr;
+    uint32_t clear_dsv = 0;
+    uint16_t array_length = 0;
+    std::pair<float, uint8_t> depth_stencil{1.0f, 0x5au};
+  };
+  struct MockRender {
+    uint16_t render_target_array_length = 0;
+    uint8_t dsv_readonly_flags = 0;
+    bool depth_written = false;
+    bool stencil_written = false;
+    MockAtt depth{};
+    MockAtt stencil{};
+  };
+
+  int tex_obj = 1;
+  void *dsv_ptr = &tex_obj;
+
+  // 1. Read-only depth (dsv_readonly_flags = 1) must NOT fold clear_dsv = 1.
+  {
+    MockClear clr{dsv_ptr, 1, 0, {1.0f, 0}};
+    MockRender rnd{0, 1, false, false, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionDontCare}, {}};
+    assert(!TryFoldClearDepthStencilIntoRender(&clr, &rnd));
+    assert(clr.clear_dsv == 1);
+    assert(rnd.depth.load_action == WMTLoadActionLoad);
+    assert(rnd.depth.store_action == WMTStoreActionDontCare);
+    assert(!rnd.depth_written);
+  }
+
+  // 2. Read-only stencil (dsv_readonly_flags = 2) must NOT fold clear_dsv = 2.
+  {
+    MockClear clr{dsv_ptr, 2, 0, {0.0f, 7}};
+    MockRender rnd{0, 2, false, false, {}, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionDontCare}};
+    assert(!TryFoldClearDepthStencilIntoRender(&clr, &rnd));
+    assert(clr.clear_dsv == 2);
+    assert(rnd.stencil.load_action == WMTLoadActionLoad);
+    assert(!rnd.stencil_written);
+  }
+
+  // 3. Combined clear_dsv == 3 with writable depth + read-only stencil must NOT partially fold depth.
+  {
+    MockClear clr{dsv_ptr, 3, 0, {1.0f, 9}};
+    MockRender rnd{0, 2, false, false, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionStore}, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionDontCare}};
+    assert(!TryFoldClearDepthStencilIntoRender(&clr, &rnd));
+    assert(clr.clear_dsv == 3);
+    assert(rnd.depth.load_action == WMTLoadActionLoad && !rnd.depth_written);
+    assert(rnd.stencil.load_action == WMTLoadActionLoad && !rnd.stencil_written);
+  }
+
+  // 4. Combined clear_dsv == 3 with writable depth + unmatched stencil must NOT partially fold depth.
+  {
+    MockClear clr{dsv_ptr, 3, 0, {1.0f, 9}};
+    MockRender rnd{0, 0, false, false, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionStore}, {nullptr, WMTLoadActionLoad, WMTStoreActionDontCare}};
+    assert(!TryFoldClearDepthStencilIntoRender(&clr, &rnd));
+    assert(clr.clear_dsv == 3);
+    assert(rnd.depth.load_action == WMTLoadActionLoad && !rnd.depth_written);
+  }
+
+  // 5. Combined clear_dsv == 3 with both writable depth and stencil folds cleanly.
+  {
+    MockClear clr{dsv_ptr, 3, 0, {0.5f, 0x2au}};
+    MockRender rnd{0, 0, false, false, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionDontCare}, {dsv_ptr, WMTLoadActionLoad, WMTStoreActionDontCare}};
+    assert(TryFoldClearDepthStencilIntoRender(&clr, &rnd));
+    assert(clr.clear_dsv == 0);
+    assert(rnd.depth.load_action == WMTLoadActionClear && rnd.depth.store_action == WMTStoreActionStore && rnd.depth_written);
+    assert(rnd.stencil.load_action == WMTLoadActionClear && rnd.stencil.store_action == WMTStoreActionStore && rnd.stencil_written);
+    assert(rnd.depth.clear_depth == 0.5f && rnd.stencil.clear_stencil == 0x2au);
+  }
 }
 
 void
@@ -694,13 +869,14 @@ test_exportable_texture1_interface() {
 
 void
 test_structural_checks(int argc, char **argv) {
-  assert(argc >= 7);
+  assert(argc >= 8);
   std::string winemetal_unix = read_text(argv[1]);
   std::string cache_c = read_text(argv[2]);
   std::string dxmt_ctx = read_text(argv[3]);
   std::string d3d11_impl = read_text(argv[4]);
   std::string d3d11_imm = read_text(argv[5]);
   std::string cmd_queue = read_text(argv[6]);
+  std::string dxmt_cmd = read_text(argv[7]);
 
   assert(winemetal_unix.find("MTLPipelineOptionFailOnBinaryArchiveMiss") != std::string::npos);
   assert(winemetal_unix.find("wmt_binary_archive_queue") != std::string::npos);
@@ -709,10 +885,14 @@ test_structural_checks(int argc, char **argv) {
   assert(cache_c.find("CACHE_READER_POOL_SIZE") != std::string::npos);
   assert(cache_c.find("PRAGMA journal_mode=WAL;") != std::string::npos);
   assert(cache_c.find("BEGIN IMMEDIATE;") != std::string::npos);
+  assert(cache_c.find("ROLLBACK;") != std::string::npos);
+  assert(cache_c.find("_opening_count") != std::string::npos);
+  assert(cache_c.find("@autoreleasepool") != std::string::npos);
 
   assert(dxmt_ctx.find("WMTComputeCommandMemoryBarrier") != std::string::npos);
   assert(dxmt_ctx.find("DowngradeStoreActionOnClear") != std::string::npos);
   assert(dxmt_ctx.find("pendingStores") != std::string::npos);
+  assert(dxmt_ctx.find("TryFoldClearDepthStencilIntoRender") != std::string::npos);
 
   assert(d3d11_impl.find("discardTexture") != std::string::npos);
   assert(d3d11_impl.find("WMTStoreActionDontCare") != std::string::npos);
@@ -722,6 +902,9 @@ test_structural_checks(int argc, char **argv) {
   assert(d3d11_imm.find("FlushForExportEx") != std::string::npos);
 
   assert(cmd_queue.find("advanceEpochAndEvict") != std::string::npos);
+
+  assert(dxmt_cmd.find("pass_info.depth_written = true;") != std::string::npos);
+  assert(dxmt_cmd.find("pass_info.stencil_written = true;") != std::string::npos);
 }
 
 } // namespace
@@ -733,6 +916,7 @@ main(int argc, char **argv) {
   test_texture_view_key_is_array();
   test_ring_bump_and_idle_trimming();
   test_residency_lru_eviction();
+  test_readonly_dsv_clear_non_folding();
   test_pipeline_catalog_gs_ts();
   test_exportable_texture1_interface();
   test_structural_checks(argc, argv);

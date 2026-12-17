@@ -115,14 +115,24 @@ constexpr size_t kStagingBlockSizeForDeferredContext = 0x200000; // 2MB
 constexpr size_t kStagingBlockLifetime = 60;
 
 template <typename Allocator, size_t BlockSize = kStagingBlockSize, class mutex = dxmt::mutex> class RingBumpState {
+  template <typename B>
+  static auto
+  make_snapshot(const B &block) noexcept {
+    if constexpr (requires { block.snapshot(); }) {
+      return block.snapshot();
+    } else {
+      return block;
+    }
+  }
 
 public:
+  using BlockResult = decltype(make_snapshot(std::declval<const typename Allocator::Block &>()));
 
   static constexpr size_t block_size = BlockSize;
 
   RingBumpState(Allocator &&allocator) : allocator_(std::move(allocator)) {}
 
-  std::pair<typename Allocator::Block &, uint64_t>
+  std::pair<BlockResult, uint64_t>
   allocate(uint64_t seq_id, uint64_t coherent_id, size_t size, size_t alignment);
 
   void free_blocks(uint64_t coherent_id);
@@ -161,17 +171,16 @@ private:
 
   Allocation *allocate_or_reuse_block(uint64_t seq_id, uint64_t coherent_id, size_t block_size);
 
-  std::pair<typename Allocator::Block &, uint64_t>
+  std::pair<BlockResult, uint64_t>
   suballocate(Allocation &allocation, size_t size, size_t alignment) {
     auto offset = align(allocation.allocated_size, alignment);
     allocation.allocated_size = offset + size;
-    return {allocation.block, offset};
+    return {make_snapshot(allocation.block), offset};
   };
 
   std::deque<Allocation> fifo;
   mutex mutex_;
   Allocator allocator_;
-  typename Allocator::Block invalid_block_{};
 };
 
 class GpuPrivateBufferBlockAllocator {
@@ -185,13 +194,28 @@ public:
   class Block {
   public:
     WMT::Reference<WMT::Buffer> buffer;
-    uint64_t gpu_address;
+    uint64_t gpu_address = 0;
+
+    struct BlockView {
+      WMT::Buffer buffer{};
+      uint64_t gpu_address = 0;
+
+      bool
+      is_valid() const noexcept {
+        return bool(buffer);
+      }
+    };
 
     Block() = default;
     Block(const Block &copy) = delete;
     Block(Block &&move) = default;
     Block &operator=(const Block &) = delete;
     Block &operator=(Block &&move) = default;
+
+    BlockView
+    snapshot() const noexcept {
+      return {buffer, gpu_address};
+    }
 
     bool
     is_valid() const noexcept {
@@ -224,11 +248,23 @@ public:
   class Block {
   public:
     WMT::Reference<WMT::Buffer> buffer;
-    uint64_t gpu_address;
-    void *mapped_address;
+    uint64_t gpu_address = 0;
+    void *mapped_address = nullptr;
     /* the memory placed under the buffer (freed with the block); mapped_address is what newBuffer
        returned for CPU access, which a unix side may back with other memory than the placed one */
-    void *placed_address;
+    void *placed_address = nullptr;
+
+    struct BlockView {
+      WMT::Buffer buffer{};
+      uint64_t gpu_address = 0;
+      void *mapped_address = nullptr;
+      void *placed_address = nullptr;
+
+      bool
+      is_valid() const noexcept {
+        return bool(buffer);
+      }
+    };
 
     ~Block() {
       buffer = nullptr;
@@ -256,10 +292,12 @@ public:
     operator=(Block &&move) noexcept {
       if (this == &move)
         return *this;
-      buffer = std::move(move.buffer);
+      buffer = nullptr;
       if (placed_address) {
         wsi::aligned_free(placed_address);
+        placed_address = nullptr;
       }
+      buffer = std::move(move.buffer);
       gpu_address = move.gpu_address;
       mapped_address = move.mapped_address;
       placed_address = move.placed_address;
@@ -268,6 +306,11 @@ public:
       move.placed_address = nullptr;
       return *this;
     };
+
+    BlockView
+    snapshot() const noexcept {
+      return {buffer, gpu_address, mapped_address, placed_address};
+    }
 
     bool
     is_valid() const noexcept {
@@ -321,7 +364,16 @@ class HostBufferBlockAllocator {
 public:
   class Block {
   public:
-    void *ptr;
+    void *ptr = nullptr;
+
+    struct BlockView {
+      void *ptr = nullptr;
+
+      bool
+      is_valid() const noexcept {
+        return ptr != nullptr;
+      }
+    };
 
     Block() = default;
 
@@ -349,6 +401,11 @@ public:
       }
     };
 
+    BlockView
+    snapshot() const noexcept {
+      return {ptr};
+    }
+
     bool
     is_valid() const noexcept {
       return ptr != nullptr;
@@ -364,7 +421,7 @@ public:
 };
 
 template <typename Allocator, size_t BlockSize, class mutex>
-std::pair<typename Allocator::Block &, uint64_t>
+std::pair<typename RingBumpState<Allocator, BlockSize, mutex>::BlockResult, uint64_t>
 RingBumpState<Allocator, BlockSize, mutex>::allocate(
     uint64_t seq_id, uint64_t coherent_id, size_t size, size_t alignment
 ) {
@@ -382,7 +439,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
       )) {
     return suballocate(*alloc, size, alignment);
   }
-  return {invalid_block_, 0};
+  return {BlockResult{}, 0};
 };
 
 template <typename Allocator, size_t BlockSize, class mutex>

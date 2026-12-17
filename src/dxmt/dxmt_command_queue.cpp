@@ -255,7 +255,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
   if (residency_set.ptr()) {
     if ((seq % 300) == 0)
-      residency_set->advanceEpochAndEvict(cpu_coherent.signaledValue());
+      residency_set->advanceEpochAndEvict(cpu_coherent.signaledValue(), seq);
     residency_set->commitBeforeCommandBuffer();
   }
   cmdbuf.commit();

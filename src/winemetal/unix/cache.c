@@ -33,6 +33,7 @@ typedef struct CacheReaderSlot {
   NSString *_sqlGet;
   CacheReaderSlot _pool[CACHE_READER_POOL_SIZE];
   int _pool_count;
+  int _opening_count;
   pthread_mutex_t _pool_lock;
   pthread_cond_t _pool_cond;
   bool _sync_init;
@@ -107,59 +108,69 @@ open_reader_slot(const char *db_path, const char *sql_get, CacheReaderSlot *slot
 }
 
 - (dispatch_data_t)get:(NSData *)key {
-  int idx = -1;
-  pthread_mutex_lock(&_pool_lock);
-  for (;;) {
-    for (int i = 0; i < _pool_count; ++i) {
-      if (!_pool[i].in_use && _pool[i].stmt != NULL) {
-        _pool[i].in_use = true;
-        idx = i;
-        break;
-      }
-    }
-    if (idx >= 0)
-      break;
-    if (_pool_count < CACHE_READER_POOL_SIZE) {
-      int new_idx = _pool_count++;
-      _pool[new_idx].db = NULL;
-      _pool[new_idx].stmt = NULL;
-      _pool[new_idx].in_use = true;
-      pthread_mutex_unlock(&_pool_lock);
-
-      CacheReaderSlot opened = {NULL, NULL, false};
-      bool ok = open_reader_slot([_dbPath fileSystemRepresentation], _sqlGet.UTF8String, &opened);
-
-      pthread_mutex_lock(&_pool_lock);
-      if (ok) {
-        _pool[new_idx].db = opened.db;
-        _pool[new_idx].stmt = opened.stmt;
-        idx = new_idx;
-        break;
-      }
-      _pool[new_idx].in_use = false;
-      continue;
-    }
-    pthread_cond_wait(&_pool_cond, &_pool_lock);
-  }
-  sqlite3_stmt *stmt = _pool[idx].stmt;
-  pthread_mutex_unlock(&_pool_lock);
-
-  sqlite3_reset(stmt);
-  sqlite3_clear_bindings(stmt);
-  sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
-
   dispatch_data_t result = nil;
-  if (sqlite3_step(stmt) == SQLITE_ROW) {
-    const void *bytes = sqlite3_column_blob(stmt, 0);
-    int len = sqlite3_column_bytes(stmt, 0);
-    result = dispatch_data_create(bytes, len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-  }
-  sqlite3_reset(stmt);
+  @autoreleasepool {
+    int idx = -1;
+    bool open_failed = false;
+    pthread_mutex_lock(&_pool_lock);
+    for (;;) {
+      for (int i = 0; i < _pool_count; ++i) {
+        if (!_pool[i].in_use && _pool[i].stmt != NULL) {
+          _pool[i].in_use = true;
+          idx = i;
+          break;
+        }
+      }
+      if (idx >= 0)
+        break;
+      if (!open_failed && (_pool_count + _opening_count) < CACHE_READER_POOL_SIZE) {
+        ++_opening_count;
+        pthread_mutex_unlock(&_pool_lock);
 
-  pthread_mutex_lock(&_pool_lock);
-  _pool[idx].in_use = false;
-  pthread_cond_signal(&_pool_cond);
-  pthread_mutex_unlock(&_pool_lock);
+        CacheReaderSlot opened = {NULL, NULL, false};
+        bool ok = open_reader_slot([_dbPath fileSystemRepresentation], _sqlGet.UTF8String, &opened);
+
+        pthread_mutex_lock(&_pool_lock);
+        --_opening_count;
+        if (ok && _pool_count < CACHE_READER_POOL_SIZE) {
+          idx = _pool_count++;
+          _pool[idx].db = opened.db;
+          _pool[idx].stmt = opened.stmt;
+          _pool[idx].in_use = true;
+          break;
+        }
+        if (ok) {
+          if (opened.stmt)
+            sqlite3_finalize(opened.stmt);
+          if (opened.db)
+            sqlite3_close(opened.db);
+        } else {
+          open_failed = true;
+        }
+        pthread_cond_broadcast(&_pool_cond);
+        continue;
+      }
+      pthread_cond_wait(&_pool_cond, &_pool_lock);
+    }
+    sqlite3_stmt *stmt = _pool[idx].stmt;
+    pthread_mutex_unlock(&_pool_lock);
+
+    sqlite3_reset(stmt);
+    sqlite3_clear_bindings(stmt);
+    sqlite3_bind_blob64(stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+      const void *bytes = sqlite3_column_blob(stmt, 0);
+      int len = sqlite3_column_bytes(stmt, 0);
+      result = dispatch_data_create(bytes, len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    }
+    sqlite3_reset(stmt);
+
+    pthread_mutex_lock(&_pool_lock);
+    _pool[idx].in_use = false;
+    pthread_cond_signal(&_pool_cond);
+    pthread_mutex_unlock(&_pool_lock);
+  }
   return result;
 }
 
@@ -362,8 +373,12 @@ cache_writer_thread_main(void *arg) {
         free(item);
         item = next;
       }
-      if (in_tx)
-        sqlite3_exec(_db, "COMMIT;", NULL, NULL, NULL);
+      if (in_tx) {
+        if (sqlite3_exec(_db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+          NSLog(@"[CacheWriter] Failed to commit transaction: %s", sqlite3_errmsg(_db));
+          sqlite3_exec(_db, "ROLLBACK;", NULL, NULL, NULL);
+        }
+      }
     }
 
     if (stopping) {
@@ -437,42 +452,50 @@ cache_writer_thread_main(void *arg) {
 
 int
 _CacheReader_alloc_init(void *obj) {
-  struct unixcall_cache_alloc_init *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheReader alloc] initWithPath:path version:params->version];
-  [path release];
-  return 0;
+  @autoreleasepool {
+    struct unixcall_cache_alloc_init *params = obj;
+    NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+    params->ret_cache = (obj_handle_t)[[CacheReader alloc] initWithPath:path version:params->version];
+    [path release];
+    return 0;
+  }
 }
 
 int
 _CacheReader_get(void *obj) {
-  struct unixcall_cache_get *params = obj;
-  NSData *key =
-      [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
-  CacheReader *reader = (CacheReader *)params->cache;
-  params->ret_data = (obj_handle_t)[reader get:key];
-  [key release];
-  return 0;
+  @autoreleasepool {
+    struct unixcall_cache_get *params = obj;
+    NSData *key =
+        [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
+    CacheReader *reader = (CacheReader *)params->cache;
+    params->ret_data = (obj_handle_t)[reader get:key];
+    [key release];
+    return 0;
+  }
 }
 
 int
 _CacheWriter_alloc_init(void *obj) {
-  struct unixcall_cache_alloc_init *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheWriter alloc] initWithPath:path version:params->version];
-  [path release];
-  return 0;
+  @autoreleasepool {
+    struct unixcall_cache_alloc_init *params = obj;
+    NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+    params->ret_cache = (obj_handle_t)[[CacheWriter alloc] initWithPath:path version:params->version];
+    [path release];
+    return 0;
+  }
 }
 
 int
 _CacheWriter_set(void *obj) {
-  struct unixcall_cache_set *params = obj;
-  NSData *key =
-      [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
-  CacheWriter *writer = (CacheWriter *)params->cache;
-  [writer set:key value:(dispatch_data_t)params->value_data];
-  [key release];
-  return 0;
+  @autoreleasepool {
+    struct unixcall_cache_set *params = obj;
+    NSData *key =
+        [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
+    CacheWriter *writer = (CacheWriter *)params->cache;
+    [writer set:key value:(dispatch_data_t)params->value_data];
+    [key release];
+    return 0;
+  }
 }
 
 #ifndef DXMT_NO_PRIVATE_API
@@ -482,13 +505,15 @@ extern NSString* MTLGetShaderCachePath();
 
 int
 _WMTSetMetalShaderCachePath(void *obj) {
-  struct unixcall_setmetalcachepath *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  NSString *resolved_path = resolve_cache_dir(path, false);
-  MTLSetShaderCachePath(resolved_path);
-  params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
-  [path release];
-  return 0;
+  @autoreleasepool {
+    struct unixcall_setmetalcachepath *params = obj;
+    NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+    NSString *resolved_path = resolve_cache_dir(path, false);
+    MTLSetShaderCachePath(resolved_path);
+    params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
+    [path release];
+    return 0;
+  }
 }
 
 #else

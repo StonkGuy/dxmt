@@ -1360,7 +1360,8 @@ ArgumentEncodingContext::invalidatePendingStoreOnAccess(
     TextureAllocation *allocation, unsigned slice_start, unsigned slice_end, unsigned mip_start, unsigned mip_end,
     unsigned plane_mask
 ) {
-  if (!allocation || allocation->pendingStores.empty() || !plane_mask)
+  if (!allocation || allocation->pendingStores.empty() || !plane_mask ||
+      allocation->descriptor->textureType() == WMTTextureType3D)
     return;
   const unsigned mip_count = allocation->descriptor->miplevelCount();
   for (unsigned s = slice_start; s < slice_end; ++s) {
@@ -1391,7 +1392,8 @@ void
 ArgumentEncodingContext::markPendingStoreResolved(
     TextureAllocation *allocation, TextureViewKey src_view, uint64_t resolve_id
 ) {
-  if (!allocation || allocation->pendingStores.empty())
+  if (!allocation || allocation->pendingStores.empty() ||
+      allocation->descriptor->textureType() == WMTTextureType3D)
     return;
   const unsigned mip_count = allocation->descriptor->miplevelCount();
   for (unsigned s = src_view.array_start; s < src_view.array_end; ++s) {
@@ -1423,7 +1425,8 @@ ArgumentEncodingContext::downgradePendingStoreOnOverwrite(
     TextureAllocation *allocation, TextureViewKey ov_view, unsigned plane_mask, uint32_t ov_width,
     uint32_t ov_height, uint32_t ov_array_length, bool check_dimensions
 ) {
-  if (!allocation || allocation->pendingStores.empty() || !plane_mask)
+  if (!allocation || allocation->pendingStores.empty() || !plane_mask ||
+      allocation->descriptor->textureType() == WMTTextureType3D)
     return;
   const unsigned mip_count = allocation->descriptor->miplevelCount();
   for (unsigned s = ov_view.array_start; s < ov_view.array_end; ++s) {
@@ -2279,29 +2282,10 @@ ArgumentEncodingContext::checkEncoderRelation(
         break;
 
       if (clear->clear_dsv) {
-        if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
-          if (depth_attachment->load_action == WMTLoadActionLoad) {
-            depth_attachment->clear_depth = clear->depth_stencil.first;
-            depth_attachment->load_action = WMTLoadActionClear;
-          }
-          if (!(render->dsv_readonly_flags & 1)) {
-            depth_attachment->store_action = WMTStoreActionStore;
-            render->depth_written = true;
-          }
-          clear->clear_dsv &= ~1;
-        }
-        if (auto stencil_attachment = isClearStencilSignatureMatched(clear, render)) {
-          if (stencil_attachment->load_action == WMTLoadActionLoad) {
-            stencil_attachment->clear_stencil = clear->depth_stencil.second;
-            stencil_attachment->load_action = WMTLoadActionClear;
-          }
-          if (!(render->dsv_readonly_flags & 2)) {
-            stencil_attachment->store_action = WMTStoreActionStore;
-            render->stencil_written = true;
-          }
-          clear->clear_dsv &= ~2;
-        }
-        if (clear->clear_dsv == 0) {
+        if (TryFoldClearDepthStencilIntoRender(
+                clear, render,
+                [this](ClearEncoderData *c, RenderEncoderData *r) { return isClearDepthSignatureMatched(c, r); },
+                [this](ClearEncoderData *c, RenderEncoderData *r) { return isClearStencilSignatureMatched(c, r); })) {
           render->fence_update.merge(clear->fence_update);
           render->fence_wait.merge(clear->fence_wait);
           render->fence_wait.subtract(clear->fence_update);
@@ -2563,7 +2547,7 @@ ArgumentEncodingContext::isClearColorSignatureMatched(ClearEncoderData *clear, R
 
 RenderEncoderDepthAttachmentData *
 ArgumentEncodingContext::isClearDepthSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
-  if ((clear->clear_dsv & 1) == 0)
+  if ((clear->clear_dsv & 1) == 0 || (render->dsv_readonly_flags & 1) != 0)
     return nullptr;
   if (render->depth.attachment != clear->attachment)
     return nullptr;
@@ -2572,7 +2556,7 @@ ArgumentEncodingContext::isClearDepthSignatureMatched(ClearEncoderData *clear, R
 
 RenderEncoderStencilAttachmentData *
 ArgumentEncodingContext::isClearStencilSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
-  if ((clear->clear_dsv & 2) == 0)
+  if ((clear->clear_dsv & 2) == 0 || (render->dsv_readonly_flags & 2) != 0)
     return nullptr;
   if (render->stencil.attachment != clear->attachment)
     return nullptr;

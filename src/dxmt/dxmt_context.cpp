@@ -737,7 +737,8 @@ ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
   encoder_info->cmd_tail = (wmtcmd_base *)&encoder_info->cmd_head;
   auto [gpu_buffer_contents, gpu_buffer_, offset] = queue_.AllocateArgumentBuffer(seq_id_, encoder_argbuf_size);
   encoder_info->allocated_argbuf = gpu_buffer_;
-  encoder_info->tail_argbuf = gpu_buffer_;
+  encoder_info->tail_argbuf = encoder_argbuf_size ? gpu_buffer_ : WMT::Buffer{};
+  encoder_info->clobbers_argbuf = (encoder_argbuf_size == 0);
   encoder_info->allocated_argbuf_offset = offset;
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
   encoder_current = encoder_info;
@@ -778,6 +779,8 @@ ArgumentEncodingContext::endPass() {
 
       auto record_store = [this, render_encoder](TextureView *tv, uint8_t kind, uint8_t color_idx, uint8_t aspect) {
         auto *alloc = tv->allocation;
+        if (alloc->descriptor->textureType() == WMTTextureType3D)
+          return;
         TextureViewKey k = tv->key;
         alloc->pendingStores.push_back({
             .chunk_seq = seq_id_,
@@ -1038,6 +1041,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       if (encoders[idx]->type == EncoderType::Compute) {
         auto *cur = static_cast<ComputeEncoderData *>(encoders[idx]);
         if (prev_compute != nullptr) {
+          if (prev_compute->fence_wait.intersectedWith(cur->fence_update) ||
+              prev_compute->fence_update.intersectedWith(cur->fence_update)) {
+            prev_compute = cur;
+            continue;
+          }
           if (hasDataDependency(cur, prev_compute)) {
             auto *barrier = reinterpret_cast<wmtcmd_compute_memory_barrier *>(
                 allocate_cpu_heap(sizeof(wmtcmd_compute_memory_barrier), 16)
@@ -1048,7 +1056,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             prev_compute->cmd_tail->next.set(barrier);
             prev_compute->cmd_tail = (wmtcmd_base *)barrier;
           }
-          if (cur->allocated_argbuf != prev_compute->tail_argbuf) {
+          if (prev_compute->clobbers_argbuf || cur->allocated_argbuf != prev_compute->tail_argbuf) {
             auto *set_cb = reinterpret_cast<wmtcmd_compute_setbuffer *>(
                 allocate_cpu_heap(sizeof(wmtcmd_compute_setbuffer), 16)
             );
@@ -1070,8 +1078,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             set_at->index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
             prev_compute->cmd_tail->next.set(set_at);
             prev_compute->cmd_tail = (wmtcmd_base *)set_at;
-
-            prev_compute->tail_argbuf = cur->allocated_argbuf;
           }
           if ((void *)cur->cmd_tail != &cur->cmd_head) {
             prev_compute->cmd_tail->next.set(cur->cmd_head.next.get());
@@ -1079,8 +1085,16 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             cur->cmd_head.next.set(nullptr);
             cur->cmd_tail = (wmtcmd_base *)&cur->cmd_head;
           }
-          prev_compute->fence_wait.merge(cur->fence_wait);
-          prev_compute->fence_wait.subtract(prev_compute->fence_update);
+          if (cur->clobbers_argbuf) {
+            prev_compute->tail_argbuf = {};
+            prev_compute->clobbers_argbuf = true;
+          } else {
+            prev_compute->tail_argbuf = cur->allocated_argbuf;
+            prev_compute->clobbers_argbuf = false;
+          }
+          FenceSet cur_wait = cur->fence_wait;
+          cur_wait.subtract(prev_compute->fence_update);
+          prev_compute->fence_wait.merge(cur_wait);
           prev_compute->fence_update.merge(cur->fence_update);
           cur->~ComputeEncoderData();
           cur->next = nullptr;
@@ -1512,25 +1526,24 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         break;
 
       if (clear->clear_dsv) {
-        if (auto depth_attachment = isClearDepthSignatureMatched(clear, render)) {
-          if (depth_attachment->load_action == WMTLoadActionLoad) {
+        auto depth_attachment = (clear->clear_dsv & 1) ? isClearDepthSignatureMatched(clear, render) : nullptr;
+        auto stencil_attachment = (clear->clear_dsv & 2) ? isClearStencilSignatureMatched(clear, render) : nullptr;
+        bool can_fold_depth = !(clear->clear_dsv & 1) || (depth_attachment != nullptr);
+        bool can_fold_stencil = !(clear->clear_dsv & 2) || (stencil_attachment != nullptr);
+        if (can_fold_depth && can_fold_stencil) {
+          if (depth_attachment && depth_attachment->load_action == WMTLoadActionLoad) {
             depth_attachment->clear_depth = clear->depth_stencil.first;
             depth_attachment->load_action = WMTLoadActionClear;
             depth_attachment->store_action = WMTStoreActionStore;
             render->depth_written = true;
           }
-          clear->clear_dsv &= ~1;
-        }
-        if (auto stencil_attachment = isClearStencilSignatureMatched(clear, render)) {
-          if (stencil_attachment->load_action == WMTLoadActionLoad) {
+          if (stencil_attachment && stencil_attachment->load_action == WMTLoadActionLoad) {
             stencil_attachment->clear_stencil = clear->depth_stencil.second;
             stencil_attachment->load_action = WMTLoadActionClear;
             stencil_attachment->store_action = WMTStoreActionStore;
             render->stencil_written = true;
           }
-          clear->clear_dsv &= ~2;
-        }
-        if (clear->clear_dsv == 0) {
+          clear->clear_dsv = 0;
           render->fence_update.merge(clear->fence_update);
           render->fence_wait.merge(clear->fence_wait);
           render->fence_wait.subtract(clear->fence_update);
@@ -1770,6 +1783,8 @@ RenderEncoderDepthAttachmentData *
 ArgumentEncodingContext::isClearDepthSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
   if ((clear->clear_dsv & 1) == 0)
     return nullptr;
+  if (render->dsv_readonly_flags & 1)
+    return nullptr;
   if (render->depth.attachment != clear->attachment)
     return nullptr;
   return &render->depth;
@@ -1778,6 +1793,8 @@ ArgumentEncodingContext::isClearDepthSignatureMatched(ClearEncoderData *clear, R
 RenderEncoderStencilAttachmentData *
 ArgumentEncodingContext::isClearStencilSignatureMatched(ClearEncoderData *clear, RenderEncoderData *render) {
   if ((clear->clear_dsv & 2) == 0)
+    return nullptr;
+  if (render->dsv_readonly_flags & 2)
     return nullptr;
   if (render->stencil.attachment != clear->attachment)
     return nullptr;
@@ -1956,11 +1973,13 @@ SimpleCommandContext<ArgumentEncodingContext>::setDepthStencilAttachment(
     encoder->depth.attachment = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write);
     encoder->depth.load_action = WMTLoadActionLoad;
     encoder->depth.store_action = WMTStoreActionStore;
+    encoder->depth_written = true;
   }
   if (dsv_flag & 2) {
     encoder->stencil.attachment = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write);
     encoder->stencil.load_action = WMTLoadActionLoad;
     encoder->stencil.store_action = WMTStoreActionStore;
+    encoder->stencil_written = true;
   }
   encoder->dsv_planar_flags = dsv_flag;
   encoder->render_target_width = std::min<uint32_t>(encoder->render_target_width, texture->width(viewId));

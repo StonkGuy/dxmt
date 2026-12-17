@@ -209,6 +209,8 @@ DepthStencilBlitContext::copyFromBuffer(
   stencil.depth_plane = 0;
   stencil.load_action = WMTLoadActionLoad;
   stencil.store_action = WMTStoreActionStore;
+  pass_info.depth_written = true;
+  pass_info.stencil_written = true;
 
   auto [src_, src_sub_offset] =
       ctx_.access<PipelineStage::Pixel>(src, src_offset, src_length, ResourceAccess::Read);

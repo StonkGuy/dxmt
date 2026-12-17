@@ -11,6 +11,7 @@
 #include <bootstrap.h>
 #include <mach/mach_port.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
@@ -359,6 +360,13 @@ static NTSTATUS
 _MTLDevice_minimumLinearTextureAlignmentForPixelFormat(void *obj) {
   struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
   params->ret = [(id<MTLDevice>)params->handle minimumLinearTextureAlignmentForPixelFormat:to_metal_pixel_format(params->arg)];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLDevice_minimumTextureBufferAlignmentForPixelFormat(void *obj) {
+  struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
+  params->ret = [(id<MTLDevice>)params->handle minimumTextureBufferAlignmentForPixelFormat:to_metal_pixel_format(params->arg)];
   return STATUS_SUCCESS;
 }
 
@@ -2846,6 +2854,8 @@ _MTLDevice_newBinaryArchive(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static _Atomic uint64_t dxmt_binary_archive_tmp_seq = 0;
+
 static NTSTATUS
 _MTLBinaryArchive_serialize(void *obj) {
   struct unixcall_mtlbinaryarchive_serialize *params = obj;
@@ -2858,14 +2868,17 @@ _MTLBinaryArchive_serialize(void *obj) {
     free(dst_cstr);
     return STATUS_SUCCESS;
   }
+  uint64_t seq = atomic_fetch_add_explicit(&dxmt_binary_archive_tmp_seq, 1, memory_order_relaxed);
+  pid_t pid = getpid();
   dispatch_async(dxmt_binary_archive_queue(), ^{
     @autoreleasepool {
       NSString *dst_str = [[NSString alloc] initWithCString:dst_cstr encoding:NSUTF8StringEncoding];
-      NSString *tmp_str = [dst_str stringByAppendingString:@".tmp"];
+      NSString *tmp_str = [NSString stringWithFormat:@"%@.tmp.%d.%llu", dst_str, (int)pid, (unsigned long long)seq];
       NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_str];
       NSError *err = nil;
-      if ([archive serializeToURL:tmp_url error:&err]) {
-        rename([tmp_str fileSystemRepresentation], dst_cstr);
+      const char *tmp_cstr = [tmp_str fileSystemRepresentation];
+      if (![archive serializeToURL:tmp_url error:&err] || rename(tmp_cstr, dst_cstr) != 0) {
+        unlink(tmp_cstr);
       }
       [tmp_url release];
       [dst_str release];
@@ -2946,18 +2959,20 @@ _MTLDevice_newIOSurfaceTexture(void *obj) {
     size_t alloc_size = IOSurfaceAlignProperty(kIOSurfaceAllocSize, bpr * (size_t)info->height);
     if (!alloc_size)
       alloc_size = bpr * (size_t)info->height;
-    NSMutableDictionary *props = [[NSMutableDictionary alloc] initWithCapacity:6];
-    [props setObject:[NSNumber numberWithUnsignedInteger:info->width] forKey:(id)kIOSurfaceWidth];
-    [props setObject:[NSNumber numberWithUnsignedInteger:info->height] forKey:(id)kIOSurfaceHeight];
-    [props setObject:[NSNumber numberWithUnsignedInteger:params->bytes_per_element] forKey:(id)kIOSurfaceBytesPerElement];
-    [props setObject:[NSNumber numberWithUnsignedInteger:bpr] forKey:(id)kIOSurfaceBytesPerRow];
-    [props setObject:[NSNumber numberWithUnsignedInteger:alloc_size] forKey:(id)kIOSurfaceAllocSize];
-    if (params->iosurface_pixel_format != 0) {
-      [props setObject:[NSNumber numberWithUnsignedInt:params->iosurface_pixel_format]
-                forKey:(id)kIOSurfacePixelFormat];
+    @autoreleasepool {
+      NSMutableDictionary *props = [[NSMutableDictionary alloc] initWithCapacity:6];
+      [props setObject:[NSNumber numberWithUnsignedInteger:info->width] forKey:(id)kIOSurfaceWidth];
+      [props setObject:[NSNumber numberWithUnsignedInteger:info->height] forKey:(id)kIOSurfaceHeight];
+      [props setObject:[NSNumber numberWithUnsignedInteger:params->bytes_per_element] forKey:(id)kIOSurfaceBytesPerElement];
+      [props setObject:[NSNumber numberWithUnsignedInteger:bpr] forKey:(id)kIOSurfaceBytesPerRow];
+      [props setObject:[NSNumber numberWithUnsignedInteger:alloc_size] forKey:(id)kIOSurfaceAllocSize];
+      if (params->iosurface_pixel_format != 0) {
+        [props setObject:[NSNumber numberWithUnsignedInt:params->iosurface_pixel_format]
+                  forKey:(id)kIOSurfacePixelFormat];
+      }
+      surf = IOSurfaceCreate((CFDictionaryRef)props);
+      [props release];
     }
-    surf = IOSurfaceCreate((CFDictionaryRef)props);
-    [props release];
   }
 
   if (!surf) {
@@ -3636,6 +3651,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLTexture_iosurfaceID,
     &_MTLTexture_createIOSurfaceMachPort,
     &_MTLBinaryArchive_flushQueue,
+    &_MTLDevice_minimumTextureBufferAlignmentForPixelFormat,
 };
 
 #ifndef DXMT_NATIVE
@@ -3791,5 +3807,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLTexture_iosurfaceID,
     &_MTLTexture_createIOSurfaceMachPort,
     &_MTLBinaryArchive_flushQueue,
+    &_MTLDevice_minimumTextureBufferAlignmentForPixelFormat,
 };
 #endif

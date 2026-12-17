@@ -22,7 +22,7 @@ public:
 
   RingBumpState(Allocator &&allocator) : allocator_(std::move(allocator)) {}
 
-  std::pair<typename Allocator::Block &, uint64_t>
+  std::pair<typename Allocator::Snapshot, uint64_t>
   allocate(uint64_t seq_id, uint64_t coherent_id, size_t size, size_t alignment);
 
   void free_blocks(uint64_t coherent_id);
@@ -38,11 +38,11 @@ private:
 
   Allocation &allocate_or_reuse_block(uint64_t seq_id, uint64_t coherent_id, size_t block_size);
 
-  std::pair<typename Allocator::Block &, uint64_t>
+  std::pair<typename Allocator::Snapshot, uint64_t>
   suballocate(Allocation &allocation, size_t size, size_t alignment) {
     auto offset = align(allocation.allocated_size, alignment);
     allocation.allocated_size = offset + size;
-    return {allocation.block, offset};
+    return {allocation.block.snapshot(), offset};
   };
 
   std::deque<Allocation> blocks_;
@@ -58,10 +58,20 @@ public:
     buffer_info_.options = block_options;
   }
 
+  struct Snapshot {
+    WMT::Buffer buffer;
+    uint64_t gpu_address;
+  };
+
   class Block {
   public:
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address;
+
+    Snapshot
+    snapshot() const {
+      return {buffer, gpu_address};
+    }
 
     Block() = default;
     Block(const Block &copy) = delete;
@@ -92,13 +102,25 @@ public:
     placed_buffer_ = placed_buffer;
   }
 
+  struct Snapshot {
+    WMT::Buffer buffer;
+    uint64_t gpu_address;
+    void *mapped_address;
+  };
+
   class Block {
   public:
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address;
     void *mapped_address;
 
+    Snapshot
+    snapshot() const {
+      return {buffer, gpu_address, mapped_address};
+    }
+
     ~Block() {
+      buffer = nullptr;
       if (mapped_address) {
         free(mapped_address);
         mapped_address = nullptr;
@@ -117,10 +139,10 @@ public:
     };
     Block &operator=(Block &&move) {
       if (this != &move) {
+        buffer = std::move(move.buffer);
         if (mapped_address) {
           free(mapped_address);
         }
-        buffer = std::move(move.buffer);
         gpu_address = move.gpu_address;
         mapped_address = move.mapped_address;
         move.mapped_address = nullptr;
@@ -150,9 +172,18 @@ private:
 
 class HostBufferBlockAllocator {
 public:
+  struct Snapshot {
+    void *ptr;
+  };
+
   class Block {
   public:
     void *ptr;
+
+    Snapshot
+    snapshot() const {
+      return {ptr};
+    }
 
     Block() = default;
 
@@ -190,7 +221,7 @@ public:
 };
 
 template <typename Allocator, size_t BlockSize, class mutex>
-std::pair<typename Allocator::Block &, uint64_t>
+std::pair<typename Allocator::Snapshot, uint64_t>
 RingBumpState<Allocator, BlockSize, mutex>::allocate(
     uint64_t seq_id, uint64_t coherent_id, size_t size, size_t alignment
 ) {

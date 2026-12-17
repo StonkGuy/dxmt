@@ -1422,3 +1422,13 @@ MTLBinaryArchive_flushQueue(void) {
   params.handle = 0;
   UNIX_CALL(150, &params);
 }
+
+WINEMETAL_API uint64_t
+MTLDevice_minimumTextureBufferAlignmentForPixelFormat(obj_handle_t device, enum WMTPixelFormat format) {
+  struct unixcall_generic_obj_uint64_uint64_ret params;
+  params.handle = device;
+  params.arg = (uint64_t)format;
+  params.ret = 0;
+  UNIX_CALL(151, &params);
+  return params.ret;
+}

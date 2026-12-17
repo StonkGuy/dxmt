@@ -721,6 +721,13 @@ public:
       for (auto &stage : state_.ShaderStages)
         stage.SRVs.set_dirty();
     }
+    if (bind_flag & D3D11_BIND_UNORDERED_ACCESS) {
+      state_.OutputMerger.UAVs.set_dirty();
+      state_.ComputeStageUAV.UAVs.set_dirty();
+    }
+    if (bind_flag & D3D11_BIND_STREAM_OUTPUT) {
+      state_.StreamOutput.Targets.set_dirty();
+    }
     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
       dynamic->updateImmediateName(cmd_queue.CurrentSeqId(), Rc(allocation), 0, false);
     }

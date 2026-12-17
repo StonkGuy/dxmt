@@ -1,10 +1,12 @@
 #pragma once
 #include "winemetal.h"
+#include "Metal.hpp"
 #include <cstdint>
 #include "ftl.hpp"
 #include "config/config.hpp"
 #include "thread.hpp"
 #include <algorithm>
+#include <deque>
 #include <list>
 #include <mutex>
 #include <unordered_map>
@@ -110,6 +112,9 @@ public:
     }
   }
 
+  ResidencySetTracker(uint64_t budget_bytes, bool dry_run)
+      : budget_bytes_(budget_bytes), dry_run_(dry_run) {}
+
   ~ResidencySetTracker() {
     if (set_) {
       set_.removeAllAllocations();
@@ -118,38 +123,56 @@ public:
   }
 
   bool enabled() const {
-    return static_cast<bool>(set_);
+    return static_cast<bool>(set_) || dry_run_;
   }
 
-  void track(WMT::Allocation alloc, uint64_t bytes, uint64_t current_seq) {
-    if (!set_ || !alloc)
+  uint64_t totalBytes() {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    return total_bytes_;
+  }
+
+  size_t entryCount() {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    return entries_.size();
+  }
+
+  void track(WMT::Allocation alloc, uint64_t bytes) {
+    if ((!set_ && !dry_run_) || !alloc)
       return;
     obj_handle_t handle = alloc.handle;
     std::lock_guard<dxmt::mutex> lock(mutex_);
     auto it = entries_.find(handle);
     if (it != entries_.end()) {
-      it->second.last_used_seq = current_seq;
+      it->second.last_used_epoch = current_epoch_;
       lru_.splice(lru_.begin(), lru_, it->second.lru_it);
       return;
     }
     lru_.push_front(handle);
     entries_.emplace(handle, Entry{
-        .ref = alloc,
+        .ref = set_ ? WMT::Reference<WMT::Allocation>(alloc) : WMT::Reference<WMT::Allocation>(),
         .bytes = bytes,
-        .last_used_seq = current_seq,
+        .last_used_epoch = current_epoch_,
         .lru_it = lru_.begin(),
     });
     total_bytes_ += bytes;
-    pending_add_.push_back(alloc);
+    if (set_)
+      pending_add_.push_back(alloc);
     dirty_ = true;
   }
 
-  void commitAndEvict(uint64_t current_seq, uint64_t coherent_seq) {
-    if (!set_)
+  void advanceEpochAndEvict(uint64_t current_seq, uint64_t coherent_seq) {
+    if (!set_ && !dry_run_)
       return;
     std::vector<WMT::Reference<WMT::Allocation>> hold_until_commit;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
+      epoch_closing_seq_.push_back(current_seq);
+      current_epoch_++;
+      while (!epoch_closing_seq_.empty() && epoch_closing_seq_.front() <= coherent_seq) {
+        epoch_closing_seq_.pop_front();
+        coherent_cutoff_epoch_++;
+      }
+
       std::vector<WMT::Allocation> to_remove;
       while (!lru_.empty()) {
         obj_handle_t handle = lru_.back();
@@ -159,14 +182,16 @@ public:
           continue;
         }
         auto &entry = it->second;
-        if (entry.last_used_seq > coherent_seq)
+        if (entry.last_used_epoch >= coherent_cutoff_epoch_)
           break;
         bool over_budget = total_bytes_ > budget_bytes_;
-        bool expired = current_seq > entry.last_used_seq + kIdleEvictChunks;
+        bool expired = current_epoch_ > entry.last_used_epoch + kIdleEvictEpochs;
         if (!over_budget && !expired)
           break;
-        to_remove.push_back(entry.ref);
-        hold_until_commit.push_back(std::move(entry.ref));
+        if (set_) {
+          to_remove.push_back(entry.ref);
+          hold_until_commit.push_back(std::move(entry.ref));
+        }
         total_bytes_ -= entry.bytes;
         lru_.pop_back();
         entries_.erase(it);
@@ -174,33 +199,41 @@ public:
       }
       if (!dirty_)
         return;
-      if (!to_remove.empty()) {
-        set_.removeAllocations(to_remove.data(), to_remove.size());
-      }
-      if (!pending_add_.empty()) {
-        set_.addAllocations(pending_add_.data(), pending_add_.size());
+      if (set_) {
+        if (!pending_add_.empty()) {
+          set_.addAllocations(pending_add_.data(), pending_add_.size());
+          pending_add_.clear();
+        }
+        if (!to_remove.empty()) {
+          set_.removeAllocations(to_remove.data(), to_remove.size());
+        }
+        set_.commit();
+      } else {
         pending_add_.clear();
       }
-      set_.commit();
       dirty_ = false;
     }
   }
 
 private:
-  static constexpr uint64_t kIdleEvictChunks = 600;
+  static constexpr uint64_t kIdleEvictEpochs = 600;
 
   struct Entry {
     WMT::Reference<WMT::Allocation> ref;
     uint64_t bytes = 0;
-    uint64_t last_used_seq = 0;
+    uint64_t last_used_epoch = 0;
     std::list<obj_handle_t>::iterator lru_it;
   };
 
   WMT::Reference<WMT::ResidencySet> set_;
   uint64_t budget_bytes_ = 0;
   uint64_t total_bytes_ = 0;
+  uint64_t current_epoch_ = 1;
+  uint64_t coherent_cutoff_epoch_ = 1;
   bool dirty_ = false;
+  bool dry_run_ = false;
   dxmt::mutex mutex_;
+  std::deque<uint64_t> epoch_closing_seq_;
   std::list<obj_handle_t> lru_;
   std::unordered_map<obj_handle_t, Entry> entries_;
   std::vector<WMT::Allocation> pending_add_;

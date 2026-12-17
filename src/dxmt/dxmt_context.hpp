@@ -229,6 +229,7 @@ struct ComputeEncoderData : EncoderData {
   WMT::Buffer tail_argbuf;
   uint64_t allocated_argbuf_offset;
   void *allocated_argbuf_mapping;
+  bool clobbers_argbuf = false;
 };
 
 struct BlitEncoderData : EncoderData {
@@ -577,7 +578,7 @@ public:
   }
   void trackResidency(WMT::Allocation alloc, uint64_t bytes) {
     if (residency_tracker_)
-      residency_tracker_->track(alloc, bytes, seq_id_);
+      residency_tracker_->track(alloc, bytes);
   }
 
   template <PipelineStage stage, PipelineKind kind>
@@ -611,7 +612,7 @@ public:
     if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
       auto view = buffer->view(viewId, allocation);
       makeResident<stage, kind>(view, requested);
-      trackResidency(view, buffer->length());
+      trackResidency(allocation->buffer(), buffer->length());
     };
   }
   template <PipelineStage stage, PipelineKind kind>
@@ -628,7 +629,10 @@ public:
             4096, uint64_t(texture->width()) * texture->height() * texture->depth() *
                       std::max(1u, texture->arrayLength()) * std::max(1u, texture->sampleCount()) * 4
         );
-        residency_tracker_->track(allocation->texture(), est_bytes, seq_id_);
+        if (auto backing_buf = allocation->buffer())
+          residency_tracker_->track(backing_buf, est_bytes);
+        else
+          residency_tracker_->track(allocation->texture(), est_bytes);
       }
     };
   }
@@ -704,6 +708,11 @@ public:
   encodeComputeCommand() {
     assert(encoder_current->type == EncoderType::Compute);
     auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
+    if constexpr (std::is_same_v<cmd_struct, wmtcmd_compute_setbuffer> ||
+                  std::is_same_v<cmd_struct, wmtcmd_compute_setbytes>) {
+      encoder->clobbers_argbuf = true;
+      encoder->tail_argbuf = {};
+    }
     auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
     encoder->cmd_tail->next.set(storage);
     encoder->cmd_tail = (wmtcmd_base *)storage;

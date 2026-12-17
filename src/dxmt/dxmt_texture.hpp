@@ -159,6 +159,10 @@ public:
     return obj_;
   }
 
+  WMT::Buffer buffer() const {
+    return buffer_;
+  }
+
   Flags<TextureAllocationFlag>
   flags() const {
     return flags_;

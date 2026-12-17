@@ -459,6 +459,8 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     if constexpr (!std::is_same_v<typename tag::DESC1, D3D11_TEXTURE2D_DESC1>) {
       WARN("DeviceTexture: only Texture2D can be shared natively, creating it unshared");
     } else {
+      /* Triton sets 0x40000000u on non-VR shared textures (primary & windowed blt-model) to keep v2 linear SHM;
+       * plain D3D11_RESOURCE_MISC_SHARED textures use IOSurface v3. */
       constexpr UINT kNptMiscLinearExport = 0x40000000u;
       bool force_linear =
           (finalDesc.MiscFlags & kNptMiscLinearExport) != 0 || env::getEnvVar("DXMT_NATIVE_SHARED_LINEAR") == "1";

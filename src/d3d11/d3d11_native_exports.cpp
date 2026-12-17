@@ -5,6 +5,7 @@
 #include "d3d11_fence.hpp"
 #include "d3d11_resource.hpp"
 
+#include <algorithm>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -76,15 +77,34 @@ dxmt_buffer_import_shm(void *device, void *resource, int fd, uint64_t offset, ui
   if (!buffer || size < buffer->length())
     return E_INVALIDARG;
 
+  D3D11_BUFFER_DESC desc{};
+  buf11->GetDesc(&desc);
+
   int page_sz = getpagesize();
   if (page_sz <= 0)
     return E_FAIL;
   const uint64_t page = static_cast<uint64_t>(page_sz);
   const uint64_t map_floor = offset & ~(page - 1);
   const uint64_t delta = offset - map_floor;
-  if (size > UINT64_MAX - delta)
+
+  if (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS)) {
+    auto mtl = mtl_dev->GetMTLDevice();
+    uint64_t align_req = std::max<uint64_t>({
+        mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatR8Uint),
+        mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatR16Uint),
+        mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatR32Uint),
+        mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatRG32Uint),
+        mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatRGBA32Float),
+        16ull,
+    });
+    if ((delta % align_req) != 0)
+      return E_INVALIDARG;
+  }
+
+  const uint64_t effective_size = std::max<uint64_t>(size, 256ull);
+  if (effective_size > UINT64_MAX - delta)
     return E_INVALIDARG;
-  const uint64_t span = delta + size;
+  const uint64_t span = delta + effective_size;
   if (span > UINT64_MAX - (page - 1))
     return E_INVALIDARG;
   const uint64_t mapped_size = (span + page - 1) & ~(page - 1);
@@ -109,9 +129,6 @@ dxmt_buffer_import_shm(void *device, void *resource, int fd, uint64_t offset, ui
     munmap(mapped, mapped_size);
     return E_FAIL;
   }
-
-  D3D11_BUFFER_DESC desc{};
-  buf11->GetDesc(&desc);
 
   Flags<BufferAllocationFlag> flags;
   flags.set(BufferAllocationFlag::ExternalShm);

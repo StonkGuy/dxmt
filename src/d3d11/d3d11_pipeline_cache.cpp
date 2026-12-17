@@ -465,8 +465,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   static bool
   buildRecipeFromDesc(const MTL_GRAPHICS_PIPELINE_DESC *pDesc, PipelineRecipe &r) {
     if (!pDesc || !pDesc->VertexShader || !pDesc->BlendState || pDesc->SOLayout ||
-        pDesc->HullShader || pDesc->DomainShader || pDesc->GeometryShader ||
         pDesc->NumColorAttachments > 8 || pDesc->SampleCount == 0)
+      return false;
+    const bool has_gs = pDesc->GeometryShader != nullptr;
+    const bool has_ts = (pDesc->HullShader != nullptr || pDesc->DomainShader != nullptr);
+    if (has_gs && has_ts)
+      return false;
+    if (has_ts && (!pDesc->HullShader || !pDesc->DomainShader))
       return false;
     r = {};
     r.vs_sha1 = pDesc->VertexShader->sha1();
@@ -477,6 +482,17 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (pDesc->InputLayout) {
       r.has_il = 1;
       r.il_sha1 = pDesc->InputLayout->sha1();
+    }
+    if (has_gs) {
+      r.has_gs = 1;
+      r.gs_sha1 = pDesc->GeometryShader->sha1();
+      r.gs_strip_topology = pDesc->GSStripTopology ? 1 : 0;
+      r.index_buffer_format = static_cast<uint8_t>(pDesc->IndexBufferFormat);
+    } else if (has_ts) {
+      r.has_ts = 1;
+      r.hs_sha1 = pDesc->HullShader->sha1();
+      r.ds_sha1 = pDesc->DomainShader->sha1();
+      r.index_buffer_format = static_cast<uint8_t>(pDesc->IndexBufferFormat);
     }
     const unsigned num_color = std::min<unsigned>(pDesc->NumColorAttachments, 8u);
     r.num_color_attachments = static_cast<uint8_t>(num_color);
@@ -524,6 +540,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
         continue;
       ManagedShader vs = nullptr;
       ManagedShader ps = nullptr;
+      ManagedShader gs = nullptr;
+      ManagedShader hs = nullptr;
+      ManagedShader ds = nullptr;
       ManagedInputLayout il = nullptr;
       {
         std::shared_lock<std::shared_mutex> lock(mutex_shares);
@@ -536,6 +555,20 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
           if (it_ps == shaders_.end())
             continue;
           ps = it_ps->second.get();
+        }
+        if (r.has_gs) {
+          auto it_gs = shaders_.find(r.gs_sha1);
+          if (it_gs == shaders_.end())
+            continue;
+          gs = it_gs->second.get();
+        }
+        if (r.has_ts) {
+          auto it_hs = shaders_.find(r.hs_sha1);
+          auto it_ds = shaders_.find(r.ds_sha1);
+          if (it_hs == shaders_.end() || it_ds == shaders_.end())
+            continue;
+          hs = it_hs->second.get();
+          ds = it_ds->second.get();
         }
       }
       if (r.has_il) {
@@ -574,6 +607,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
       MTL_GRAPHICS_PIPELINE_DESC desc{};
       desc.VertexShader = vs;
+      desc.HullShader = hs;
+      desc.DomainShader = ds;
+      desc.GeometryShader = gs;
       desc.PixelShader = ps;
       desc.BlendState = bs.ptr();
       desc.InputLayout = il;
@@ -584,22 +620,52 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       desc.TopologyClass = static_cast<WMTPrimitiveTopologyClass>(r.topology_class);
       desc.RasterizationEnabled = r.rasterization_enabled != 0;
       desc.SampleCount = r.sample_count;
-      desc.GSStripTopology = false;
-      desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
+      desc.GSStripTopology = r.has_gs && (r.gs_strip_topology != 0);
+      desc.IndexBufferFormat = (r.has_gs || r.has_ts)
+                                   ? static_cast<SM50_INDEX_BUFFER_FORMAT>(r.index_buffer_format)
+                                   : SM50_INDEX_BUFFER_FORMAT_NONE;
       desc.SampleMask = r.sample_mask;
       desc.GSPassthrough = r.gs_passthrough;
 
-      {
-        std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
+      if (r.has_gs) {
+        {
+          std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_gs_);
+          if (pipelines_gs_.find(desc) != pipelines_gs_.end())
+            continue;
+        }
+        std::unique_lock<dxmt::shared_mutex> lock(mutex_gs_);
+        if (pipelines_gs_.find(desc) != pipelines_gs_.end())
+          continue;
+        auto [iter, inserted] =
+            pipelines_gs_.insert({desc, CreateGeometryPipeline(device, &desc, true, &archive_manager_)});
+        if (inserted)
+          scheduler_.submit_low_priority(iter->second.get());
+      } else if (r.has_ts) {
+        {
+          std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_ts_);
+          if (pipelines_ts_.find(desc) != pipelines_ts_.end())
+            continue;
+        }
+        std::unique_lock<dxmt::shared_mutex> lock(mutex_ts_);
+        if (pipelines_ts_.find(desc) != pipelines_ts_.end())
+          continue;
+        auto [iter, inserted] =
+            pipelines_ts_.insert({desc, CreateTessellationMeshPipeline(device, &desc, true, &archive_manager_)});
+        if (inserted)
+          scheduler_.submit_low_priority(iter->second.get());
+      } else {
+        {
+          std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
+          if (pipelines_.find(desc) != pipelines_.end())
+            continue;
+        }
+        std::unique_lock<dxmt::shared_mutex> lock(mutex_);
         if (pipelines_.find(desc) != pipelines_.end())
           continue;
+        auto [iter, inserted] = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, true, &archive_manager_)});
+        if (inserted)
+          scheduler_.submit_low_priority(iter->second.get());
       }
-      std::unique_lock<dxmt::shared_mutex> lock(mutex_);
-      if (pipelines_.find(desc) != pipelines_.end())
-        continue;
-      auto [iter, inserted] = pipelines_.insert({desc, CreateGraphicsPipeline(device, &desc, true, &archive_manager_)});
-      if (inserted)
-        scheduler_.submit_low_priority(iter->second.get());
     }
   }
 
@@ -652,6 +718,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!managed_shader) {
       return E_FAIL;
     }
+    if (prewarm_enabled_)
+      prewarmGraphicsRecipes(catalog_.onHullShaderLoaded(managed_shader->sha1()));
     *ppShader = ref(new TShaderBase<ID3D11HullShader>(device, managed_shader));
     return S_OK;
   }
@@ -663,6 +731,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!managed_shader) {
       return E_FAIL;
     }
+    if (prewarm_enabled_)
+      prewarmGraphicsRecipes(catalog_.onDomainShaderLoaded(managed_shader->sha1()));
     *ppShader =
         ref(new TShaderBase<ID3D11DomainShader>(device, managed_shader));
     return S_OK;
@@ -675,6 +745,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!managed_shader) {
       return E_FAIL;
     }
+    if (prewarm_enabled_)
+      prewarmGraphicsRecipes(catalog_.onGeometryShaderLoaded(managed_shader->sha1()));
     *ppShader =
         ref(new TShaderBase<ID3D11GeometryShader, MTLD3D10GeometryShader>(device, managed_shader));
     return S_OK;
@@ -824,25 +896,46 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       MTLCompiledGeometryPipeline **ppPipeline) override {
     MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
     desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
+    desc.HullShader = nullptr;
+    desc.DomainShader = nullptr;
+    MTLCompiledGeometryPipeline *hit = nullptr;
     {
       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_gs_);
       if (auto iter = pipelines_gs_.find(desc); iter != pipelines_gs_.end()) {
-        *ppPipeline = iter->second.get();
-        return;
+        hit = iter->second.get();
       }
     }
-    std::unique_lock<dxmt::shared_mutex> lock(mutex_gs_);
-    if (auto iter = pipelines_gs_.find(desc); iter != pipelines_gs_.end()) {
-      *ppPipeline = iter->second.get();
+    if (hit) {
+      promotePipeline(hit);
+      *ppPipeline = hit;
       return;
     }
-    auto [iter, inserted] = pipelines_gs_.insert({desc, CreateGeometryPipeline(device, &desc, &archive_manager_)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated geometry pipeline");
-    } else {
-      scheduler_.submit(iter->second.get());
+    bool inserted = false;
+    bool promote_hit = false;
+    {
+      std::unique_lock<dxmt::shared_mutex> lock(mutex_gs_);
+      if (auto iter = pipelines_gs_.find(desc); iter != pipelines_gs_.end()) {
+        hit = iter->second.get();
+        promote_hit = true;
+      } else {
+        auto res = pipelines_gs_.insert({desc, CreateGeometryPipeline(device, &desc, false, &archive_manager_)});
+        inserted = res.second;
+        if (!inserted) {
+          D3D11_ASSERT(0 && "duplicated geometry pipeline");
+        } else {
+          scheduler_.submit(res.first->second.get());
+        }
+        hit = res.first->second.get();
+      }
     }
-    *ppPipeline = iter->second.get();
+    if (promote_hit)
+      promotePipeline(hit);
+    *ppPipeline = hit;
+    if (inserted && prewarm_enabled_) {
+      PipelineRecipe recipe;
+      if (buildRecipeFromDesc(&desc, recipe))
+        catalog_.record(recipe);
+    }
   }
 
   void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
@@ -850,26 +943,46 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                                        *ppPipeline) override {
     MTL_GRAPHICS_PIPELINE_DESC desc = *pDesc;
     desc.NumColorAttachments = std::min<UINT>(desc.NumColorAttachments, 8u);
+    desc.GeometryShader = nullptr;
     desc.GSStripTopology = false;
+    MTLCompiledTessellationMeshPipeline *hit = nullptr;
     {
       std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_ts_);
       if (auto iter = pipelines_ts_.find(desc); iter != pipelines_ts_.end()) {
-        *ppPipeline = iter->second.get();
-        return;
+        hit = iter->second.get();
       }
     }
-    std::unique_lock<dxmt::shared_mutex> lock(mutex_ts_);
-    if (auto iter = pipelines_ts_.find(desc); iter != pipelines_ts_.end()) {
-      *ppPipeline = iter->second.get();
+    if (hit) {
+      promotePipeline(hit);
+      *ppPipeline = hit;
       return;
     }
-    auto [iter, inserted] = pipelines_ts_.insert({desc, CreateTessellationMeshPipeline(device, &desc, &archive_manager_)});
-    if (!inserted) {
-      D3D11_ASSERT(0 && "duplicated tessellation pipeline");
-    } else {
-      scheduler_.submit(iter->second.get());
+    bool inserted = false;
+    bool promote_hit = false;
+    {
+      std::unique_lock<dxmt::shared_mutex> lock(mutex_ts_);
+      if (auto iter = pipelines_ts_.find(desc); iter != pipelines_ts_.end()) {
+        hit = iter->second.get();
+        promote_hit = true;
+      } else {
+        auto res = pipelines_ts_.insert({desc, CreateTessellationMeshPipeline(device, &desc, false, &archive_manager_)});
+        inserted = res.second;
+        if (!inserted) {
+          D3D11_ASSERT(0 && "duplicated tessellation pipeline");
+        } else {
+          scheduler_.submit(res.first->second.get());
+        }
+        hit = res.first->second.get();
+      }
     }
-    *ppPipeline = iter->second.get();
+    if (promote_hit)
+      promotePipeline(hit);
+    *ppPipeline = hit;
+    if (inserted && prewarm_enabled_) {
+      PipelineRecipe recipe;
+      if (buildRecipeFromDesc(&desc, recipe))
+        catalog_.record(recipe);
+    }
   }
 
   template <typename PipelineT>

@@ -496,6 +496,10 @@ public:
     return E_NOTIMPL;
   };
 
+  HRESULT FlushForExportEx(UINT Flags, UINT64 *pSharedEvent, UINT64 *pSignalValue) override {
+    return E_NOTIMPL;
+  };
+
   void Commit() override{
       // nop
   };

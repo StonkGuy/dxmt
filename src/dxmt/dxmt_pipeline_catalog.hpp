@@ -51,13 +51,20 @@ struct PipelineRecipe {
   Sha1Digest vs_sha1{};
   Sha1Digest ps_sha1{};
   Sha1Digest il_sha1{};
+  Sha1Digest gs_sha1{};
+  Sha1Digest hs_sha1{};
+  Sha1Digest ds_sha1{};
   uint8_t has_ps = 0;
   uint8_t has_il = 0;
+  uint8_t has_gs = 0;
+  uint8_t has_ts = 0;
   uint8_t num_color_attachments = 0;
   uint8_t sample_count = 1;
   uint8_t rasterization_enabled = 1;
   uint8_t independent_blend_enable = 0;
   uint8_t alpha_to_coverage_enable = 0;
+  uint8_t gs_strip_topology = 0;
+  uint8_t index_buffer_format = 0;
   uint8_t reserved0 = 0;
   uint32_t color_formats[8] = {};
   uint32_t depth_stencil_format = 0;
@@ -70,6 +77,11 @@ struct PipelineRecipe {
     return std::memcmp(this, &o, sizeof(*this)) == 0;
   }
 };
+
+static_assert(
+    sizeof(PipelineRecipe) ==
+    6 * sizeof(Sha1Digest) + 12 + 12 * sizeof(uint32_t) + 8 * sizeof(BlendTargetRecipe)
+);
 
 struct PipelineRecipeHash {
   size_t operator()(const PipelineRecipe &r) const noexcept {
@@ -86,7 +98,7 @@ struct PipelineRecipeHash {
 class PipelineCatalog {
 public:
   static constexpr uint32_t kMagic = 0x314F5350u; // "PSO1"
-  static constexpr uint32_t kFormatVersion = 1;
+  static constexpr uint32_t kFormatVersion = 2;
   static constexpr uint32_t kMaxRecipes = 16384;
   static constexpr uint32_t kFlushBatch = 32;
 
@@ -103,6 +115,10 @@ public:
   static bool
   isValidRecipe(const PipelineRecipe &r) noexcept {
     if (r.num_color_attachments > 8 || r.sample_count == 0)
+      return false;
+    if (r.has_gs && r.has_ts)
+      return false;
+    if (r.index_buffer_format > 3)
       return false;
     const unsigned n_rt = r.independent_blend_enable ? 8u : 1u;
     for (unsigned i = 0; i < n_rt; ++i) {
@@ -241,6 +257,27 @@ public:
     std::lock_guard<dxmt::mutex> lock(mutex_);
     loaded_il_.insert(sha1);
     return collectReadyLocked(by_il_, sha1);
+  }
+
+  std::vector<PipelineRecipe>
+  onGeometryShaderLoaded(const Sha1Digest &sha1) {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    loaded_gs_.insert(sha1);
+    return collectReadyLocked(by_gs_, sha1);
+  }
+
+  std::vector<PipelineRecipe>
+  onHullShaderLoaded(const Sha1Digest &sha1) {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    loaded_hs_.insert(sha1);
+    return collectReadyLocked(by_hs_, sha1);
+  }
+
+  std::vector<PipelineRecipe>
+  onDomainShaderLoaded(const Sha1Digest &sha1) {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    loaded_ds_.insert(sha1);
+    return collectReadyLocked(by_ds_, sha1);
   }
 
   bool
@@ -384,6 +421,12 @@ private:
         by_ps_[r.ps_sha1].push_back(idx);
       if (r.has_il)
         by_il_[r.il_sha1].push_back(idx);
+      if (r.has_gs)
+        by_gs_[r.gs_sha1].push_back(idx);
+      if (r.has_ts) {
+        by_hs_[r.hs_sha1].push_back(idx);
+        by_ds_[r.ds_sha1].push_back(idx);
+      }
     }
     return true;
   }
@@ -407,6 +450,10 @@ private:
         continue;
       if (r.has_il && !loaded_il_.contains(r.il_sha1))
         continue;
+      if (r.has_gs && !loaded_gs_.contains(r.gs_sha1))
+        continue;
+      if (r.has_ts && (!loaded_hs_.contains(r.hs_sha1) || !loaded_ds_.contains(r.ds_sha1)))
+        continue;
       triggered_[idx] = 1;
       ready.push_back(r);
     }
@@ -423,9 +470,15 @@ private:
   std::unordered_map<Sha1Digest, std::vector<size_t>> by_vs_;
   std::unordered_map<Sha1Digest, std::vector<size_t>> by_ps_;
   std::unordered_map<Sha1Digest, std::vector<size_t>> by_il_;
+  std::unordered_map<Sha1Digest, std::vector<size_t>> by_gs_;
+  std::unordered_map<Sha1Digest, std::vector<size_t>> by_hs_;
+  std::unordered_map<Sha1Digest, std::vector<size_t>> by_ds_;
   std::unordered_set<Sha1Digest> loaded_vs_;
   std::unordered_set<Sha1Digest> loaded_ps_;
   std::unordered_set<Sha1Digest> loaded_il_;
+  std::unordered_set<Sha1Digest> loaded_gs_;
+  std::unordered_set<Sha1Digest> loaded_hs_;
+  std::unordered_set<Sha1Digest> loaded_ds_;
   uint32_t dirty_count_ = 0;
   dxmt::mutex write_mutex_;
   dxmt::condition_variable writer_cv_;

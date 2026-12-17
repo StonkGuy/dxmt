@@ -34,6 +34,7 @@ class MTLCompiledTessellationPipelineImpl: public MTLCompiledTessellationMeshPip
 public:
   MTLCompiledTessellationPipelineImpl(MTLD3D11Device *pDevice,
                                   const MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                                  bool low_priority = false,
                                   PipelineBinaryArchiveSink *archive_sink = nullptr)
       : num_rtvs(pDesc->NumColorAttachments),
         depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
@@ -79,22 +80,31 @@ public:
         pDesc->HullShader->get_shader(ShaderVariantTessellationVertexHull{
             pDesc->InputLayout,
             pDesc->VertexShader, pDesc->IndexBufferFormat,
-            max_potential_factor});
+            max_potential_factor}, low_priority);
     DomainShader =
         pDesc->DomainShader->get_shader(ShaderVariantTessellationDomain{
             pDesc->HullShader, pDesc->GSPassthrough,
-            max_potential_factor, !pDesc->RasterizationEnabled});
+            max_potential_factor, !pDesc->RasterizationEnabled}, low_priority);
     if (pDesc->PixelShader) {
       ps_variant.sample_mask = pDesc->SampleMask;
       ps_variant.dual_source_blending = pDesc->BlendState->IsDualSourceBlending();
       ps_variant.disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid;
       ps_variant.unorm_output_reg_mask = unorm_output_reg_mask;
-      PixelShader = pDesc->PixelShader->get_shader(ps_variant);
+      PixelShader = pDesc->PixelShader->get_shader(ps_variant, low_priority);
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {
       PixelShader = nullptr;
       ps_valid_render_targets = 0;
     }
+  }
+
+  void CollectDependencies(std::vector<ThreadpoolWork *> &out) final {
+    if (VertexHullShader)
+      out.push_back(VertexHullShader);
+    if (DomainShader)
+      out.push_back(DomainShader);
+    if (PixelShader)
+      out.push_back(PixelShader);
   }
 
   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
@@ -228,8 +238,9 @@ private:
 std::unique_ptr<MTLCompiledTessellationMeshPipeline>
 CreateTessellationMeshPipeline(MTLD3D11Device *pDevice,
                                MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                               bool low_priority,
                                PipelineBinaryArchiveSink *archive_sink) {
-  return std::make_unique<MTLCompiledTessellationPipelineImpl>(pDevice, pDesc, archive_sink);
+  return std::make_unique<MTLCompiledTessellationPipelineImpl>(pDevice, pDesc, low_priority, archive_sink);
 }
 
 } // namespace dxmt

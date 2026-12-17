@@ -22,6 +22,7 @@ DEFINE_COM_INTERFACE("3a3f085a-d0fe-4324-b0ae-fe04de18571c",
   virtual HRESULT ReleaseSync(ID3D11Resource *pResource, UINT64 Key) = 0;
   /* commit pending work; *pSharedEvent reaches *pSignalValue when everything submitted so far completed */
   virtual HRESULT FlushForExport(UINT64 *pSharedEvent, UINT64 *pSignalValue) = 0;
+  virtual HRESULT FlushForExportEx(UINT Flags, UINT64 *pSharedEvent, UINT64 *pSignalValue) = 0;
 };
 
 namespace dxmt {

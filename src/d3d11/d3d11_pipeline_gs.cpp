@@ -30,6 +30,7 @@ class MTLCompiledGeometryPipelineImpl
 public:
   MTLCompiledGeometryPipelineImpl(MTLD3D11Device *pDevice,
                               const MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                              bool low_priority = false,
                               PipelineBinaryArchiveSink *archive_sink = nullptr)
       : num_rtvs(pDesc->NumColorAttachments),
         depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
@@ -52,21 +53,30 @@ public:
     VertexShader =
         pDesc->VertexShader->get_shader(ShaderVariantGeometryVertex{
             pDesc->InputLayout, pDesc->GeometryShader,
-            pDesc->IndexBufferFormat, pDesc->GSStripTopology});
+            pDesc->IndexBufferFormat, pDesc->GSStripTopology}, low_priority);
     GeometryShader = pDesc->GeometryShader->get_shader(
-      ShaderVariantGeometry{pDesc->VertexShader, pDesc->GSStripTopology});
-   
+      ShaderVariantGeometry{pDesc->VertexShader, pDesc->GSStripTopology}, low_priority);
+
     if (pDesc->PixelShader) {
       ps_variant.sample_mask = pDesc->SampleMask;
       ps_variant.dual_source_blending = pDesc->BlendState->IsDualSourceBlending();
       ps_variant.disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid;
       ps_variant.unorm_output_reg_mask = unorm_output_reg_mask;
-      PixelShader = pDesc->PixelShader->get_shader(ps_variant);
+      PixelShader = pDesc->PixelShader->get_shader(ps_variant, low_priority);
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {
       PixelShader = nullptr;
       ps_valid_render_targets = 0;
     }
+  }
+
+  void CollectDependencies(std::vector<ThreadpoolWork *> &out) final {
+    if (VertexShader)
+      out.push_back(VertexShader);
+    if (GeometryShader)
+      out.push_back(GeometryShader);
+    if (PixelShader)
+      out.push_back(PixelShader);
   }
 
   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
@@ -182,8 +192,9 @@ private:
 std::unique_ptr<MTLCompiledGeometryPipeline>
 CreateGeometryPipeline(MTLD3D11Device *pDevice,
                        MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                       bool low_priority,
                        PipelineBinaryArchiveSink *archive_sink) {
-  return std::make_unique<MTLCompiledGeometryPipelineImpl>(pDevice, pDesc, archive_sink);
+  return std::make_unique<MTLCompiledGeometryPipelineImpl>(pDevice, pDesc, low_priority, archive_sink);
 }
 
 } // namespace dxmt

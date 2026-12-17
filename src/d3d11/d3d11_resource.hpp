@@ -198,7 +198,7 @@ GetTexture(ID3D11Resource *pResource) {
 
 /* IMTLD3D11ExportableTexture, aggregated into a texture resource (same lifetime rules as MTLDXGIResource) */
 template <typename IResource>
-class MTLD3D11ExportableTexture : public IMTLD3D11ExportableTexture {
+class MTLD3D11ExportableTexture : public IMTLD3D11ExportableTexture1 {
 public:
   MTLD3D11ExportableTexture(IResource *pResource, IMTLD3D11DeviceContext *pContext)
       : resource_(pResource), context_(pContext) {}
@@ -211,6 +211,11 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   GetMetalTexture(UINT64 *pTexture, UINT64 *pSharedEvent, UINT64 *pSignalValue) final {
+    return GetMetalTextureEx(D3D11_EXPORT_NONE, pTexture, pSharedEvent, pSignalValue);
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  GetMetalTextureEx(UINT Flags, UINT64 *pTexture, UINT64 *pSharedEvent, UINT64 *pSignalValue) final {
     if (!pTexture)
       return E_POINTER;
     auto &texture = resource_->texture();
@@ -220,7 +225,7 @@ public:
     // render targets only; no consumer takes those)
     if (texture->defersPixelFormatView())
       return E_INVALIDARG;
-    HRESULT hr = context_->FlushForExport(pSharedEvent, pSignalValue);
+    HRESULT hr = context_->FlushForExportEx(Flags, pSharedEvent, pSignalValue);
     if (FAILED(hr))
       return hr;
     *pTexture = texture->current()->texture().handle;
@@ -303,9 +308,9 @@ public:
       }
     }
 
-    if (riid == __uuidof(IMTLD3D11ExportableTexture)) {
+    if (riid == __uuidof(IMTLD3D11ExportableTexture) || riid == __uuidof(IMTLD3D11ExportableTexture1)) {
       if constexpr (tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
-        *ppvObject = ref(&exportable);
+        *ppvObject = ref_and_cast<IMTLD3D11ExportableTexture1>(&exportable);
         return S_OK;
       }
       return E_NOINTERFACE;

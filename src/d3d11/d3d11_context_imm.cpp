@@ -575,13 +575,14 @@ public:
 
   HRESULT
   FlushForExport(UINT64 *pSharedEvent, UINT64 *pSignalValue) override {
+    return FlushForExportEx(D3D11_EXPORT_NONE, pSharedEvent, pSignalValue);
+  }
+
+  HRESULT
+  FlushForExportEx(UINT Flags, UINT64 *pSharedEvent, UINT64 *pSignalValue) override {
     if (!pSharedEvent || !pSignalValue)
       return E_POINTER;
     std::lock_guard<d3d11_device_mutex> lock(mutex);
-    if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
-      InvalidateCurrentPass(true);
-      Commit();
-    }
     /* An exported frame is taken by its consumer when its rendering has completed. Frames the CPU queues ahead of
        the GPU only age in that queue (and keep the consumer's images waiting), so from the first export on the
        queue is bounded; the application's SetMaximumFrameLatency can lower it further, not raise it. */
@@ -590,7 +591,20 @@ public:
       export_max_frame_latency_ = 0;
     }
     *pSharedEvent = cmd_queue.event.handle;
-    *pSignalValue = cmd_queue.GetCurrentEventSeqId();
+    if ((Flags & D3D11_EXPORT_NO_FLUSH) == 0) {
+      if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
+        InvalidateCurrentPass(true);
+        Commit();
+      }
+      *pSignalValue = cmd_queue.GetCurrentEventSeqId();
+    } else {
+      if (ctx_state.has_dirty_op_since_last_event || promote_flush) {
+        *pSignalValue = cmd_queue.GetCurrentChunkEventId();
+        promote_flush = true;
+      } else {
+        *pSignalValue = cmd_queue.GetCurrentEventSeqId();
+      }
+    }
     return S_OK;
   }
 

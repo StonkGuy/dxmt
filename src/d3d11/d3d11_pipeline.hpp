@@ -130,11 +130,13 @@ public:
 class MTLCompiledGeometryPipeline : public ThreadpoolWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline) = 0;
+  virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
 };
 
 class MTLCompiledTessellationMeshPipeline : public ThreadpoolWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
+  virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
 };
 
 class PipelineBinaryArchiveSink {
@@ -176,13 +178,13 @@ CreateComputePipeline(
 
 std::unique_ptr<MTLCompiledGeometryPipeline>
 CreateGeometryPipeline(
-    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc, bool low_priority = false,
     PipelineBinaryArchiveSink *archive_sink = nullptr
 );
 
 std::unique_ptr<MTLCompiledTessellationMeshPipeline>
 CreateTessellationMeshPipeline(
-    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+    MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc, bool low_priority = false,
     PipelineBinaryArchiveSink *archive_sink = nullptr
 );
 

@@ -523,7 +523,10 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
   auto clear_pass = clear_render_pass_head.next;
   while (clear_pass) {
     auto r = cmdbuf.renderCommandEncoder(clear_pass->info);
-    r.endEncoding();
+    wmtcmd_render_nop end{};
+    end.type = WMTRenderCommandEndEncoding;
+    end.next.set(nullptr);
+    r.encodeCommands(&end);
     clear_pass = clear_pass->next;
   }
 

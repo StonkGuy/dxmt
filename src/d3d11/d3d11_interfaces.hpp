@@ -56,6 +56,18 @@ DEFINE_COM_INTERFACE("ad6245d1-3a11-4dd6-87b7-7a58048b55d3", IMTLD3D11Exportable
   virtual HRESULT STDMETHODCALLTYPE GetMetalTexture(UINT64 *pTexture, UINT64 *pSharedEvent, UINT64 *pSignalValue) = 0;
 };
 
+enum D3D11_EXPORT_FLAGS : UINT {
+  D3D11_EXPORT_NONE = 0,
+  D3D11_EXPORT_NO_FLUSH = 1 << 0,
+};
+
+DEFINE_COM_INTERFACE("7f9d4c21-6e3a-4b88-9c52-1a4e7b8d2f10", IMTLD3D11ExportableTexture1)
+    : public IMTLD3D11ExportableTexture {
+  virtual HRESULT STDMETHODCALLTYPE GetMetalTextureEx(
+      UINT Flags, UINT64 *pTexture, UINT64 *pSharedEvent, UINT64 *pSignalValue
+  ) = 0;
+};
+
 /* Export of a fence's Metal shared event to an out-of-process consumer (VR compositor). The handle is a
    winemetal object handle (obj_handle_t) as seen by the unix side, i.e. an MTLSharedEvent id that the
    winemetal unix implementation (or a remoting executor) can resolve. Not a D3D11 API. */

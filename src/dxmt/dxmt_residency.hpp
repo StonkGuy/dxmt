@@ -2,9 +2,11 @@
 #include "winemetal.h"
 #include "Metal.hpp"
 #include "thread.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 #include "ftl.hpp"
 
@@ -39,6 +41,8 @@ public:
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
       pending_add_.clear();
+      tracked_.clear();
+      evicting_ = false;
       pending_removals_ = 0;
       pending_removal_bytes_ = 0;
       idle_ticks_ = 0;
@@ -64,26 +68,73 @@ public:
     }
   }
 
+  uint64_t
+  currentEpoch() const noexcept {
+    return current_epoch_.load(std::memory_order_acquire);
+  }
+
+  uint64_t
+  minResidentEpoch() const noexcept {
+    return min_resident_epoch_.load(std::memory_order_acquire);
+  }
+
+  uint64_t
+  epochOf(WMT::Allocation allocation) const {
+    if (!allocation)
+      return 0;
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    auto it = tracked_.find(allocation.handle);
+    return it != tracked_.end() ? it->second.last_used_epoch : 0;
+  }
+
   bool
-  tryAdd(WMT::Allocation allocation, uint64_t bytes) {
+  touch(WMT::Allocation allocation, uint64_t epoch, uint64_t seq_id) {
     if (!allocation)
       return false;
     std::lock_guard<dxmt::mutex> lock(mutex_);
+    auto it = tracked_.find(allocation.handle);
+    if (it == tracked_.end())
+      return false;
+    it->second.last_used_epoch = std::max(it->second.last_used_epoch, epoch);
+    it->second.last_used_seq = std::max(it->second.last_used_seq, seq_id);
+    return true;
+  }
+
+  bool
+  tryAdd(WMT::Allocation allocation, uint64_t bytes, uint64_t seq_id = 0) {
+    if (!allocation)
+      return false;
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    uint64_t ep = current_epoch_.load(std::memory_order_relaxed);
+    if (auto it = tracked_.find(allocation.handle); it != tracked_.end()) {
+      it->second.last_used_epoch = std::max(it->second.last_used_epoch, ep);
+      it->second.last_used_seq = std::max(it->second.last_used_seq, seq_id);
+      return true;
+    }
     if (budget_.max_alloc_bytes && bytes > budget_.max_alloc_bytes)
       return false;
     if (budget_.max_total_bytes &&
         (bytes > budget_.max_total_bytes || resident_bytes_ > budget_.max_total_bytes - bytes))
       return false;
+    tracked_.emplace(allocation.handle, TrackedEntry{bytes, ep, seq_id, false});
     pending_add_.push_back(allocation);
     resident_bytes_ = satAdd(resident_bytes_, bytes);
     return true;
   }
 
   void
-  add(WMT::Allocation allocation, uint64_t bytes = 0) {
+  add(WMT::Allocation allocation, uint64_t bytes = 0, uint64_t seq_id = 0) {
     if (!allocation)
       return;
     std::lock_guard<dxmt::mutex> lock(mutex_);
+    uint64_t ep = current_epoch_.load(std::memory_order_relaxed);
+    auto [it, inserted] = tracked_.emplace(allocation.handle, TrackedEntry{bytes, ep, seq_id, true});
+    if (!inserted) {
+      it->second.pinned = true;
+      it->second.last_used_epoch = std::max(it->second.last_used_epoch, ep);
+      it->second.last_used_seq = std::max(it->second.last_used_seq, seq_id);
+      return;
+    }
     pending_add_.push_back(allocation);
     resident_bytes_ = satAdd(resident_bytes_, bytes);
   }
@@ -92,16 +143,32 @@ public:
   remove(WMT::Allocation allocation, uint64_t bytes = 0) {
     if (!allocation)
       return;
+    bool wait_evict = false;
     {
       std::lock_guard<dxmt::mutex> lock(mutex_);
       for (size_t i = pending_add_.size(); i > 0; i--) {
         if (pending_add_[i - 1] == allocation) {
           pending_add_[i - 1] = pending_add_.back();
           pending_add_.pop_back();
-          resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
+          uint64_t remove_bytes = bytes;
+          if (auto it = tracked_.find(allocation.handle); it != tracked_.end()) {
+            if (it->second.bytes)
+              remove_bytes = it->second.bytes;
+            tracked_.erase(it);
+          }
+          resident_bytes_ = resident_bytes_ >= remove_bytes ? resident_bytes_ - remove_bytes : 0;
           return;
         }
       }
+      if (tracked_.find(allocation.handle) == tracked_.end()) {
+        if (!evicting_)
+          return;
+        wait_evict = true;
+      }
+    }
+    if (wait_evict) {
+      std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
+      return;
     }
 
     std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
@@ -113,13 +180,24 @@ public:
         if (pending_add_[i - 1] == allocation) {
           pending_add_[i - 1] = pending_add_.back();
           pending_add_.pop_back();
-          resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
+          uint64_t remove_bytes = bytes;
+          if (auto it = tracked_.find(allocation.handle); it != tracked_.end()) {
+            if (it->second.bytes)
+              remove_bytes = it->second.bytes;
+            tracked_.erase(it);
+          }
+          resident_bytes_ = resident_bytes_ >= remove_bytes ? resident_bytes_ - remove_bytes : 0;
           return;
         }
       }
-      resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
+      auto it = tracked_.find(allocation.handle);
+      if (it == tracked_.end())
+        return;
+      uint64_t remove_bytes = it->second.bytes ? it->second.bytes : bytes;
+      tracked_.erase(it);
+      resident_bytes_ = resident_bytes_ >= remove_bytes ? resident_bytes_ - remove_bytes : 0;
       ++pending_removals_;
-      pending_removal_bytes_ = satAdd(pending_removal_bytes_, bytes);
+      pending_removal_bytes_ = satAdd(pending_removal_bytes_, remove_bytes);
       should_commit =
           pending_removals_ >= kMaxDeferredRemovals ||
           (budget_.max_pending_removal_bytes && pending_removal_bytes_ >= budget_.max_pending_removal_bytes);
@@ -138,6 +216,56 @@ public:
         set_.addAllocations(adds.data(), adds.size());
       set_.commit();
     }
+  }
+
+  size_t
+  advanceEpochAndEvict(uint64_t coherent_seq) {
+    std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
+    std::vector<WMT::Allocation> evict_list;
+    std::vector<WMT::Allocation> adds;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      uint64_t new_epoch = current_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+      if (new_epoch < 3)
+        return 0;
+      uint64_t cutoff_epoch = new_epoch - 1;
+      auto is_pending_add = [this](obj_handle_t handle) {
+        for (const auto &pending : pending_add_) {
+          if (pending.handle == handle)
+            return true;
+        }
+        return false;
+      };
+      for (auto it = tracked_.begin(); it != tracked_.end();) {
+        const auto &entry = it->second;
+        if (!entry.pinned && entry.last_used_epoch < cutoff_epoch && entry.last_used_seq <= coherent_seq &&
+            (pending_add_.empty() || !is_pending_add(it->first))) {
+          evict_list.push_back(WMT::Allocation(it->first));
+          resident_bytes_ = resident_bytes_ >= entry.bytes ? resident_bytes_ - entry.bytes : 0;
+          it = tracked_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      min_resident_epoch_.store(cutoff_epoch, std::memory_order_release);
+      if (evict_list.empty())
+        return 0;
+      evicting_ = true;
+      adds.swap(pending_add_);
+      pending_removals_ = 0;
+      pending_removal_bytes_ = 0;
+      idle_ticks_ = 0;
+      cb_ticks_without_flush_ = 0;
+    }
+    set_.removeAllocations(evict_list.data(), evict_list.size());
+    if (!adds.empty())
+      set_.addAllocations(adds.data(), adds.size());
+    set_.commit();
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      evicting_ = false;
+    }
+    return evict_list.size();
   }
 
   void
@@ -236,6 +364,13 @@ public:
   }
 
 private:
+  struct TrackedEntry {
+    uint64_t bytes = 0;
+    uint64_t last_used_epoch = 0;
+    uint64_t last_used_seq = 0;
+    bool pinned = false;
+  };
+
   std::atomic<uint32_t> refcount_ = {0u};
   // Strict lock hierarchy: commit_mutex_ -> mutex_. Never hold mutex_ across Metal IPC.
   dxmt::mutex commit_mutex_;
@@ -243,6 +378,10 @@ private:
   WMT::Reference<WMT::ResidencySet> set_;
   ResidencyBudget budget_{};
   std::vector<WMT::Allocation> pending_add_;
+  std::unordered_map<obj_handle_t, TrackedEntry> tracked_;
+  std::atomic<uint64_t> current_epoch_{1};
+  std::atomic<uint64_t> min_resident_epoch_{1};
+  bool evicting_ = false;
   uint32_t pending_removals_ = 0;
   uint64_t pending_removal_bytes_ = 0;
   uint64_t resident_bytes_ = 0;

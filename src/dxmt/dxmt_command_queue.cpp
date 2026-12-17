@@ -79,8 +79,8 @@ CommandQueue::CommandQueue(WMT::Device device) :
         uint64_t rec_bytes = device.recommendedMaxWorkingSetSize();
         budget.max_total_bytes =
             rec_bytes > 0
-                ? std::max<uint64_t>(512ull << 20, std::min<uint64_t>((rec_bytes * 3) / 4, 8ull << 30))
-                : (2ull << 30);
+                ? std::max<uint64_t>(512ull << 20, std::min<uint64_t>(rec_bytes / 4, 2ull << 30))
+                : (1536ull << 20);
       } else {
         budget.max_total_bytes = mib_to_bytes(max_total_mib);
       }
@@ -239,8 +239,11 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
   }
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
-  if (residency_set.ptr())
+  if (residency_set.ptr()) {
+    if ((seq % 300) == 0)
+      residency_set->advanceEpochAndEvict(cpu_coherent.signaledValue());
     residency_set->commitBeforeCommandBuffer();
+  }
   cmdbuf.commit();
 
   ready_for_commit.fetch_add(1, std::memory_order_release);

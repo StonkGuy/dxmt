@@ -4,7 +4,8 @@
 #include "thread.hpp"
 #include <cstdint>
 #include <atomic>
-#include <queue>
+#include <deque>
+#include <vector>
 
 namespace dxmt {
 
@@ -72,8 +73,9 @@ private:
   Rc<Buffer> buffer_;
   uint64_t immediate_name_;
   std::vector<Rc<BufferAllocation>> buffer_pool;
+  std::vector<uint64_t> free_ids_;
   std::atomic<uint32_t> refcount_ = {0u};
-  std::queue<QueueEntry> fifo;
+  std::deque<QueueEntry> fifo;
   dxmt::mutex mutex_;
   bool mapped = false;
   // prevent read from staging before

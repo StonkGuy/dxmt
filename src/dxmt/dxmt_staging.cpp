@@ -62,18 +62,22 @@ StagingResource::unmap() {
 uint64_t
 StagingResource::allocate(uint64_t coherent_seq_id) {
   std::lock_guard<dxmt::mutex> lock(mutex_);
+  constexpr uint64_t kIdleTrimChunks = 120;
   uint64_t ret = ~0ull;
-  for (;;) {
-    if (fifo.empty()) {
+  for (size_t i = fifo.size(); i > 0; i--) {
+    size_t idx = i - 1;
+    if (fifo[idx].will_free_at <= coherent_seq_id) {
+      ret = fifo[idx].id;
+      fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
       break;
     }
-    auto entry = fifo.front();
-    if (entry.will_free_at > coherent_seq_id) {
-      break;
-    }
-    ret = entry.id;
-    fifo.pop();
-    break;
+  }
+  while (fifo.size() > 2 && fifo.front().will_free_at <= coherent_seq_id &&
+         (coherent_seq_id - fifo.front().will_free_at) > kIdleTrimChunks) {
+    uint64_t idle_id = fifo.front().id;
+    fifo.pop_front();
+    buffer_pool[idle_id] = nullptr;
+    free_ids_.push_back(idle_id);
   }
   if (ret == ~0ull) {
     Flags<BufferAllocationFlag> flags;
@@ -81,8 +85,15 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
 #ifdef __i386__
     flags.set(BufferAllocationFlag::CpuPlaced);
 #endif
-    buffer_pool.push_back(buffer_->allocate(flags));
-    ret = buffer_pool.size() - 1;
+    auto alloc = buffer_->allocate(flags);
+    if (!free_ids_.empty()) {
+      ret = free_ids_.back();
+      free_ids_.pop_back();
+      buffer_pool[ret] = std::move(alloc);
+    } else {
+      buffer_pool.push_back(std::move(alloc));
+      ret = buffer_pool.size() - 1;
+    }
   }
   return ret;
 }
@@ -90,7 +101,7 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
 void
 StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocation) {
   std::lock_guard<dxmt::mutex> lock(mutex_);
-  fifo.push(QueueEntry{.id = immediate_name_, .will_free_at = current_seq_id});
+  fifo.push_back(QueueEntry{.id = immediate_name_, .will_free_at = current_seq_id});
   immediate_name_ = allocation;
   cpu_coherent_after_finished_seq_id = 0;
   gpu_occupied_until_finished_seq_id = 0;

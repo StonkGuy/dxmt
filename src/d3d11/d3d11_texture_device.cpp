@@ -497,7 +497,9 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
     flags.set(TextureAllocationFlag::GpuReadonly);
   if (single_subresource && (finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
-    Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), 32, flags);
+    const size_t pool_cap =
+        (info.sample_count > 1 || EstimateTextureBytes(info) >= (8ull << 20)) ? 4u : 8u;
+    Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), pool_cap, flags);
     initialize(renamable->getNext(0));
     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(renamable), pDevice)));

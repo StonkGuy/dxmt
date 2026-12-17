@@ -8,8 +8,8 @@
 #include "wsi_platform.hpp"
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <mutex>
-#include <queue>
 
 #ifndef DXMT_PAGE_SIZE
 #define DXMT_PAGE_SIZE 4096
@@ -110,9 +110,9 @@ WriteStagingData3D(
   }
 }
 
-constexpr size_t kStagingBlockSize = 0x2000000; // 32MB
+constexpr size_t kStagingBlockSize = 0x800000; // 8MB
 constexpr size_t kStagingBlockSizeForDeferredContext = 0x200000; // 2MB
-constexpr size_t kStagingBlockLifetime = 300;
+constexpr size_t kStagingBlockLifetime = 60;
 
 template <typename Allocator, size_t BlockSize = kStagingBlockSize, class mutex = dxmt::mutex> class RingBumpState {
 
@@ -137,17 +137,14 @@ public:
   void
   reset_for_reuse() {
     std::lock_guard<mutex> lock(mutex_);
-    bool kept = false;
-    std::queue<Allocation> next;
-    while (!fifo.empty()) {
-      auto entry = std::move(fifo.front());
-      fifo.pop();
-      if (!kept && entry.total_size == BlockSize) {
+    std::deque<Allocation> next;
+    for (auto &entry : fifo) {
+      if (entry.total_size == BlockSize) {
         entry.allocated_size = 0;
         entry.last_used_seq_id = 0;
         entry.inc_time_to_live = 0;
-        next.push(std::move(entry));
-        kept = true;
+        next.push_back(std::move(entry));
+        break;
       }
     }
     fifo = std::move(next);
@@ -171,7 +168,7 @@ private:
     return {allocation.block, offset};
   };
 
-  std::queue<Allocation> fifo;
+  std::deque<Allocation> fifo;
   mutex mutex_;
   Allocator allocator_;
   typename Allocator::Block invalid_block_{};
@@ -193,6 +190,8 @@ public:
     Block() = default;
     Block(const Block &copy) = delete;
     Block(Block &&move) = default;
+    Block &operator=(const Block &) = delete;
+    Block &operator=(Block &&move) = default;
 
     bool
     is_valid() const noexcept {
@@ -243,13 +242,31 @@ public:
     Block() = default;
 
     Block(const Block &) = delete;
-    Block(Block &&move) {
+    Block &operator=(const Block &) = delete;
+    Block(Block &&move) noexcept {
       buffer = std::move(move.buffer);
       gpu_address = move.gpu_address;
       mapped_address = move.mapped_address;
       placed_address = move.placed_address;
+      move.gpu_address = 0;
       move.mapped_address = nullptr;
       move.placed_address = nullptr;
+    };
+    Block &
+    operator=(Block &&move) noexcept {
+      if (this == &move)
+        return *this;
+      buffer = std::move(move.buffer);
+      if (placed_address) {
+        wsi::aligned_free(placed_address);
+      }
+      gpu_address = move.gpu_address;
+      mapped_address = move.mapped_address;
+      placed_address = move.placed_address;
+      move.gpu_address = 0;
+      move.mapped_address = nullptr;
+      move.placed_address = nullptr;
+      return *this;
     };
 
     bool
@@ -309,9 +326,20 @@ public:
     Block() = default;
 
     Block(const Block &) = delete;
-    Block(Block &&move) {
+    Block &operator=(const Block &) = delete;
+    Block(Block &&move) noexcept {
       ptr = move.ptr;
       move.ptr = nullptr;
+    };
+    Block &
+    operator=(Block &&move) noexcept {
+      if (this == &move)
+        return *this;
+      if (ptr)
+        free(ptr);
+      ptr = move.ptr;
+      move.ptr = nullptr;
+      return *this;
     };
 
     ~Block() {
@@ -361,20 +389,35 @@ template <typename Allocator, size_t BlockSize, class mutex>
 void
 RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
   std::lock_guard<mutex> lock(mutex_);
-  while (!fifo.empty()) {
-    auto &front = fifo.front();
-    if (front.last_used_seq_id > coherent_id)
-      break;
-    auto expired = (coherent_id - front.last_used_seq_id) > kStagingBlockLifetime ||
-                   front.inc_time_to_live > kStagingBlockLifetime || coherent_id == -1ull;
-    auto adhoc = front.total_size != BlockSize;
-    if (expired || adhoc) {
-      // can be deallocated
-      fifo.pop();
+  if (coherent_id == -1ull) {
+    fifo.clear();
+    return;
+  }
+  // Keep at most 1 warm standard-sized block across idle periods; sweep all other
+  // expired or oversized blocks in a single pass instead of rotating FIFO entries.
+  bool kept_warm_block = false;
+  for (size_t i = fifo.size(); i > 0; i--) {
+    size_t idx = i - 1;
+    auto &entry = fifo[idx];
+    if (entry.last_used_seq_id > coherent_id)
+      continue;
+    if (entry.total_size != BlockSize) {
+      fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
       continue;
     }
-    front.inc_time_to_live++;
-    break;
+    bool expired = (coherent_id - entry.last_used_seq_id) > kStagingBlockLifetime ||
+                   entry.inc_time_to_live > kStagingBlockLifetime;
+    if (expired) {
+      if (!kept_warm_block) {
+        kept_warm_block = true;
+        entry.inc_time_to_live++;
+      } else {
+        fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
+      }
+      continue;
+    }
+    kept_warm_block = true;
+    entry.inc_time_to_live++;
   }
 };
 
@@ -383,28 +426,33 @@ RingBumpState<Allocator, BlockSize, mutex>::Allocation *
 RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
     uint64_t seq_id, uint64_t coherent_id, size_t block_size
 ) {
-  while (!fifo.empty()) {
-    auto &front = fifo.front();
-    if (front.last_used_seq_id <= coherent_id) {
-      if (front.total_size != BlockSize) {
-        fifo.pop();
-        continue;
-      } else if (front.total_size >= block_size) {
-        front.last_used_seq_id = seq_id;
-        front.allocated_size = 0;
-        front.inc_time_to_live = 0;
-        fifo.push(std::move(front));
-        fifo.pop();
-        return &fifo.back();
+  // Drop any coherent oversized ad-hoc blocks immediately.
+  for (size_t i = fifo.size(); i > 0; i--) {
+    size_t idx = i - 1;
+    if (fifo[idx].total_size != BlockSize && fifo[idx].last_used_seq_id <= coherent_id)
+      fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
+  }
+  // MRU reuse: pick the most recently retired coherent block from the back so hot
+  // frames keep reusing one warm block while older load-spike blocks stay cold at the front.
+  for (size_t i = fifo.size(); i > 0; i--) {
+    size_t idx = i - 1;
+    auto &entry = fifo[idx];
+    if (entry.last_used_seq_id <= coherent_id && entry.total_size == BlockSize && entry.total_size >= block_size) {
+      entry.last_used_seq_id = seq_id;
+      entry.allocated_size = 0;
+      entry.inc_time_to_live = 0;
+      if (idx != fifo.size() - 1) {
+        Allocation reused = std::move(entry);
+        fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
+        fifo.push_back(std::move(reused));
       }
-      WARN("forced to allocate new block of size ", block_size);
+      return &fifo.back();
     }
-    break;
   }
   auto block = allocator_.allocate(block_size);
   if (!block.is_valid())
     return nullptr;
-  fifo.push({
+  fifo.push_back({
       .allocated_size = 0,
       .total_size = block_size,
       .last_used_seq_id = seq_id,

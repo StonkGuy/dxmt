@@ -155,6 +155,8 @@ private:
   WMT::Reference<WMT::SharedEvent> upload_queue_event_;
   WMT::Reference<WMT::Buffer> zero_buffer_;
   size_t zero_buffer_size_ = 0;
+  uint64_t zero_buffer_last_used_seq_id_ = 0;
+  uint64_t idle_flush_ticks_ = 0;
   dxmt::mutex mutex_;
 
   void *cpu_command_heap;

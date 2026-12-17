@@ -455,15 +455,21 @@ std::uint64_t
 ResourceInitializer::flushInternal() {
   auto pool = WMT::MakeAutoreleasePool();
 
+  idle_flush_ticks_ = 0;
   auto seq_id = current_seq_id_++;
   auto cmdbuf = upload_queue_.commandBuffer();
   encode(cmdbuf);
   cmdbuf.encodeSignalEvent(upload_queue_event_, seq_id);
   cmdbuf.commit();
   reset();
-  if (zero_buffer_size_ == 0)
-    zero_buffer_ = nullptr;
   cached_coherent_seq_id = upload_queue_event_.signaledValue();
+  constexpr uint64_t kZeroBufferIdleSeqs = 60;
+  if (zero_buffer_size_ == 0 ||
+      (zero_buffer_ && cached_coherent_seq_id >= zero_buffer_last_used_seq_id_ &&
+       (cached_coherent_seq_id - zero_buffer_last_used_seq_id_) > kZeroBufferIdleSeqs)) {
+    zero_buffer_ = nullptr;
+    zero_buffer_size_ = 0;
+  }
   gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
   return seq_id;
 }
@@ -473,12 +479,24 @@ ResourceInitializer::flushToWait() {
   std::lock_guard<dxmt::mutex> lock(mutex_);
 
   if (idle()) {
+    constexpr uint64_t kIdleTrimTicks = 60;
     gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
-    if (cached_coherent_seq_id == current_seq_id_ - 1)
+    if (cached_coherent_seq_id != current_seq_id_ - 1) {
+      cached_coherent_seq_id = upload_queue_event_.signaledValue();
+      gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+    }
+    if (cached_coherent_seq_id == current_seq_id_ - 1) {
+      if (++idle_flush_ticks_ > kIdleTrimTicks) {
+        if (zero_buffer_) {
+          zero_buffer_ = nullptr;
+          zero_buffer_size_ = 0;
+        }
+        gpu_command_heap_allocator.free_blocks(~0ull);
+        idle_flush_ticks_ = 0;
+      }
       return 0;
-    cached_coherent_seq_id = upload_queue_event_.signaledValue();
-    if (cached_coherent_seq_id == current_seq_id_ - 1)
-      return 0;
+    }
+    idle_flush_ticks_ = 0;
     return current_seq_id_ - 1;
   }
 
@@ -582,6 +600,8 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     fill->offset = 0;
     fill->value = 0;
   }
+  zero_buffer_last_used_seq_id_ = current_seq_id_;
+  idle_flush_ticks_ = 0;
   return zero_buffer_;
 }
 

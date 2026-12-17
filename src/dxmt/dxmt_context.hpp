@@ -617,18 +617,22 @@ public:
   makeResidentInSet(BufferAllocation *allocation) {
     if (!residency_set_ || allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
       return false;
-    if (likely(allocation->isResidentIn(residency_set_)))
+    if (likely(allocation->isResidentInCurrentEpoch(residency_set_)))
       return true;
-    return allocation->tryUseResidencySet(residency_set_, allocation->buffer(), allocation->backingLength());
+    if (allocation->refreshResidencyEpoch(residency_set_, seq_id_))
+      return true;
+    return allocation->tryUseResidencySet(residency_set_, allocation->buffer(), allocation->backingLength(), seq_id_);
   }
 
   bool
   makeResidentInSet(TextureAllocation *allocation) {
     if (!residency_set_ || allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap))
       return false;
-    if (likely(allocation->isResidentIn(residency_set_)))
+    if (likely(allocation->isResidentInCurrentEpoch(residency_set_)))
       return true;
-    return allocation->tryUseResidencySet(residency_set_, allocation->residencyObject(), allocation->estimatedBytes());
+    if (allocation->refreshResidencyEpoch(residency_set_, seq_id_))
+      return true;
+    return allocation->tryUseResidencySet(residency_set_, allocation->residencyObject(), allocation->estimatedBytes(), seq_id_);
   }
 
   template <PipelineStage stage, PipelineKind kind>

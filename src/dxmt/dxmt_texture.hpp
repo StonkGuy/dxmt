@@ -419,6 +419,7 @@ public:
 private:
   Rc<Texture> texture_;
   std::vector<Rc<TextureAllocation>> allocations_;
+  std::vector<uint64_t> last_used_frame_;
   uint64_t last_frame_ = 0;
   Flags<TextureAllocationFlag> allocation_flags_;
   unsigned capacity_;

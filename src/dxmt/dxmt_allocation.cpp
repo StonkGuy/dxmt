@@ -26,13 +26,16 @@ namespace dxmt {
 
 void
 Allocation::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
+  refcount_.fetch_add(1u, std::memory_order_relaxed);
 };
 
 void
 Allocation::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+    // residency is set up by the encoder thread
+    std::atomic_thread_fence(std::memory_order_acquire);
     this->free();
+  }
 };
 
 AllocationRefTracking::AllocationRefTracking() {

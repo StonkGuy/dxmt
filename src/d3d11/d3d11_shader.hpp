@@ -104,15 +104,16 @@ struct ShaderVariantPixel {
   bool dual_source_blending;
   bool disable_depth_output;
   uint32_t unorm_output_reg_mask;
-  uint32_t uint_output_reg_mask;
-  uint32_t sint_output_reg_mask;
+  /* MTLPixelFormat of each integer (Uint/Sint) render target, 0 for any other format: airconv then
+     declares that output with the attachment's component type (SM50_SHADER_PSO_PIXEL_SHADER_DATA::
+     pixel_formats). Non-integer targets stay 0 so they do not multiply the variants. */
+  uint32_t integer_rt_formats[8] = {};
   bool operator==(const this_type &rhs) const {
     return sample_mask == rhs.sample_mask &&
            dual_source_blending == rhs.dual_source_blending &&
            disable_depth_output == rhs.disable_depth_output &&
            unorm_output_reg_mask == rhs.unorm_output_reg_mask &&
-           uint_output_reg_mask == rhs.uint_output_reg_mask &&
-           sint_output_reg_mask == rhs.sint_output_reg_mask;
+           !memcmp(integer_rt_formats, rhs.integer_rt_formats, sizeof(integer_rt_formats));
   }
 };
 
@@ -206,22 +207,64 @@ public:
   virtual bool GetShader(MTL_COMPILED_SHADER *pShaderData) = 0;
 };
 
+class Shader;
+
+class ScopedSM50Handle {
+public:
+  ScopedSM50Handle() = default;
+  ScopedSM50Handle(Shader *owner, sm50_shader_t handle) : owner_(owner), handle_(handle) {}
+  ScopedSM50Handle(const ScopedSM50Handle &) = delete;
+  ScopedSM50Handle &operator=(const ScopedSM50Handle &) = delete;
+  ScopedSM50Handle(ScopedSM50Handle &&other) noexcept : owner_(other.owner_), handle_(other.handle_) {
+    other.owner_ = nullptr;
+    other.handle_ = nullptr;
+  }
+  ScopedSM50Handle &operator=(ScopedSM50Handle &&other) noexcept {
+    if (this != &other) {
+      reset();
+      owner_ = other.owner_;
+      handle_ = other.handle_;
+      other.owner_ = nullptr;
+      other.handle_ = nullptr;
+    }
+    return *this;
+  }
+  ~ScopedSM50Handle() { reset(); }
+
+  void reset();
+  explicit operator bool() const noexcept { return handle_ != nullptr; }
+  sm50_shader_t get() const noexcept { return handle_; }
+
+private:
+  Shader *owner_ = nullptr;
+  sm50_shader_t handle_ = nullptr;
+};
+
 class Shader {
 public:
   virtual ~Shader() {};
   /* FIXME: exposed implementation detail */
-  virtual sm50_shader_t handle() = 0;
+  virtual ScopedSM50Handle acquire_sm50() = 0;
+  virtual void release_sm50() = 0;
   /* FIXME: exposed implementation detail */
   virtual MTL_SHADER_REFLECTION &reflection() = 0;
   virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() = 0;
   virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() = 0;
-  virtual CompiledShader *get_shader(ShaderVariant variant) = 0;
+  virtual CompiledShader *get_shader(ShaderVariant variant, bool low_priority = false) = 0;
   virtual const Sha1Digest& sha1() = 0;
   virtual void dump() = 0;
 
   virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &key) = 0;
   virtual void update_cached_variant(Sha1Digest &key, WMT::DispatchData data) = 0;
 };
+
+inline void ScopedSM50Handle::reset() {
+  if (owner_) {
+    owner_->release_sm50();
+    owner_ = nullptr;
+    handle_ = nullptr;
+  }
+}
 
 template <typename Variant>
 std::unique_ptr<CompiledShader>

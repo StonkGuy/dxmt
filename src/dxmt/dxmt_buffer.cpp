@@ -17,37 +17,86 @@
  */
 
 #include "dxmt_buffer.hpp"
+#include "dxmt_buffer_pool.hpp"
 #include "dxmt_format.hpp"
 #include "thread.hpp"
 #include "util_likely.hpp"
 #include "util_math.hpp"
 #include "wsi_platform.hpp"
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 namespace dxmt {
 
+namespace {
+
+bool
+BufferPoolEnabled() {
+  const char *env = std::getenv("DXMT_BUFFER_POOL");
+  return !env || std::strcmp(env, "0") != 0;
+}
+
+} // namespace
+
+/* Immortal singleton: BufferAllocation::free() and TextureAllocation::free() can run during process teardown
+ * after winemetal has shut down, so never destroy pooled Metal buffers at exit. */
+BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex> &
+GlobalBufferPool() {
+  static auto *pool = new BufferPool<WMT::Reference<WMT::Buffer>, dxmt::mutex>(BufferPoolEnabled());
+  return *pool;
+}
+
 std::atomic_uint64_t global_buffer_seq = {0};
 
 BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
+    device_(device),
     info_(info),
     flags_(flags) {
   // (sub)allocate a minimum of 256B buffer so that texture can be created
   info_.length = std::max(info_.length, 256ull);
   suballocation_size_ = info_.length;
-  if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= DXMT_PAGE_SIZE) {
+  constexpr uint64_t kMaxSuballocBufferBytes = 256 * 1024;
+  constexpr uint64_t kMaxSuballocSlabBytes = 256 * 1024;
+  if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage) && suballocation_size_ <= kMaxSuballocBufferBytes) {
     suballocation_size_ = align(info_.length, 16);
-    suballocation_count_ = DXMT_PAGE_SIZE / suballocation_size_;
-    info_.length = DXMT_PAGE_SIZE;
+    const uint64_t min_slab =
+        flags_.test(BufferAllocationFlag::SuballocLargeSlab) ? (64ull * 1024) : (16ull * 1024);
+    const uint64_t multiplier = (suballocation_size_ <= 16ull * 1024) ? 4u : 2u;
+    uint64_t slab_bytes = std::max<uint64_t>(min_slab, align(suballocation_size_ * multiplier, DXMT_PAGE_SIZE));
+    slab_bytes = std::max<uint64_t>(
+        std::min<uint64_t>(slab_bytes, kMaxSuballocSlabBytes),
+        align(suballocation_size_, DXMT_PAGE_SIZE)
+    );
+    suballocation_count_ = slab_bytes / suballocation_size_;
+    info_.length = slab_bytes;
   }
   fenceTrackers.resize(suballocation_count_);
+  if (flags_.test(BufferAllocationFlag::TransientUpload))
+    setResidencyHint(ResidencyHint::TransientUpload);
   if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
     info_.memory.set(placed_buffer);
   }
-  obj_ = device.newBuffer(info_);
-  gpuAddress_ = info_.gpu_address;
-  mappedMemory_ = info_.memory.get_accessible_or_null();
+  backing_length_ = info_.length;
+  Rc<ResidencySetTracker> residency_set;
+  WMT::Allocation residency_object;
+  uint64_t residency_bytes = 0;
+  if (flags_.test(BufferAllocationFlag::CpuPlaced) ||
+      !GlobalBufferPool().acquire(
+          device_.handle, info_.length, info_.options, obj_, gpuAddress_, mappedMemory_, residency_set,
+          residency_object, &residency_bytes, !flags_.test(BufferAllocationFlag::NoZeroInit), &backing_length_
+      )) {
+    obj_ = device.newBuffer(info_);
+    gpuAddress_ = info_.gpu_address;
+    mappedMemory_ = info_.memory.get_accessible_or_null();
+  } else if (residency_set.ptr()) {
+    if (residencyHint() == ResidencyHint::TransientUpload)
+      residency_set->remove(residency_object, residency_bytes);
+    else
+      initResidency(std::move(residency_set), residency_object, residency_bytes);
+  }
 };
 
 BufferAllocation::BufferAllocation(
@@ -55,6 +104,7 @@ BufferAllocation::BufferAllocation(
     uint64_t heap_offset
 ) :
     info_(info),
+    backing_length_(info.length),
     flags_(flags) {
   info_.length = info_.length;
   suballocation_size_ = info_.length;
@@ -76,6 +126,7 @@ BufferAllocation::BufferAllocation(
 ) :
     obj_(std::move(buffer)),
     info_(info),
+    backing_length_(info.length),
     flags_(flags),
     mappedMemory_(mapped_memory),
     gpuAddress_(info.gpu_address),
@@ -87,7 +138,20 @@ BufferAllocation::BufferAllocation(
 
 void
 BufferAllocation::free() {
+  if (obj_ && device_ && !placed_buffer && !flags_.test(BufferAllocationFlag::AllocatedOnHeap) &&
+      !flags_.test(BufferAllocationFlag::ExternalShm)) {
+    cached_view_.clear();
+    auto [residency_set, residency_object, residency_bytes] = takeResidency();
+    GlobalBufferPool().release(
+        device_.handle, backing_length_, info_.options, std::move(obj_), gpuAddress_, mappedMemory_,
+        std::move(residency_set), residency_object, residency_bytes
+    );
+  } else {
+    releaseResidency();
+  }
   if (placed_buffer) {
+    cached_view_.clear();
+    obj_ = nullptr;
     wsi::aligned_free(placed_buffer);
     placed_buffer = nullptr;
   }
@@ -241,13 +305,15 @@ Buffer::rename(Rc<BufferAllocation> &&newAllocation) {
 
 void
 Buffer::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
+  refcount_.fetch_add(1u, std::memory_order_relaxed);
 };
 
 void
 Buffer::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+    std::atomic_thread_fence(std::memory_order_acquire);
     delete this;
+  }
 };
 
 } // namespace dxmt

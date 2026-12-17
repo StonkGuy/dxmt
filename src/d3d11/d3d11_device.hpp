@@ -39,9 +39,9 @@ public:
 
   virtual D3DKMT_HANDLE STDMETHODCALLTYPE GetLocalD3DKMT() = 0;
 
-  virtual HRESULT CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
-                                         MTLCompiledGraphicsPipeline *
-                                             *ppPipeline) = 0;
+  virtual HRESULT CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                                         MTLCompiledGraphicsPipeline **ppPipeline,
+                                         bool low_priority = false) = 0;
 
   virtual HRESULT CreateComputePipeline(MTL_COMPUTE_PIPELINE_DESC * pDesc,
                                         MTLCompiledComputePipeline *
@@ -54,10 +54,6 @@ public:
   virtual HRESULT CreateTessellationMeshPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
                                              MTLCompiledTessellationMeshPipeline *
                                                  *ppPipeline) = 0;
-
-  virtual void GetBinaryArchiveLookup(const obj_handle_t *&archives, uint8_t &count) = 0;
-  virtual obj_handle_t GetBinaryArchiveForSerialization() = 0;
-  virtual void NotifyPipelineCompiled(bool cache_hit) = 0;
 
   virtual bool IsTraced() = 0;
 

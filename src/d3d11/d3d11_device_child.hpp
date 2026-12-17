@@ -22,11 +22,12 @@ public:
 
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT DataSize,
                                            const void *pData) final {
+#ifdef DXMT_DEBUG
     if (guid == WKPDID_D3DDebugObjectName) {
-      auto pool = WMT::MakeAutoreleasePool();
-      std::string str((char *)pData, DataSize);
+      std::string str(pData ? static_cast<const char *>(pData) : "", pData ? DataSize : 0);
       OnSetDebugObjectName(str.c_str());
     }
+#endif
     return m_privateData.setData(guid, DataSize, pData);
   }
 

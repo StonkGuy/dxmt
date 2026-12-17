@@ -19,6 +19,7 @@
 #include "llvm/Transforms/IPO/DeadArgumentElimination.h"
 #include "llvm/Transforms/IPO/GlobalOpt.h"
 #include "llvm/Transforms/IPO/SCCP.h"
+#include "llvm/Transforms/Scalar/SCCP.h"
 #include "llvm/Transforms/IPO/Annotation2Metadata.h"
 #include "llvm/Transforms/IPO/ForceFunctionAttrs.h"
 #include "llvm/Transforms/IPO/InferFunctionAttrs.h"
@@ -65,7 +66,7 @@ void initializeModule(llvm::Module &M) {
 static std::atomic_flag llvm_overwrite = false;
 
 void
-runOptimizationPasses(llvm::Module &M) {
+runOptimizationPasses(llvm::Module &M, bool has_linked_bitcode) {
 
   if (!llvm_overwrite.test_and_set()) {
     auto Map = cl::getRegisteredOptions();
@@ -126,14 +127,29 @@ runOptimizationPasses(llvm::Module &M) {
     EarlyFPM.addPass(SimplifyCFGPass());
     EarlyFPM.addPass(SROAPass());
     EarlyFPM.addPass(EarlyCSEPass());
-    MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), true /* ? */));
+    MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), false));
   }
 
-  MPM.addPass(AlwaysInlinerPass());
-  MPM.addPass(IPSCCPPass());
-  MPM.addPass(GlobalOptPass());
-  MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass()));
-  MPM.addPass(DeadArgumentEliminationPass());
+  bool has_multiple_functions = false;
+  size_t defined_functions = 0;
+  for (const auto &F : M) {
+    if (!F.isDeclaration() && ++defined_functions > 1) {
+      has_multiple_functions = true;
+      break;
+    }
+  }
+
+  if (has_linked_bitcode || has_multiple_functions) {
+    MPM.addPass(AlwaysInlinerPass());
+    MPM.addPass(IPSCCPPass());
+    MPM.addPass(GlobalOptPass());
+    MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass(), false));
+    MPM.addPass(DeadArgumentEliminationPass());
+  } else {
+    if (!M.global_empty())
+      MPM.addPass(GlobalOptPass());
+    MPM.addPass(createModuleToFunctionPassAdaptor(SCCPPass(), false));
+  }
 
   {
     // Create a small function pass pipeline to cleanup after all the global
@@ -146,7 +162,7 @@ runOptimizationPasses(llvm::Module &M) {
     GlobalCleanupPM.addPass(air::Lower16BitTexReadPass());
     GlobalCleanupPM.addPass(air::SimdgroupImplicitMemBarrierPass());
 
-    MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
+    MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), false));
   }
 
   // MPM.addPass(VerifierPass());

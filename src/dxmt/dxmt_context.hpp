@@ -35,6 +35,7 @@
 #include "rc/util_rc_ptr.hpp"
 #include "airconv_public.h"
 #include <cassert>
+#include <type_traits>
 
 #define DXMT_IMPLEMENT_ME __builtin_unreachable();
 #define DXMT_UNREACHABLE __builtin_unreachable();
@@ -119,6 +120,7 @@ enum class EncoderType {
   TemporalUpscale,
   WaitForEvent,
   SampleTimestamp,
+  Discard,
 };
 
 struct EncoderData {
@@ -196,6 +198,7 @@ struct RenderEncoderData : EncoderData {
   wmtcmd_render_nop cmd_head;
   wmtcmd_base *cmd_tail;
   WMT::Buffer allocated_argbuf;
+  WMT::Buffer tail_argbuf;
   uint64_t allocated_argbuf_offset;
   uint64_t encoder_id_vertex;
   FenceSet fence_wait_vertex;
@@ -208,8 +211,7 @@ struct RenderEncoderData : EncoderData {
   bool use_tessellation = 0;
   bool use_geometry = 0;
   bool use_emulated_so = 0;
-  bool depth_written = false;
-  bool stencil_written = false;
+  bool clobbers_argbuf_bindings = false;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   /* Set when a pipeline finalize yielded no PipelineState (Metal
@@ -217,9 +219,18 @@ struct RenderEncoderData : EncoderData {
    * later finalize binds a valid pipeline and clears this.  Internal
    * SetPSO emissions (e.g. the intrapass tile barrier) must NOT clear
    * it: they bind their own PSO and recover last_pso, which is nil or
-   * stale while the app pipeline is invalid.  Encoding a draw with no
-   * pipeline bound segfaults inside the Metal driver. */
+   * stale while the app pipeline is invalid. */
   bool pipeline_invalid = 0;
+  bool depth_written = false;
+  bool stencil_written = false;
+  uint8_t color_store_read_mask = 0;
+  uint8_t dead_color_store_mask = 0;
+  bool depth_store_read = false;
+  bool stencil_store_read = false;
+  bool dead_depth_store = false;
+  bool dead_stencil_store = false;
+  uint64_t dead_color_requires_resolve_id[8] = {};
+  uint64_t folded_resolve_id[8] = {};
 };
 
 struct ComputeEncoderData : EncoderData {
@@ -255,12 +266,30 @@ struct ResolveEncoderData : EncoderData {
   TextureViewRef src;
   TextureViewRef dst;
   WMTStoreAction store_action = WMTStoreActionStoreAndMultisampleResolve;
+  bool resolve_store_read = false;
+  bool dead_resolve_store = false;
+};
+
+struct DiscardTarget {
+  TextureAllocation *allocation = nullptr;
+  TextureViewKey key{};
+
+  const DiscardTarget *operator->() const noexcept { return this; }
+  explicit operator bool() const noexcept { return allocation != nullptr; }
+};
+
+struct DiscardEncoderData : EncoderData {
+  DiscardTarget attachment;
+  unsigned discard_planes;
+  bool full_resource;
 };
 
 class Presenter;
 
 struct PresentData : EncoderData {
   WMT::Reference<WMT::Texture> backbuffer;
+  uint32_t backbuffer_width;
+  uint32_t backbuffer_height;
   Rc<Presenter> presenter;
   double after;
   DXMTPresentMetadata metadata;
@@ -383,10 +412,10 @@ public:
   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
     auto allocation = texture->current();
     retainAllocation(allocation);
-    allocation->last_access_chunk_seq = seq_id_;
-    if ((flags & ResourceAccess::Read) && unlikely(!allocation->pendingStores.empty())) {
-      invalidatePendingStores(allocation, level, level + 1, slice, slice + 1);
-    }
+    if (unlikely(!pending_discards_.empty()) && (flags & ResourceAccess::Write))
+      cancelPendingDiscard(allocation, slice, slice + 1, level, level + 1);
+    if (unlikely(!allocation->pendingStores.empty()) && (flags & (ResourceAccess::Read | ResourceAccess::Write)))
+      invalidatePendingStoreOnAccess(allocation, slice, slice + 1, level, level + 1, 3);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -404,12 +433,15 @@ public:
     assert(viewId);
     auto allocation = texture->current();
     retainAllocation(allocation);
-    allocation->last_access_chunk_seq = seq_id_;
-    if ((flags & ResourceAccess::Read) && unlikely(!allocation->pendingStores.empty())) {
-      TextureViewKey k = viewId;
-      invalidatePendingStores(allocation, k.mip_start, k.mip_end, k.array_start, k.array_end);
-    }
     auto &view = texture->view(viewId, allocation);
+    if (unlikely(!pending_discards_.empty()) && (flags & ResourceAccess::Write)) {
+      TextureViewKey v = viewId;
+      cancelPendingDiscard(allocation, v.array_start, v.array_end, v.mip_start, v.mip_end);
+    }
+    if (unlikely(!allocation->pendingStores.empty()) && (flags & (ResourceAccess::Read | ResourceAccess::Write))) {
+      TextureViewKey v = viewId;
+      invalidatePendingStoreOnAccess(allocation, v.array_start, v.array_end, v.mip_start, v.mip_end, 3);
+    }
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -424,6 +456,17 @@ public:
       }
     }
     return view;
+  }
+
+  bool
+  hasLiveReadInChunk(TextureAllocation *allocation) const noexcept {
+    if (!allocation)
+      return false;
+    for (const auto &tracker : allocation->fenceTrackers) {
+      if (tracker.hasSharedSince(chunk_start_encoder_id_))
+        return true;
+    }
+    return false;
   }
 
   CounterAllocation *getCounterAllocation(Rc<Counter> const &counter);
@@ -508,6 +551,10 @@ public:
     entry.offset = offset;
   }
 
+  void setStreamOutputVerticesPerInstance(uint32_t vertices_per_instance) {
+    so_vertices_per_instance_ = vertices_per_instance;
+  }
+
   void
   bindVertexBuffer(unsigned slot, unsigned offset, unsigned stride, Rc<Buffer> &&buffer) {
     auto &entry = vbuf_[slot];
@@ -535,7 +582,7 @@ public:
     return {ibuf_alloc->buffer(), offset};
   };
 
-  void clearState() {
+  void clearState(bool release_queries = false) {
     vbuf_ = {{}};
     ibuf_ = {};
     cbuf_ = {{}};
@@ -543,6 +590,14 @@ public:
     resview_ = {{}};
     om_uav_ = {{}};
     cs_uav_ = {{}};
+    so_ = {{}};
+    so_vertices_per_instance_ = 0;
+    if (release_queries) {
+      pending_queries_.clear();
+      active_visibility_query_count_ = 0;
+      deferred_visibility_query_stack_.clear();
+      pending_discards_.clear();
+    }
   }
 
   template <PipelineKind kind> void encodeVertexBuffers(uint32_t ia_slot_mask, uint64_t argument_buffer_offset);
@@ -556,9 +611,43 @@ public:
       const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments,
       uint64_t argument_buffer_offset
   );
+  /**
+   * Records UAV access tracking for intrapass barriers without re-encoding shader argument buffers.
+   */
+  template <PipelineStage stage>
+  void trackShaderUAVs(
+      const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments
+  );
   template <PipelineKind kind> void encodeStreamOutputBuffers(uint64_t offset);
 
   void retainAllocation(Allocation* allocation);
+
+  void setResidencySet(ResidencySetTracker *residency_set);
+
+  // returns false if the allocation still needs `useResource`
+  bool
+  makeResidentInSet(BufferAllocation *allocation) {
+    if (!residency_set_ ||
+        allocation->flags().any(BufferAllocationFlag::AllocatedOnHeap, BufferAllocationFlag::TransientUpload))
+      return false;
+    if (likely(allocation->isResidentInCurrentEpoch(residency_set_)))
+      return true;
+    if (allocation->refreshResidencyEpoch(residency_set_, seq_id_))
+      return true;
+    return allocation->tryUseResidencySet(residency_set_, allocation->buffer(), allocation->backingLength(), seq_id_);
+  }
+
+  bool
+  makeResidentInSet(TextureAllocation *allocation) {
+    if (!residency_set_ ||
+        allocation->flags().any(TextureAllocationFlag::AllocatedOnHeap, TextureAllocationFlag::TransientUpload))
+      return false;
+    if (likely(allocation->isResidentInCurrentEpoch(residency_set_)))
+      return true;
+    if (allocation->refreshResidencyEpoch(residency_set_, seq_id_))
+      return true;
+    return allocation->tryUseResidencySet(residency_set_, allocation->residencyObject(), allocation->estimatedBytes(), seq_id_);
+  }
 
   template <PipelineStage stage, PipelineKind kind>
   void
@@ -576,65 +665,65 @@ public:
       cmd.stages = GetStagesFromResidencyMask(requested);
     }
   }
-  void trackResidency(WMT::Allocation alloc, uint64_t bytes) {
-    if (residency_tracker_)
-      residency_tracker_->track(alloc, bytes);
-  }
-
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Counter *counter) {
     auto allocation = getCounterAllocation(counter)->buffer();
+    if (makeResidentInSet(allocation))
+      return;
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, true, true);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
       makeResident<stage, kind>(allocation->buffer(), requested);
-      trackResidency(allocation->buffer(), 4096);
     };
   }
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Buffer *buffer, bool read = true, bool write = false) {
     auto allocation = buffer->current();
+    if (makeResidentInSet(allocation))
+      return;
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
       makeResident<stage, kind>(allocation->buffer(), requested);
-      trackResidency(allocation->buffer(), buffer->length());
     };
   }
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Buffer *buffer, uint64_t viewId, bool read = true, bool write = false) {
     auto allocation = buffer->current();
+    if (makeResidentInSet(allocation))
+      return;
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
-      auto view = buffer->view(viewId, allocation);
-      makeResident<stage, kind>(view, requested);
-      trackResidency(allocation->buffer(), buffer->length());
+      makeResident<stage, kind>(buffer->view(viewId, allocation), requested);
     };
   }
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Texture *texture, uint64_t viewId, bool read = true, bool write = false) {
     auto allocation = texture->current();
+    if (makeResidentInSet(allocation))
+      return;
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     auto &view = texture->view(viewId, allocation);
     if (CheckResourceResidency(view.residency, encoder_id, requested)) {
       makeResident<stage, kind>(view.texture, requested);
-      if (residency_tracker_) {
-        uint64_t est_bytes = std::max<uint64_t>(
-            4096, uint64_t(texture->width()) * texture->height() * texture->depth() *
-                      std::max(1u, texture->arrayLength()) * std::max(1u, texture->sampleCount()) * 4
-        );
-        if (auto backing_buf = allocation->buffer())
-          residency_tracker_->track(backing_buf, est_bytes);
-        else
-          residency_tracker_->track(allocation->texture(), est_bytes);
-      }
     };
+  }
+
+  template <typename cmd_struct, typename EncoderT>
+  cmd_struct &
+  appendCommand(EncoderT *encoder) {
+    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
+    *storage = {};
+    encoder->cmd_tail->next.set(storage);
+    encoder->cmd_tail = (wmtcmd_base *)storage;
+    storage->next.set(nullptr);
+    return *storage;
   }
 
   template <typename cmd_struct>
@@ -761,10 +850,16 @@ public:
       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
   );
   void resolveTexture(Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view);
-  void discardTexture(TextureAllocation *allocation, TextureViewKey view, uint32_t aspect_mask);
-  void invalidatePendingStores(
-      TextureAllocation *allocation, uint32_t mip_start, uint32_t mip_end, uint32_t array_start, uint32_t array_end
-  );
+
+  /**
+   * Gives a texture created with deferred pixel-format-view usage (see `Texture::deferPixelFormatView()`) an
+   * allocation that has the usage: copies the current allocation into a new one (unless `skip_copy` is true because
+   * the caller is about to overwrite/discard the entire texture) and renames. Must be encoded outside any encoder and
+   * before the first use of the view that needs it. No-op once promoted.
+   */
+  void promotePixelFormatView(Rc<Texture> &&texture, bool skip_copy = false);
+  void discardTexture(Rc<Texture> &&texture, uint64_t viewId, unsigned planeMask, bool fullResource);
+  bool isTextureDiscarded(Rc<Texture> const &texture, uint64_t viewId, unsigned planeBit) const;
 
   RenderEncoderData *startRenderPass(
       uint8_t dsv_planar_flags, uint8_t dsv_readonly_flags, uint8_t render_target_count, uint64_t argument_buffer_size
@@ -817,13 +912,10 @@ public:
   template <typename T, bool ComputeCommandEncoder = false>
   T *
   getMappedArgumentBuffer(size_t offset) {
-    if constexpr (ComputeCommandEncoder)
-      return reinterpret_cast<T *>(
-          (char *)static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf_mapping + offset
-      );
-    return reinterpret_cast<T *>(
-        (char *)static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf_mapping + offset
-    );
+    void *base = ComputeCommandEncoder
+                     ? static_cast<ComputeEncoderData *>(encoder_current)->allocated_argbuf_mapping
+                     : static_cast<RenderEncoderData *>(encoder_current)->allocated_argbuf_mapping;
+    return base ? reinterpret_cast<T *>(static_cast<char *>(base) + offset) : nullptr;
   }
 
   template <bool ComputeCommandEncoder = false>
@@ -849,7 +941,6 @@ public:
   QueryReadbacks flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id);
 
   uint64_t currentSeqId() {return seq_id_;}
-  uint64_t currentCoherentSeqId();
 
   uint64_t currentFrameId() {return frame_id_;}
 
@@ -924,7 +1015,27 @@ public:
   TileBarrierContext tile_barrier_cmd;
 
 private:
-  DXMT_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
+  void emitDiscard(TextureAllocation *allocation, TextureViewKey view, unsigned planeMask, bool fullResource);
+  void flushPendingDiscards();
+  void cancelPendingDiscard(
+      TextureAllocation *allocation, unsigned slice_start, unsigned slice_end, unsigned mip_start, unsigned mip_end
+  );
+  TextureView &accessForResolveSrc(Rc<Texture> const &texture, TextureViewKey viewId, uint64_t resolve_id);
+  void recordPendingRenderStores(RenderEncoderData *render);
+  void recordPendingResolveStore(TextureAllocation *alloc, TextureViewKey src_view, ResolveEncoderData *resolve);
+  void invalidatePendingStoreOnAccess(
+      TextureAllocation *allocation, unsigned slice_start, unsigned slice_end, unsigned mip_start, unsigned mip_end,
+      unsigned plane_mask
+  );
+  void markPendingStoreResolved(TextureAllocation *allocation, TextureViewKey src_view, uint64_t resolve_id);
+  void downgradePendingStoreOnOverwrite(
+      TextureAllocation *allocation, TextureViewKey ov_view, unsigned plane_mask, uint32_t ov_width,
+      uint32_t ov_height, uint32_t ov_array_length, bool check_dimensions
+  );
+
+  DXMT_ENCODER_LIST_OP checkEncoderRelation(
+      EncoderData **encoders, unsigned encoder_count, unsigned former_idx, unsigned latter_idx
+  );
   bool hasDataDependency(EncoderData* from, EncoderData* to);
   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
   RenderEncoderColorAttachmentData *isClearColorSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
@@ -949,12 +1060,42 @@ private:
   std::array<UnorderedAccessViewBinding, kUAVBindings> cs_uav_;
 
   std::array<StreamOutputBinding, kStreamOutputSlots> so_;
+  uint32_t so_vertices_per_instance_ = 0;
+
+  struct DummySRVTexture {
+    WMT::Reference<WMT::Texture> texture;
+    uint64_t gpu_resource_id = 0;
+    bool resident = false;
+  };
+  struct PendingDummyClear {
+    WMT::Texture texture;
+    bool is_depth = false;
+    uint32_t slice_count = 1;
+  };
+  static constexpr size_t kDummySRVTexTypeCount = 11;
+  static constexpr size_t kDummySRVScalarCount = 4;
+  std::array<DummySRVTexture, kDummySRVTexTypeCount * kDummySRVScalarCount> dummy_srv_textures_{};
+  WMT::Reference<WMT::Buffer> dummy_tbuffer_;
+  bool dummy_tbuffer_resident_ = false;
+  std::vector<PendingDummyClear> pending_dummy_clears_;
+
+  DummySRVTexture &getDummySRVTexture(uint32_t arg_flags);
+  void flushPendingDummyClears(WMT::CommandBuffer cmdbuf);
 
   WMT::Reference<WMT::SamplerState> dummy_sampler_;
   WMTSamplerInfo dummy_sampler_info_;
   WMT::Reference<WMT::Buffer> dummy_cbuffer_;
   void *dummy_cbuffer_host_;
   WMTBufferInfo dummy_cbuffer_info_;
+  bool dummy_cbuffer_resident_ = false;
+
+  struct PendingDiscard {
+    TextureAllocation *allocation;
+    TextureViewKey view;
+    unsigned plane_mask;
+    bool full_resource;
+  };
+  std::vector<PendingDiscard> pending_discards_;
 
   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
   EncoderData *encoder_last = &encoder_head;
@@ -962,6 +1103,8 @@ private:
   unsigned encoder_count_ = 0;
   
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
+  EncoderId chunk_start_encoder_id_ = kParityLane;
+  uint64_t pending_store_generation_ = 1;
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;
   FenceLocalityCheck fence_locality_;
 
@@ -999,21 +1142,21 @@ private:
   TimestampQueryState timestamp_state_;
   std::vector<Rc<VisibilityResultQuery> *> deferred_visibility_query_stack_;
 
-  struct PendingStoreDowngrade {
-    RenderEncoderData *render;
-    ResolveEncoderData *resolve;
-    uint8_t kind;
-    uint8_t color_idx;
-  };
-  std::vector<PendingStoreDowngrade> pending_store_downgrades_;
-
   WMT::Reference<WMT::Event> barrier_event_;
   uint64_t barrier_index_ = 0;
 
   uint64_t intrapass_barrier_control_bits_ = 0;
 
-  ResidencySetTracker *residency_tracker_ = nullptr;
   CommandQueue& queue_;
+
+  ResidencySetTracker *residency_set_ = nullptr;
+
+  bool encode_labels_ = false;
+  WMT::Reference<WMT::String> label_clear_pass_;
+  WMT::Reference<WMT::String> label_resolve_pass_;
+  WMT::Reference<WMT::String> label_begin_scaler_;
+  WMT::Reference<WMT::String> label_end_scaler_;
+  WMT::Reference<WMT::String> label_sample_timestamp_;
 };
 
 template <>
@@ -1065,6 +1208,7 @@ ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
 template <PipelineStage stage>
 inline void
 ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
+  tracker.clearDiscarded();
   auto current_encoder = currentRenderEncoder();
   auto id = current_encoder->encoder_id_vertex;
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
@@ -1079,6 +1223,7 @@ ArgumentEncodingContext::track(GenericAccessTracker &tracker, int flags) {
 template <>
 inline void
 ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tracker, int flags) {
+  tracker.clearDiscarded();
   auto current_encoder = currentEncoder();
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)
@@ -1092,6 +1237,7 @@ ArgumentEncodingContext::track<PipelineStage::Compute>(GenericAccessTracker &tra
 template <>
 inline void
 ArgumentEncodingContext::track<PipelineStage::Pixel>(GenericAccessTracker &tracker, int flags) {
+  tracker.clearDiscarded();
   auto current_encoder = currentRenderEncoder();
   EncoderBarrierState &barrier_state = current_encoder->barrier_state;
   if (flags & ResourceAccess::Write)

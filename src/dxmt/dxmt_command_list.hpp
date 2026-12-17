@@ -1,6 +1,7 @@
 #pragma once
 #include <concepts>
 #include <functional>
+#include <type_traits>
 
 namespace dxmt {
 
@@ -13,18 +14,28 @@ namespace impl {
 template <typename context> class CommandBase {
 public:
   virtual void invoke(context &) = 0;
-  virtual ~CommandBase() noexcept {};
+  virtual ~CommandBase() noexcept = default;
   CommandBase<context> *next = nullptr;
 };
 
-template <typename context, typename F> class LambdaCommand final : public CommandBase<context> {
+template <typename context> class NonTrivialCommandBase : public CommandBase<context> {
+public:
+  ~NonTrivialCommandBase() noexcept override = default;
+  NonTrivialCommandBase<context> *next_dtor = nullptr;
+};
+
+template <typename context, typename F>
+using LambdaCommandBase =
+    std::conditional_t<std::is_trivially_destructible_v<F>, CommandBase<context>, NonTrivialCommandBase<context>>;
+
+template <typename context, typename F> class LambdaCommand final : public LambdaCommandBase<context, F> {
 public:
   void
   invoke(context &ctx) final {
     std::invoke(func, ctx);
   };
   ~LambdaCommand() noexcept final = default;
-  LambdaCommand(F &&ff) : CommandBase<context>(), func(std::forward<F>(ff)) {}
+  LambdaCommand(F &&ff) : LambdaCommandBase<context, F>(), func(std::forward<F>(ff)) {}
   LambdaCommand(const LambdaCommand &copy) = delete;
   LambdaCommand &operator=(const LambdaCommand &copy_assign) = delete;
 
@@ -49,6 +60,8 @@ template <typename Context> class CommandList {
 
   impl::EmptyCommand<Context> empty;
   impl::CommandBase<Context> *list_end;
+  impl::NonTrivialCommandBase<Context> *dtor_head_ = nullptr;
+  impl::NonTrivialCommandBase<Context> *dtor_tail_ = nullptr;
 
 public:
   CommandList() : list_end(&empty) {
@@ -60,31 +73,42 @@ public:
 
   void
   reset() {
-    impl::CommandBase<Context> *cur = empty.next;
+    impl::NonTrivialCommandBase<Context> *cur = dtor_head_;
     while (cur) {
-      auto next = cur->next;
-      cur->~CommandBase<Context>(); // call destructor
+      auto next = cur->next_dtor;
+      cur->~NonTrivialCommandBase<Context>(); // call destructor
       cur = next;
     }
+    dtor_head_ = nullptr;
+    dtor_tail_ = nullptr;
     empty.next = nullptr;
     list_end = &empty;
   }
 
   CommandList(const CommandList &copy) = delete;
-  CommandList(CommandList &&move) {
-    this->reset();
+  CommandList(CommandList &&move)
+      : list_end(move.empty.next ? move.list_end : &empty),
+        dtor_head_(move.dtor_head_),
+        dtor_tail_(move.dtor_tail_) {
     empty.next = move.empty.next;
-    list_end = move.list_end;
     move.empty.next = nullptr;
-    move.list_end = nullptr;
+    move.list_end = &move.empty;
+    move.dtor_head_ = nullptr;
+    move.dtor_tail_ = nullptr;
   }
 
   CommandList& operator=(CommandList&& move) {
+    if (this == &move)
+      return *this;
     this->reset();
     empty.next = move.empty.next;
-    list_end = move.list_end;
+    list_end = move.empty.next ? move.list_end : &empty;
+    dtor_head_ = move.dtor_head_;
+    dtor_tail_ = move.dtor_tail_;
     move.empty.next = nullptr;
-    move.list_end = nullptr;
+    move.list_end = &move.empty;
+    move.dtor_head_ = nullptr;
+    move.dtor_tail_ = nullptr;
     return *this;
   }
 
@@ -98,18 +122,43 @@ public:
   template <CommandWithContext<Context> Fn>
   unsigned
   emit(Fn &&cmd, void *buffer) {
+    if (!buffer)
+      return 0;
     using command_t = impl::LambdaCommand<Context, Fn>;
     auto cmd_h = new (buffer) command_t(std::forward<Fn>(cmd));
     list_end->next = cmd_h;
     list_end = cmd_h;
+    if constexpr (!std::is_trivially_destructible_v<Fn>) {
+      cmd_h->next_dtor = nullptr;
+      if (dtor_tail_) {
+        dtor_tail_->next_dtor = cmd_h;
+      } else {
+        dtor_head_ = cmd_h;
+      }
+      dtor_tail_ = cmd_h;
+    }
     return sizeof(command_t);
   }
 
   void append(CommandList &&list) {
-    list_end->next = list.empty.next;
-    list_end = list.list_end;
-    list.empty.next = nullptr;
-    list.list_end = nullptr;
+    if (this == &list)
+      return;
+    if (list.empty.next) {
+      list_end->next = list.empty.next;
+      list_end = list.list_end;
+      list.empty.next = nullptr;
+      list.list_end = &list.empty;
+    }
+    if (list.dtor_head_) {
+      if (dtor_tail_) {
+        dtor_tail_->next_dtor = list.dtor_head_;
+      } else {
+        dtor_head_ = list.dtor_head_;
+      }
+      dtor_tail_ = list.dtor_tail_;
+      list.dtor_head_ = nullptr;
+      list.dtor_tail_ = nullptr;
+    }
   }
 
   void

@@ -23,6 +23,7 @@
 #include "d3d11_pipeline.hpp"
 #include "d3d11_shader.hpp"
 #include "log/log.hpp"
+#include "dxmt_tasks.hpp"
 #include "thread.hpp"
 
 namespace dxmt {
@@ -32,26 +33,26 @@ static dxmt::mutex ts_global_mutex;
 class MTLCompiledTessellationPipelineImpl: public MTLCompiledTessellationMeshPipeline {
 public:
   MTLCompiledTessellationPipelineImpl(MTLD3D11Device *pDevice,
-                                  const MTL_GRAPHICS_PIPELINE_DESC *pDesc)
+                                  const MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                                  bool low_priority = false,
+                                  PipelineBinaryArchiveSink *archive_sink = nullptr)
       : num_rtvs(pDesc->NumColorAttachments),
         depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
+        archive_sink_(archive_sink),
         pBlendState(pDesc->BlendState),
         RasterizationEnabled(pDesc->RasterizationEnabled),
         SampleCount(pDesc->SampleCount) {
     if (pDesc->RasterizationEnabled && !pDesc->PixelShader)
       num_rtvs = 0;
     uint32_t unorm_output_reg_mask = 0;
-    uint32_t uint_output_reg_mask = 0;
-    uint32_t sint_output_reg_mask = 0;
+    ShaderVariantPixel ps_variant{};
     for (unsigned i = 0; i < num_rtvs; i++) {
       rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
+      if (IsIntegerFormat(pDesc->ColorAttachmentFormats[i]))
+        ps_variant.integer_rt_formats[i] = pDesc->ColorAttachmentFormats[i];
       unorm_output_reg_mask |= (uint32_t(IsUnorm8RenderTargetFormat(
                                     pDesc->ColorAttachmentFormats[i]))
                                 << i);
-      uint_output_reg_mask |=
-          (uint32_t(IsUintColorFormat(pDesc->ColorAttachmentFormats[i])) << i);
-      sint_output_reg_mask |=
-          (uint32_t(IsSintColorFormat(pDesc->ColorAttachmentFormats[i])) << i);
     }
 
     hull_reflection = pDesc->HullShader->reflection();
@@ -79,26 +80,31 @@ public:
         pDesc->HullShader->get_shader(ShaderVariantTessellationVertexHull{
             pDesc->InputLayout,
             pDesc->VertexShader, pDesc->IndexBufferFormat,
-            max_potential_factor});
+            max_potential_factor}, low_priority);
     DomainShader =
         pDesc->DomainShader->get_shader(ShaderVariantTessellationDomain{
             pDesc->HullShader, pDesc->GSPassthrough,
-            max_potential_factor, !pDesc->RasterizationEnabled});
+            max_potential_factor, !pDesc->RasterizationEnabled}, low_priority);
     if (pDesc->PixelShader) {
-      PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
-          pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
-          depth_stencil_format == WMTPixelFormatInvalid,
-          unorm_output_reg_mask, uint_output_reg_mask,
-          sint_output_reg_mask});
+      ps_variant.sample_mask = pDesc->SampleMask;
+      ps_variant.dual_source_blending = pDesc->BlendState->IsDualSourceBlending();
+      ps_variant.disable_depth_output = depth_stencil_format == WMTPixelFormatInvalid;
+      ps_variant.unorm_output_reg_mask = unorm_output_reg_mask;
+      PixelShader = pDesc->PixelShader->get_shader(ps_variant, low_priority);
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
-      ps_uint_output_registers = pDesc->PixelShader->reflection().PixelShader.UintOutputRegisterMask;
-      ps_sint_output_registers = pDesc->PixelShader->reflection().PixelShader.SintOutputRegisterMask;
     } else {
       PixelShader = nullptr;
       ps_valid_render_targets = 0;
-      ps_uint_output_registers = 0;
-      ps_sint_output_registers = 0;
     }
+  }
+
+  void CollectDependencies(std::vector<ThreadpoolWork *> &out) final {
+    if (VertexHullShader)
+      out.push_back(VertexHullShader);
+    if (DomainShader)
+      out.push_back(DomainShader);
+    if (PixelShader)
+      out.push_back(PixelShader);
   }
 
   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
@@ -181,56 +187,33 @@ public:
     // total threads is 32
     // FIXME: might be different on AMD GPU, if it's ever supported
     info.object_tgsize_is_multiple_of_sgwidth = true;
+    if (IsLowPriorityCompileThread())
+      info.compile_flags |= WMT_COMPILE_FLAG_LOW_PRIORITY;
 
-    const obj_handle_t *lookup_archives = nullptr;
-    uint8_t lookup_count = 0;
-    device_->GetBinaryArchiveLookup(lookup_archives, lookup_count);
-    info.binary_archives_for_lookup.set(lookup_archives);
-    info.num_binary_archives_for_lookup = lookup_count;
-    info.binary_archive_for_serialization = device_->GetBinaryArchiveForSerialization();
+    obj_handle_t lookup_archive = 0;
+    AttachBinaryArchives(info, archive_sink_, lookup_archive);
 
-    bool cache_hit = false;
     {
       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
       state_rasterization_ =
-          device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
+          device_->GetMTLDevice().newRenderPipelineState(info, err);
     }
     if (state_rasterization_ == nullptr) {
       ERR("Failed to create tessellation raster PSO: ",
           err.description().getUTF8String());
-      /* Same undefined-behavior escape hatch as the ordinary graphics
-       * PSO path: drop color writes a component-type mismatch can
-       * reach and retry; if the failure isn't attributable to a
-       * mismatch, fall back to dropping every integer-attachment
-       * write. */
-      bool retried = false;
-      if (DropIntegerColorWrites(info, num_rtvs, ps_uint_output_registers, ps_sint_output_registers, false)) {
-        retried = true;
-        cache_hit = false;
+      if (DropIntegerColorWrites(info, num_rtvs, 0, 0, true)) {
         std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
         state_rasterization_ =
-            device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
+            device_->GetMTLDevice().newRenderPipelineState(info, err);
         if (state_rasterization_ != nullptr)
-          WARN("Created tessellation raster PSO with mismatched integer "
-               "color attachment write(s) dropped");
+          WARN("Created tessellation raster PSO with writes to integer color attachment(s) dropped");
+        else
+          ERR("Tessellation PSO retry without integer color writes also failed: ", err.description().getUTF8String());
       }
-      if (state_rasterization_ == nullptr &&
-          DropIntegerColorWrites(info, num_rtvs, 0, 0, true)) {
-        retried = true;
-        cache_hit = false;
-        std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
-        state_rasterization_ =
-            device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
-        if (state_rasterization_ != nullptr)
-          WARN("Created tessellation raster PSO with writes to integer "
-               "color attachment(s) dropped");
-      }
-      if (state_rasterization_ == nullptr && retried)
-        ERR("Tessellation PSO retry without integer color writes also "
-            "failed: ", err.description().getUTF8String());
     }
-    if (state_rasterization_ != nullptr)
-      device_->NotifyPipelineCompiled(cache_hit);
+    if (state_rasterization_ != nullptr && archive_sink_) {
+      archive_sink_->notifyCompiled();
+    }
 
     return this;
   }
@@ -245,11 +228,10 @@ public:
 private:
   UINT num_rtvs;
   UINT ps_valid_render_targets;
-  UINT ps_uint_output_registers;
-  UINT ps_sint_output_registers;
   WMTPixelFormat rtv_formats[8];
   WMTPixelFormat depth_stencil_format;
   MTLD3D11Device *device_;
+  PipelineBinaryArchiveSink *archive_sink_;
   std::atomic_bool ready_;
   IMTLD3D11BlendState *pBlendState;
   WMT::Reference<WMT::RenderPipelineState> state_rasterization_;
@@ -265,8 +247,10 @@ private:
 
 std::unique_ptr<MTLCompiledTessellationMeshPipeline>
 CreateTessellationMeshPipeline(MTLD3D11Device *pDevice,
-                               MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
-  return std::make_unique<MTLCompiledTessellationPipelineImpl>(pDevice, pDesc);
+                               MTL_GRAPHICS_PIPELINE_DESC *pDesc,
+                               bool low_priority,
+                               PipelineBinaryArchiveSink *archive_sink) {
+  return std::make_unique<MTLCompiledTessellationPipelineImpl>(pDevice, pDesc, low_priority, archive_sink);
 }
 
 } // namespace dxmt

@@ -231,12 +231,17 @@ public:
   }
 
   bool
-  isLastAccess(EncoderId id) const {
+  isLastAccess(EncoderId id) const noexcept {
     return max_id_ == id;
   }
 
+  EncoderId
+  lastAccess() const noexcept {
+    return max_id_;
+  }
+
   void
-  clear() {
+  clear() noexcept {
     max_id_ = 0;
     bit64_ = 0;
     mask_ = 0;
@@ -311,6 +316,32 @@ public:
   void accessSharedFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state);
   void accessExclusiveFragment(EncoderId id, FenceSet &wait_fences, EncoderBarrierState &barrier_state, bool uav);
 
+  void
+  markDiscarded(uint32_t planes) {
+    discardedMask |= planes & 3u;
+  }
+
+  bool
+  isDiscarded(uint32_t planes) const {
+    uint32_t mask = planes & 3u;
+    return mask != 0 && (discardedMask & mask) == mask;
+  }
+
+  uint8_t
+  discardedPlanes() const noexcept {
+    return static_cast<uint8_t>(discardedMask);
+  }
+
+  void
+  clearDiscarded() {
+    discardedMask = 0;
+  }
+
+  bool
+  hasSharedSince(EncoderId min_id) const noexcept {
+    return shared_.lastAccess() >= min_id;
+  }
+
 private:
   /**
    * Previous shared access
@@ -323,6 +354,7 @@ private:
   uint64_t isShared               : 1 = 0;
   uint64_t isSharedPreRaster      : 1 = 0;
   uint64_t lastWriteFromPreRaster : 1 = 0;
+  uint64_t discardedMask          : 2 = 0;
 };
 
 static_assert(sizeof(GenericAccessTracker) == 32);

@@ -613,6 +613,11 @@ WINEMETAL_API uint64_t NSString_lengthOfBytesUsingEncoding(obj_handle_t str, enu
 
 WINEMETAL_API obj_handle_t NSObject_description(obj_handle_t nserror);
 
+#define WMT_COMPILE_FLAG_LOW_PRIORITY (1u << 0)
+#define WMT_IMMUTABLE_BUFFERS_LOW_PRIORITY (1u << 31)
+
+WINEMETAL_API void WMTSetLowPriorityCompile(bool low_priority);
+
 struct WMTComputePipelineInfo {
   obj_handle_t compute_function;
   struct WMTConstMemoryPointer binary_archives_for_lookup;
@@ -835,7 +840,8 @@ struct WMTRenderPipelineInfo {
   uint8_t num_binary_archives_for_lookup;
   bool fail_on_binary_archive_miss;
   bool support_indirect_command_buffers;
-  uint8_t padding[5];
+  uint8_t compile_flags;
+  uint8_t padding[4];
 };
 
 struct WMTMeshRenderPipelineInfo {
@@ -861,7 +867,8 @@ struct WMTMeshRenderPipelineInfo {
   uint8_t num_binary_archives_for_lookup;
   bool fail_on_binary_archive_miss;
   bool support_indirect_command_buffers;
-  uint8_t padding[5];
+  uint8_t compile_flags;
+  uint8_t padding[4];
 };
 
 WINEMETAL_API obj_handle_t
@@ -906,6 +913,7 @@ enum WMTBlitCommandType : uint16_t {
   WMTBlitCommandCopyFromTextureToBufferWithBlitOption,
   WMTBlitCommandResetCommandsInBuffer,
   WMTBlitCommandCopyTexture,
+  WMTBlitCommandEndEncoding,
 };
 
 enum WMTBlitOption : uint16_t {
@@ -926,6 +934,13 @@ struct wmtcmd_blit_nop {
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
 };
+
+STATIC_ASSERT(sizeof(wmtcmd_base) == 16);
+STATIC_ASSERT(sizeof(wmtcmd_blit_nop) == 16);
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct wmtcmd_base) == 16, "wmtcmd_base size mismatch");
+_Static_assert(sizeof(struct wmtcmd_blit_nop) == 16, "wmtcmd_blit_nop size mismatch");
+#endif
 
 struct wmtcmd_blit_copy_from_buffer_to_buffer {
   enum WMTBlitCommandType type;
@@ -1084,6 +1099,7 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandUpdateFence,
   WMTComputeCommandMemoryBarrier,
   WMTComputeCommandExecuteCommandsInBuffer,
+  WMTComputeCommandEndEncoding,
 };
 
 struct wmtcmd_compute_nop {
@@ -1091,6 +1107,11 @@ struct wmtcmd_compute_nop {
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
 };
+
+STATIC_ASSERT(sizeof(wmtcmd_compute_nop) == 16);
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct wmtcmd_compute_nop) == 16, "wmtcmd_compute_nop size mismatch");
+#endif
 
 struct wmtcmd_compute_dispatch {
   enum WMTComputeCommandType type;
@@ -1244,6 +1265,7 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetBlendFactor,
   WMTRenderCommandSetStencilRef,
   WMTRenderCommandSetDepthStencilState,
+  WMTRenderCommandEndEncoding,
 };
 
 struct wmtcmd_render_nop {
@@ -1251,6 +1273,11 @@ struct wmtcmd_render_nop {
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
 };
+
+STATIC_ASSERT(sizeof(wmtcmd_render_nop) == 16);
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct wmtcmd_render_nop) == 16, "wmtcmd_render_nop size mismatch");
+#endif
 
 enum WMTRenderStages : uint8_t {
   WMTRenderStageVertex = 1,

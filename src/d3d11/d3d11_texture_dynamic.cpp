@@ -129,7 +129,10 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
       return E_FAIL;
     }
     Flags<BufferAllocationFlag> buffer_flags;
-    buffer_flags.set(BufferAllocationFlag::CpuWriteCombined, BufferAllocationFlag::SuballocateFromOnePage);
+    buffer_flags.set(BufferAllocationFlag::SuballocateFromOnePage);
+    buffer_flags.set(BufferAllocationFlag::TransientUpload);
+    if (!CpuCachedDynamicResources())
+      buffer_flags.set(BufferAllocationFlag::CpuWriteCombined);
 #ifdef __i386__
     buffer_flags.set(BufferAllocationFlag::CpuPlaced);
 #endif

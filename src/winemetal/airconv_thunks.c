@@ -62,6 +62,8 @@ SM50DestroyBitcode(sm50_bitcode_t pBitcode) {
 
 AIRCONV_API size_t
 SM50GetErrorMessage(sm50_error_t pError, char *pBuffer, size_t BufferSize) {
+  if (!pError || !pBuffer || BufferSize == 0)
+    return 0;
   struct sm50_get_error_message_params params;
   params.error = pError;
   params.buffer = pBuffer;

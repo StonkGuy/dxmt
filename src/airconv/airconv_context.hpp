@@ -6,7 +6,7 @@ namespace dxmt {
 
 void initializeModule(llvm::Module &M);
 
-void runOptimizationPasses(llvm::Module &M);
+void runOptimizationPasses(llvm::Module &M, bool has_linked_bitcode = false);
 
 void linkMSAD(llvm::Module &M);
 

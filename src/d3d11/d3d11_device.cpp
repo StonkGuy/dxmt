@@ -272,11 +272,7 @@ public:
       WARN("Class linkage not supported");
 
     if (NumEntries > 0 && RasterizedStream == D3D11_SO_NO_RASTERIZED_STREAM &&
-        ((char *)pShaderBytecode)[0] == 'D' &&
-        ((char *)pShaderBytecode)[1] == 'X' &&
-        ((char *)pShaderBytecode)[2] == 'B' &&
-        ((char *)pShaderBytecode)[3] == 'C') {
-      // FIXME: ensure the input shader is a vertex shader
+        CanEmulateStreamOutput(pShaderBytecode, BytecodeLength)) {
       WARN("Emulate stream output");
 
       Com<IMTLD3D11StreamOutputLayout> so_layout;
@@ -978,6 +974,14 @@ public:
       *ppQuery = ref(new MTLD3D11DummyQuery<D3D11_QUERY_DATA_PIPELINE_STATISTICS>(this, pQueryDesc));
       return S_OK;
     }
+    case D3D11_QUERY_SO_STATISTICS: {
+      *ppQuery = ref(new MTLD3D11DummyQuery<D3D11_QUERY_DATA_SO_STATISTICS>(this, pQueryDesc));
+      return S_OK;
+    }
+    case D3D11_QUERY_SO_OVERFLOW_PREDICATE: {
+      *ppQuery = ref(new MTLD3D11DummyQuery<BOOL>(this, pQueryDesc));
+      return S_OK;
+    }
     default:
       ERR("CreateQuery1: query type not implemented: ", pQueryDesc->Query);
       return E_NOTIMPL;
@@ -1023,8 +1027,9 @@ public:
 
   HRESULT
   CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                         MTLCompiledGraphicsPipeline **ppPipeline) override {
-    pipeline_cache_->GetGraphicsPipeline(pDesc, ppPipeline);
+                         MTLCompiledGraphicsPipeline **ppPipeline,
+                         bool low_priority = false) override {
+    pipeline_cache_->GetGraphicsPipeline(pDesc, ppPipeline, low_priority);
     return S_OK;
   };
 
@@ -1048,18 +1053,6 @@ public:
     pipeline_cache_->GetTessellationPipeline(pDesc, ppPipeline);
     return S_OK;
   };
-
-  void GetBinaryArchiveLookup(const obj_handle_t *&archives, uint8_t &count) override {
-    pipeline_cache_->GetBinaryArchiveLookup(archives, count);
-  }
-
-  obj_handle_t GetBinaryArchiveForSerialization() override {
-    return pipeline_cache_->GetBinaryArchiveForSerialization();
-  }
-
-  void NotifyPipelineCompiled(bool cache_hit) override {
-    pipeline_cache_->NotifyPipelineCompiled(cache_hit);
-  }
 
   Device &GetDXMTDevice() override { return device_; };
 

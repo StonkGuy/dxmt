@@ -21,6 +21,7 @@
 #include "dxmt_deptrack.hpp"
 #include "dxmt_residency.hpp"
 #include "dxmt_allocation.hpp"
+#include "dxmt_format_view.hpp"
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_flags.hpp"
@@ -39,7 +40,21 @@ enum class TextureAllocationFlag : uint32_t {
   Shared = 5,
   ShaderReadonly = 6,
   AllocatedOnHeap = 7,
+  PixelFormatView = 8,
+  TransientUpload = 9,
+  NoZeroInit = 10,
 };
+
+uint64_t EstimateTextureBytes(const WMTTextureInfo &info);
+
+inline bool
+LinearTextureBufferPoolable(
+    Flags<TextureAllocationFlag> flags, bool placed_buffer, bool pool_enabled
+) {
+  return pool_enabled && !placed_buffer && !flags.test(TextureAllocationFlag::GpuManaged) &&
+         !flags.test(TextureAllocationFlag::AllocatedOnHeap) &&
+         !flags.test(TextureAllocationFlag::CpuInvisible);
+}
 
 struct TextureViewDescriptor {
   WMTPixelFormat format    : 24;
@@ -51,6 +66,8 @@ struct TextureViewDescriptor {
 };
 
 struct TextureViewKey {
+  static constexpr uint32_t kArrayTypeMask = 0b0101001010u;
+
   union {
     struct {
       uint64_t index        : 26;
@@ -69,16 +86,18 @@ struct TextureViewKey {
     impl_ = 0;
   }
   TextureViewKey(const TextureViewDescriptor &descriptor, unsigned index, unsigned total_mip_count) {
-    static constexpr uint32_t kArrayTypeMask = 0b0101001010;
-    static constexpr uint32_t kArrayCompatMask = 0b0101111111;
+    static constexpr uint32_t kArrayCompatMask = 0b0101111111u;
+    impl_ = 0;
     mip_start = descriptor.firstMiplevel;
     array_start = descriptor.firstArraySlice;
     mip_end = descriptor.firstMiplevel + descriptor.miplevelCount;
     array_end = descriptor.firstArraySlice + descriptor.arraySize;
     mip_count = total_mip_count;
     this->index = index;
-    this->is_array = bool((1u << uint32_t(descriptor.type)) & kArrayTypeMask);
-    this->array_compat = bool((1u << uint32_t(descriptor.type)) & kArrayCompatMask);
+    this->is_array =
+        (uint32_t(descriptor.type) < 32 && ((1u << uint32_t(descriptor.type)) & kArrayTypeMask)) ? 1u : 0u;
+    this->array_compat =
+        (uint32_t(descriptor.type) < 32 && ((1u << uint32_t(descriptor.type)) & kArrayCompatMask)) ? 1u : 0u;
   }
   TextureViewKey(uint64_t impl) {
     impl_ = impl;
@@ -90,18 +109,32 @@ struct TextureViewKey {
 
 class Texture;
 class TextureAllocation;
+struct RenderEncoderData;
+struct ResolveEncoderData;
 
-struct PendingStoreRef {
-  uint64_t chunk_seq = 0;
-  void *owner_encoder = nullptr;
-  void *resolve_encoder = nullptr;
-  uint16_t mip_start = 0;
-  uint16_t mip_end = 0;
-  uint16_t array_start = 0;
-  uint16_t array_end = 0;
-  uint8_t kind = 0;
-  uint8_t color_idx = 0;
-  uint8_t aspect_mask = 0;
+struct PendingStoreSlot {
+  uint64_t generation = 0;
+  uint64_t requires_resolve_id = 0;
+  RenderEncoderData *encoder = nullptr;
+  TextureViewKey att_key{};
+  uint16_t width = 0;
+  uint16_t height = 0;
+  uint16_t array_length = 0;
+  uint8_t att_index = 0;
+  uint8_t kind = 0; // 0 = color, 1 = depth, 2 = stencil
+};
+
+struct PendingResolveSlot {
+  uint64_t generation = 0;
+  ResolveEncoderData *encoder = nullptr;
+  TextureViewKey src_key{};
+  uint16_t width = 0;
+  uint16_t height = 0;
+};
+
+struct SubresourcePendingStores {
+  PendingStoreSlot planes[2];
+  PendingResolveSlot resolve{};
 };
 
 class TextureView {
@@ -168,18 +201,37 @@ public:
     return flags_;
   }
 
+  WMTTextureUsage
+  usage() const {
+    return usage_;
+  }
+
+  // a linear texture is created from a buffer, which is the actual allocation
+  WMT::Allocation
+  residencyObject() const {
+    if (buffer_ != nullptr)
+      return buffer_;
+    return obj_;
+  }
+
+  uint64_t
+  estimatedBytes() const noexcept {
+    return estimated_bytes_;
+  }
+
   Texture *descriptor;
   void *mappedMemory;
   uint64_t gpuResourceID;
   mach_port_t machPort;
-  uint64_t last_access_chunk_seq = 0;
-  small_vector<PendingStoreRef, 1> pendingStores;
   small_vector<GenericAccessTracker, 1> fenceTrackers;
+  small_vector<SubresourcePendingStores, 1> pendingStores;
 
 private:
   TextureAllocation(
-      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_texture, unsigned offset,
-      const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+      Texture *descriptor, WMT::Device device, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer,
+      unsigned offset, uint64_t buffer_gpu_address, uint64_t buffer_length, uint64_t buffer_options,
+      void *placed_buffer, bool external_buffer, const WMTTextureInfo &info, unsigned bytes_per_row,
+      Flags<TextureAllocationFlag> flags
   );
   TextureAllocation(
       Texture *descriptor, WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &textureDescriptor,
@@ -193,8 +245,16 @@ private:
 
   WMT::Reference<WMT::Texture> obj_;
   WMT::Reference<WMT::Buffer> buffer_;
+  WMT::Device device_;
+  uint64_t buffer_length_ = 0;
+  uint64_t buffer_options_ = 0;
+  uint64_t buffer_gpu_address_ = 0;
+  void *placed_buffer_ = nullptr;
+  bool external_buffer_ = false;
   uint32_t version_ = 0;
   Flags<TextureAllocationFlag> flags_;
+  uint64_t estimated_bytes_ = 0;
+  WMTTextureUsage usage_;
   small_vector<TextureViewRef, 4> cached_view_;
 };
 
@@ -331,6 +391,41 @@ public:
 
   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);
 
+  /**
+   * Deferred pixel-format-view usage. Apple GPUs do not losslessly compress textures created with
+   * WMTTextureUsagePixelFormatView, which costs a lot of bandwidth for multisampled render targets. A texture marked
+   * with `deferPixelFormatView()` is allocated without that usage; the first view that needs it marks the texture
+   * pending, and the context then emits `ArgumentEncodingContext::promotePixelFormatView()` (copy into a new
+   * allocation that has the usage, then rename) before the view can be used.
+   */
+  void
+  deferPixelFormatView() {
+    defer_pixel_format_view_ = true;
+  }
+
+  bool
+  defersPixelFormatView() const {
+    return defer_pixel_format_view_;
+  }
+
+  bool
+  pixelFormatViewPending() const {
+    return pixel_format_view_state_.load(std::memory_order_acquire) == kPixelFormatViewPending;
+  }
+
+  bool
+  pixelFormatViewPromoted() const {
+    return pixel_format_view_state_.load(std::memory_order_acquire) == kPixelFormatViewPromoted;
+  }
+
+  void
+  markPixelFormatViewPromoted() {
+    pixel_format_view_state_.store(kPixelFormatViewPromoted, std::memory_order_release);
+  }
+
+  /** marks the texture pending if a view in `format` needs pixel-format-view usage it does not have yet */
+  void requirePixelFormatView(WMTPixelFormat format);
+
   Texture(const WMTTextureInfo &info, WMT::Device device);
 
   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
@@ -346,6 +441,12 @@ private:
   uint32_t version_ = 0;
   std::atomic<uint32_t> refcount_ = {0u};
 
+  static constexpr uint8_t kPixelFormatViewNone = 0;
+  static constexpr uint8_t kPixelFormatViewPending = 1;
+  static constexpr uint8_t kPixelFormatViewPromoted = 2;
+  bool defer_pixel_format_view_ = false;
+  std::atomic<uint8_t> pixel_format_view_state_ = {kPixelFormatViewNone};
+
   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
   dxmt::shared_mutex mutex_;
   WMT::Device device_;
@@ -355,14 +456,14 @@ class RenamableTexturePool {
 public:
   void incRef();
   void decRef();
-  Rc<TextureAllocation> getNext(uint64_t frame_, uint64_t coherent_seq = 0);
+  Rc<TextureAllocation> getNext(uint64_t frame_);
 
   RenamableTexturePool(Texture *texture, size_t capacity,Flags<TextureAllocationFlag> allocation_flags);
 
 private:
   Rc<Texture> texture_;
   std::vector<Rc<TextureAllocation>> allocations_;
-  std::vector<uint64_t> last_used_seq_;
+  std::vector<uint64_t> last_used_frame_;
   uint64_t last_frame_ = 0;
   Flags<TextureAllocationFlag> allocation_flags_;
   unsigned capacity_;

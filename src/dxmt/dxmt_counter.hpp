@@ -100,6 +100,8 @@ public:
 
   void updateCounter(const Rc<Counter> &counter, uint32_t new_value);
 
+  void clear();
+
 private:
   Rc<CounterAllocation> allocate(uint32_t initial_value);
 

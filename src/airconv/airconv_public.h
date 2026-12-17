@@ -6,6 +6,11 @@
 #define __AIRCONV_H
 
 #define AIRCONV_VERSION 32
+/* Codegen revisions of this fork on top of upstream's AIRCONV_VERSION (bump with each fork change to airconv's
+   output). Only the shader cache version mixes it in, above upstream's range, so a cache written by this fork never
+   shares a version with an upstream build: upstream keeps numbering AIRCONV_VERSION on its own. */
+#define AIRCONV_FORK_REVISION 4
+#define AIRCONV_CACHE_VERSION (AIRCONV_VERSION | (AIRCONV_FORK_REVISION << 16))
 
 #ifdef __cplusplus
 #include <string>
@@ -46,6 +51,24 @@ enum MTL_SM50_SHADER_ARGUMENT_FLAG : uint32_t {
   MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY = 1 << 6,
   MTL_SM50_SHADER_ARGUMENT_READ_ACCESS = 1 << 10,
   MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS = 1 << 11,
+  MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_SHIFT = 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_TYPE_MASK = 0xFu << 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_1D = 1u << 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_1D_ARRAY = 2u << 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_2D = 3u << 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_2D_ARRAY = 4u << 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_2D_MS = 5u << 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_2D_MS_ARRAY = 6u << 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_3D = 7u << 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_CUBE = 8u << 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_CUBE_ARRAY = 9u << 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_BUFFER = 10u << 12,
+  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_SHIFT = 16,
+  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_MASK = 0x3u << 16,
+  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_FLOAT = 0u << 16,
+  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_UINT = 1u << 16,
+  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_SINT = 2u << 16,
+  MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_DEPTH = 3u << 16,
 };
 
 struct MTL_SM50_SHADER_ARGUMENT {
@@ -97,12 +120,6 @@ struct MTL_POST_TESSELLATOR_REFLECTION {
 struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t ValidRenderTargets;
   uint32_t HasCoverageOutput;
-  /* Output registers declared uint/sint in the DXBC signature.
-   * Float-declared outputs are redeclared to match an integer RTV
-   * (see uint/sint_output_reg_mask), so only these registers can
-   * still type-mismatch an integer attachment. */
-  uint32_t UintOutputRegisterMask;
-  uint32_t SintOutputRegisterMask;
 };
 
 struct MTL_SHADER_REFLECTION {
@@ -243,6 +260,7 @@ enum SM50_SHADER_METAL_VERSION {
 enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO = 1 << 0,
   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
+  SM50_SHADER_FLAG_LOW_PRIORITY = 1 << 30,
 };
 
 struct SM50_SHADER_COMMON_DATA {
@@ -259,11 +277,6 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   bool dual_source_blending;
   bool disable_depth_output;
   uint32_t unorm_output_reg_mask;
-  /* Float-typed output registers redeclared as uint/int because the
-   * bound RTV has an integer format (undefined in D3D11; real hardware
-   * bit-reinterprets, and Metal rejects the pipeline otherwise). */
-  uint32_t uint_output_reg_mask;
-  uint32_t sint_output_reg_mask;
   /** MTLPixelFormat */
   uint32_t pixel_formats[8];
 };
@@ -370,6 +383,8 @@ AIRCONV_API void SM50GetArgumentsInfo(
 };
 
 inline std::string SM50GetErrorMessageString(sm50_error_t pError) {
+  if (!pError)
+    return "<null>";
   std::string str;
   str.resize(256);
   auto size = SM50GetErrorMessage(pError, str.data(), str.size());

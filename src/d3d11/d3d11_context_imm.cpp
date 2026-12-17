@@ -48,9 +48,15 @@ ImmediateContextBase::AllocateCommandData(size_t n) {
 }
 
 template <>
-std::tuple<WMT::Buffer, uint64_t>
+std::tuple<void *, WMT::Buffer, uint64_t>
 ImmediateContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
   return ctx_state.cmd_queue.AllocateStagingBuffer(size, alignment);
+}
+
+template <>
+bool
+ImmediateContextBase::IsStagingBufferManaged() const noexcept {
+  return ctx_state.cmd_queue.IsStagingBufferManaged();
 }
 
 template <>
@@ -63,6 +69,38 @@ template <>
 void
 ImmediateContextBase::UseCopySource(Rc<StagingResource> &staging) {
   staging->useCopySource(ctx_state.cmd_queue.CurrentSeqId());
+}
+
+template <>
+void
+ImmediateContextBase::DiscardDynamicBuffer(Rc<DynamicBuffer> &dynamic, ID3D11Resource *pResource, UINT bind_flag) {
+  MarkResourceDirtyOnDiscard(
+      state_, GetResourceCommon(pResource),
+      (bind_flag & D3D11_BIND_VERTEX_BUFFER) != 0,
+      (bind_flag & D3D11_BIND_CONSTANT_BUFFER) != 0,
+      (bind_flag & D3D11_BIND_SHADER_RESOURCE) != 0,
+      optimize_state_updates_
+  );
+  if (auto next_sub = dynamic->nextSuballocation()) {
+    EmitST([allocation = dynamic->immediateName(), next_sub](ArgumentEncodingContext &enc) mutable {
+      allocation->useSuballocation(next_sub);
+    });
+  } else {
+    auto current_seq_id = ctx_state.cmd_queue.CurrentSeqId();
+    auto coherent_seq_id = ctx_state.cmd_queue.CoherentSeqId();
+    dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), 0, false);
+    EmitST([allocation = dynamic->immediateName(),
+            buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
+      allocation->useSuballocation(0);
+      auto _ = buffer->rename(forward_rc(allocation));
+    });
+  }
+}
+
+template <>
+std::pair<BufferAllocation *, uint32_t>
+ImmediateContextBase::TryGetDynamicBufferAllocation(Rc<DynamicBuffer> &dynamic) {
+  return {dynamic->immediateName().ptr(), dynamic->immediateSuballocation()};
 }
 
 template <>
@@ -160,19 +198,13 @@ public:
       case D3D11_MAP_READ_WRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
-          state_.InputAssembler.VertexBuffers.set_dirty();
-        }
-        if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
-          for (auto &stage : state_.ShaderStages) {
-            stage.ConstantBuffers.set_dirty();
-          }
-        }
-        if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
-          for (auto &stage : state_.ShaderStages) {
-            stage.SRVs.set_dirty();
-          }
-        }
+        MarkResourceDirtyOnDiscard(
+            state_, GetResourceCommon(pResource),
+            (bind_flag & D3D11_BIND_VERTEX_BUFFER) != 0,
+            (bind_flag & D3D11_BIND_CONSTANT_BUFFER) != 0,
+            (bind_flag & D3D11_BIND_SHADER_RESOURCE) != 0,
+            optimize_state_updates_
+        );
 
         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
         pMappedResource->RowPitch = buffer_length;
@@ -198,9 +230,9 @@ public:
       case D3D11_MAP_WRITE_NO_OVERWRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        for (auto &stage : state_.ShaderStages) {
-          stage.SRVs.set_dirty();
-        }
+        MarkResourceDirtyOnDiscard(
+            state_, GetResourceCommon(pResource), false, false, true, optimize_state_updates_
+        );
 
         pMappedResource->pData = MapDynamicBuffer(dynamic, current_seq_id, coherent_seq_id);
         pMappedResource->RowPitch = row_pitch;
@@ -219,9 +251,9 @@ public:
       case D3D11_MAP_READ_WRITE:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
-        for (auto &stage : state_.ShaderStages) {
-          stage.SRVs.set_dirty();
-        }
+        MarkResourceDirtyOnDiscard(
+            state_, GetResourceCommon(pResource), false, false, true, optimize_state_updates_
+        );
 
         dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), false);
         EmitST([allocation = dynamic->immediateName(),
@@ -396,10 +428,11 @@ public:
         EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
           enc.endVisibilityResultQuery(std::move(query));
         });
-      promote_flush = true;
       break;
     }
-    case D3D11_QUERY_PIPELINE_STATISTICS: {
+    case D3D11_QUERY_PIPELINE_STATISTICS:
+    case D3D11_QUERY_SO_STATISTICS:
+    case D3D11_QUERY_SO_OVERFLOW_PREDICATE: {
       // ignore
       break;
     }
@@ -452,19 +485,28 @@ public:
     case D3D11_QUERY_OCCLUSION: {
       uint64_t null_data;
       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
+      auto *query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
+      hr = query->GetData(data_ptr);
+      if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && query->CheckStall())
+        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
       break;
     }
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
       BOOL null_data;
       BOOL *data_ptr = pData ? (BOOL *)pData : &null_data;
-      hr = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->GetData(data_ptr);
+      auto *query = static_cast<MTLD3D11OcclusionQuery *>(pAsync);
+      hr = query->GetData(data_ptr);
+      if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && query->CheckStall())
+        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
       break;
     }
     case D3D11_QUERY_TIMESTAMP: {
       uint64_t null_data;
       uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
-      hr = static_cast<MTLD3D11TimestampQuery *>(pAsync)->GetData(data_ptr);
+      auto *query = static_cast<MTLD3D11TimestampQuery *>(pAsync);
+      hr = query->GetData(data_ptr);
+      if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && query->CheckStall())
+        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
       break;
     }
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
@@ -476,6 +518,18 @@ public:
     case D3D11_QUERY_PIPELINE_STATISTICS: {
       if (pData) {
         (*static_cast<D3D11_QUERY_DATA_PIPELINE_STATISTICS *>(pData)) = {};
+      }
+      return S_OK;
+    }
+    case D3D11_QUERY_SO_STATISTICS: {
+      if (pData) {
+        (*static_cast<D3D11_QUERY_DATA_SO_STATISTICS *>(pData)) = {};
+      }
+      return S_OK;
+    }
+    case D3D11_QUERY_SO_OVERFLOW_PREDICATE: {
+      if (pData) {
+        *static_cast<BOOL *>(pData) = FALSE;
       }
       return S_OK;
     }
@@ -527,13 +581,18 @@ public:
     Com<MTLD3D11CommandList, false> cmdlist = static_cast<MTLD3D11CommandList *>(pCommandList);
     auto seq_id = ctx_state.cmd_queue.CurrentSeqId();
 
-    promote_flush = cmdlist->promote_flush;
+    promote_flush = promote_flush || cmdlist->promote_flush;
 
     auto query_list = AllocateCommandData<Rc<VisibilityResultQuery>>(cmdlist->visibility_query_count);
+    if (unlikely(cmdlist->visibility_query_count && !query_list.data()))
+      return;
     for (const auto &[query, index] : cmdlist->issued_visibility_query) {
       query_list[index] = new VisibilityResultQuery();
       query->DoDeferredQuery(query_list[index].ptr());
     }
+
+    if (!cmdlist->issued_event_query.empty())
+      ctx_state.has_dirty_op_since_last_event = true;
 
     for (const auto &query : cmdlist->issued_event_query) {
       End(query.ptr());
@@ -602,6 +661,8 @@ public:
   void
   Commit() override {
     promote_flush = false;
+    // promotions tracked here have already been emitted into this chunk before Commit(); drop refs before committing
+    pixel_format_view_promotions_.clear();
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
     ctx_state.cmd_queue.CommitCurrentChunk();
     ctx_state.has_dirty_op_since_last_event = false;
@@ -711,22 +772,28 @@ public:
 
     UINT buffer_length = 0;
     UINT bind_flag = common->bindFlags();
-    if (bind_flag & D3D11_BIND_VERTEX_BUFFER)
-      state_.InputAssembler.VertexBuffers.set_dirty();
-    if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
-      for (auto &stage : state_.ShaderStages)
-        stage.ConstantBuffers.set_dirty();
-    }
-    if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
-      for (auto &stage : state_.ShaderStages)
-        stage.SRVs.set_dirty();
-    }
+    MarkResourceDirtyOnDiscard(
+        state_, common,
+        (bind_flag & D3D11_BIND_VERTEX_BUFFER) != 0,
+        (bind_flag & D3D11_BIND_CONSTANT_BUFFER) != 0,
+        (bind_flag & D3D11_BIND_SHADER_RESOURCE) != 0,
+        optimize_state_updates_
+    );
     if (bind_flag & D3D11_BIND_UNORDERED_ACCESS) {
-      state_.OutputMerger.UAVs.set_dirty();
-      state_.ComputeStageUAV.UAVs.set_dirty();
+      for (const auto &[slot, bound] : state_.OutputMerger.UAVs) {
+        if (!optimize_state_updates_ || (bound.View && bound.View->buffer().ptr() == buffer.ptr()))
+          MarkOutputMergerUAVSlotDirty(slot);
+      }
+      for (const auto &[slot, bound] : state_.ComputeStageUAV.UAVs) {
+        if (!optimize_state_updates_ || (bound.View && bound.View->buffer().ptr() == buffer.ptr()))
+          state_.ComputeStageUAV.UAVs.set_dirty(slot);
+      }
     }
     if (bind_flag & D3D11_BIND_STREAM_OUTPUT) {
-      state_.StreamOutput.Targets.set_dirty();
+      for (const auto &[slot, bound] : state_.StreamOutput.Targets) {
+        if (!optimize_state_updates_ || bound.Buffer.ptr() == common)
+          state_.StreamOutput.Targets.set_dirty(slot);
+      }
     }
     if (auto dynamic = GetDynamicBuffer(pResource, &buffer_length, &bind_flag)) {
       dynamic->updateImmediateName(cmd_queue.CurrentSeqId(), Rc(allocation), 0, false);

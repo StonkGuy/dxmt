@@ -26,19 +26,93 @@
 
 namespace dxmt::air {
 
+uint32_t
+VertexPuller::attributeFormatSize(MTLVertexFormat format) {
+  switch (format) {
+  case MTLVertexFormat::UChar:
+  case MTLVertexFormat::Char:
+  case MTLVertexFormat::UCharNormalized:
+  case MTLVertexFormat::CharNormalized:
+    return 1;
+  case MTLVertexFormat::UChar2:
+  case MTLVertexFormat::Char2:
+  case MTLVertexFormat::UChar2Normalized:
+  case MTLVertexFormat::Char2Normalized:
+  case MTLVertexFormat::UShort:
+  case MTLVertexFormat::Short:
+  case MTLVertexFormat::UShortNormalized:
+  case MTLVertexFormat::ShortNormalized:
+  case MTLVertexFormat::Half:
+    return 2;
+  case MTLVertexFormat::UChar4:
+  case MTLVertexFormat::Char4:
+  case MTLVertexFormat::UChar4Normalized:
+  case MTLVertexFormat::Char4Normalized:
+  case MTLVertexFormat::UChar4Normalized_BGRA:
+  case MTLVertexFormat::UShort2:
+  case MTLVertexFormat::Short2:
+  case MTLVertexFormat::UShort2Normalized:
+  case MTLVertexFormat::Short2Normalized:
+  case MTLVertexFormat::Half2:
+  case MTLVertexFormat::Float:
+  case MTLVertexFormat::Int:
+  case MTLVertexFormat::UInt:
+  case MTLVertexFormat::Int1010102Normalized:
+  case MTLVertexFormat::UInt1010102Normalized:
+  case MTLVertexFormat::FloatRG11B10:
+  case MTLVertexFormat::FloatRGB9E5:
+    return 4;
+  case MTLVertexFormat::UShort4:
+  case MTLVertexFormat::Short4:
+  case MTLVertexFormat::UShort4Normalized:
+  case MTLVertexFormat::Short4Normalized:
+  case MTLVertexFormat::Half4:
+  case MTLVertexFormat::Float2:
+  case MTLVertexFormat::Int2:
+  case MTLVertexFormat::UInt2:
+    return 8;
+  case MTLVertexFormat::Float3:
+  case MTLVertexFormat::Int3:
+  case MTLVertexFormat::UInt3:
+    return 12;
+  case MTLVertexFormat::Float4:
+  case MTLVertexFormat::Int4:
+  case MTLVertexFormat::UInt4:
+    return 16;
+  case MTLVertexFormat::Invalid:
+    return 0;
+  }
+  return 0;
+}
+
 llvm::Value *
-VertexPuller::PullVec4(MTLVertexFormat format, llvm::Value *BaseAddress, llvm::Value *ByteOffset) {
+VertexPuller::PullVec4(
+    MTLVertexFormat format, llvm::Value *BaseAddress, llvm::Value *ByteOffset, llvm::Value *BufferLength
+) {
   using namespace llvm;
 
+  uint32_t fmt_size = attributeFormatSize(format);
+  if (fmt_size == 0) {
+    return ConstantAggregateZero::get(FixedVectorType::get(ir.getFloatTy(), 4));
+  }
   auto current = ir.GetInsertBlock();
 
   auto pull_vertex = BasicBlock::Create(ir.getContext(), "vertex_pull_start", current->getParent());
   auto continuation = BasicBlock::Create(ir.getContext(), "vertex_pull_done", current->getParent());
 
-  ir.CreateCondBr(ir.CreateIsNull(BaseAddress), continuation, pull_vertex);
+  llvm::Value *offset_64 =
+      ByteOffset->getType()->isIntegerTy(64) ? ByteOffset : ir.CreateZExt(ByteOffset, ir.getInt64Ty());
+  llvm::Value *skip_pull = ir.CreateIsNull(BaseAddress);
+  if (BufferLength) {
+    auto length_64 = ir.CreateZExt(BufferLength, ir.getInt64Ty());
+    auto end_64 = ir.CreateAdd(offset_64, ir.getInt64(fmt_size));
+    skip_pull = ir.CreateOr(skip_pull, ir.CreateICmpUGT(end_64, length_64));
+  }
+
+  ir.CreateCondBr(skip_pull, continuation, pull_vertex);
   ir.SetInsertPoint(pull_vertex);
 
-  auto value = PullVec4Checked(format, BaseAddress, ByteOffset);
+  auto value = PullVec4Checked(format, BaseAddress, offset_64);
 
   ir.CreateBr(continuation);
   ir.SetInsertPoint(continuation);

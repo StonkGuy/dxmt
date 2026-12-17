@@ -28,6 +28,7 @@
 #include "air_builder.hpp"
 #include "tl/generator.hpp"
 #include "ftl.hpp"
+#include <optional>
 
 namespace dxmt::dxbc {
 
@@ -96,6 +97,26 @@ enum class TessellatorOutputPrimitive {
   line,
   triangle,
   triangle_ccw,
+};
+
+class FastMathGuard {
+public:
+  FastMathGuard(llvm::IRBuilderBase &ir, llvm::FastMathFlags fmf)
+      : ir_(&ir), saved_(ir.getFastMathFlags()) {
+    ir.setFastMathFlags(fmf);
+  }
+  ~FastMathGuard() {
+    if (ir_)
+      ir_->setFastMathFlags(saved_);
+  }
+  FastMathGuard(const FastMathGuard &) = delete;
+  FastMathGuard &operator=(const FastMathGuard &) = delete;
+  FastMathGuard(FastMathGuard &&) = delete;
+  FastMathGuard &operator=(FastMathGuard &&) = delete;
+
+private:
+  llvm::IRBuilderBase *ir_;
+  llvm::FastMathFlags saved_;
 };
 
 class Converter {
@@ -502,7 +523,7 @@ public:
   llvm::Value * CreateGEPInt32WithBoundCheck(AtomicBufferResourceHandle &Buffer, llvm::Value* Index);
 
   [[nodiscard]]
-  std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard> UseFastMath(bool OptOut);
+  std::optional<FastMathGuard> UseFastMath(bool OptOut);
 
   bool
   IsConstantZero(llvm::Value *Value) const {

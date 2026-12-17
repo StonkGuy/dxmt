@@ -41,7 +41,10 @@ enum class BufferAllocationFlag : uint32_t {
   SuballocateFromOnePage = 5,
   CpuPlaced = 6,
   AllocatedOnHeap = 7,
-  ExternalShm = 8,
+  TransientUpload = 8,
+  NoZeroInit = 9,
+  SuballocLargeSlab = 10,
+  ExternalShm = 11,
 };
 
 struct BufferViewKey {
@@ -111,6 +114,16 @@ public:
     return gpuAddress_;
   }
 
+  uint64_t
+  length() const noexcept {
+    return info_.length;
+  }
+
+  uint64_t
+  backingLength() const noexcept {
+    return backing_length_;
+  }
+
   void
   useSuballocation(uint32_t suballocation) noexcept {
     current_suballocation_ = suballocation;
@@ -163,7 +176,9 @@ private:
   BufferAllocation(BufferAllocation &&) = delete;
 
   WMT::Reference<WMT::Buffer> obj_;
+  WMT::Device device_;
   WMTBufferInfo info_;
+  uint64_t backing_length_ = 0;
   uint32_t version_ = 0;
   Flags<BufferAllocationFlag> flags_;
   small_vector<std::unique_ptr<BufferView>, 1> cached_view_;
@@ -218,10 +233,21 @@ public:
     return viewDescriptors_[view.index].format;
   }
 
+  uint32_t
+  streamOutputOffset() const noexcept {
+    return so_write_offset_;
+  }
+
+  void
+  setStreamOutputOffset(uint32_t offset) noexcept {
+    so_write_offset_ = offset;
+  }
+
 private:
   void prepareAllocationViews(BufferAllocation *allocation);
 
   uint64_t length_;
+  uint32_t so_write_offset_ = 0;
 
   Rc<BufferAllocation> current_;
   uint32_t version_ = 0;

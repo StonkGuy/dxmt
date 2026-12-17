@@ -9,6 +9,7 @@
 #include <variant>
 #include <vector>
 
+#include "llvm/ADT/SmallVector.h"
 #include "DXBCParser/DXBCUtils.h"
 #include "air_signature.hpp"
 #include "air_type.hpp"
@@ -123,6 +124,7 @@ struct context;
 struct register_file {
   llvm::Value *ptr_int4 = nullptr;
   llvm::Value *ptr_float4 = nullptr;
+  llvm::SmallVector<llvm::AllocaInst *, 64> temp_allocas{};
 };
 
 struct indexable_register_file {
@@ -257,8 +259,6 @@ struct SignatureContext {
   bool skip_vertex_output;
   uint32_t pull_mode_reg_mask;
   uint32_t unorm_output_reg_mask;
-  uint32_t uint_output_reg_mask;
-  uint32_t sint_output_reg_mask;
   uint32_t pso_sample_mask;
   // it is considered optional (as a hint)
   air::MTLPixelFormat pixel_formats[8];
@@ -276,8 +276,6 @@ struct SignatureContext {
       skip_vertex_output(false),
       pull_mode_reg_mask(0),
       unorm_output_reg_mask(0),
-      uint_output_reg_mask(0),
-      sint_output_reg_mask(0),
       pso_sample_mask(0xffffffff) {
     memset(pixel_formats, 0, sizeof(pixel_formats));
   };
@@ -362,9 +360,6 @@ public:
   uint32_t max_input_register = 0;
   uint32_t max_output_register = 0;
   uint32_t pso_valid_output_reg_mask = 0;
-  /* PS output registers declared uint/sint in the DXBC signature */
-  uint32_t ps_output_declared_uint_mask = 0;
-  uint32_t ps_output_declared_sint_mask = 0;
   uint32_t max_patch_constant_output_register = 0;
   std::vector<MTL_SM50_SHADER_ARGUMENT> args_reflection_cbuffer;
   std::vector<MTL_SM50_SHADER_ARGUMENT> args_reflection;

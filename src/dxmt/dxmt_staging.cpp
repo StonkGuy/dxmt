@@ -17,13 +17,15 @@ StagingResource::StagingResource(
 
 void
 StagingResource::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
+  refcount_.fetch_add(1u, std::memory_order_relaxed);
 };
 
 void
 StagingResource::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+    std::atomic_thread_fence(std::memory_order_acquire);
     delete this;
+  }
 };
 
 void
@@ -62,37 +64,36 @@ StagingResource::unmap() {
 uint64_t
 StagingResource::allocate(uint64_t coherent_seq_id) {
   std::lock_guard<dxmt::mutex> lock(mutex_);
+  constexpr uint64_t kIdleTrimChunks = 120;
   uint64_t ret = ~0ull;
-  for (;;) {
-    if (fifo.empty()) {
+  for (size_t i = fifo.size(); i > 0; i--) {
+    size_t idx = i - 1;
+    if (fifo[idx].will_free_at <= coherent_seq_id) {
+      ret = fifo[idx].id;
+      fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
       break;
     }
-    auto entry = fifo.front();
-    if (entry.will_free_at > coherent_seq_id) {
-      break;
-    }
-    ret = entry.id;
-    fifo.pop_front();
-    break;
   }
   while (fifo.size() > 2 && fifo.front().will_free_at <= coherent_seq_id &&
-         (coherent_seq_id - fifo.front().will_free_at) > 120) {
-    auto excess_id = fifo.front().id;
+         (coherent_seq_id - fifo.front().will_free_at) > kIdleTrimChunks) {
+    uint64_t idle_id = fifo.front().id;
     fifo.pop_front();
-    buffer_pool[excess_id] = nullptr;
-    free_slots_.push_back(excess_id);
+    buffer_pool[idle_id] = nullptr;
+    free_ids_.push_back(idle_id);
   }
   if (ret == ~0ull) {
     Flags<BufferAllocationFlag> flags;
+    flags.set(BufferAllocationFlag::TransientUpload);
 #ifdef __i386__
     flags.set(BufferAllocationFlag::CpuPlaced);
 #endif
-    if (!free_slots_.empty()) {
-      ret = free_slots_.back();
-      free_slots_.pop_back();
-      buffer_pool[ret] = buffer_->allocate(flags);
+    auto alloc = buffer_->allocate(flags);
+    if (!free_ids_.empty()) {
+      ret = free_ids_.back();
+      free_ids_.pop_back();
+      buffer_pool[ret] = std::move(alloc);
     } else {
-      buffer_pool.push_back(buffer_->allocate(flags));
+      buffer_pool.push_back(std::move(alloc));
       ret = buffer_pool.size() - 1;
     }
   }

@@ -64,6 +64,8 @@ HRESULT ExtractMTLStreamOutputElements(
     MTL_SHADER_STREAM_OUTPUT_ELEMENT_DESC *pStreamOut,
     uint32_t *pNumElementsOut);
 
+bool CanEmulateStreamOutput(const void *pShaderBytecode, SIZE_T BytecodeLength);
+
 } // namespace dxmt
 
 using MTL_INPUT_LAYOUT_DESC = std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC>;

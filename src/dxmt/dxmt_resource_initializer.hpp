@@ -26,7 +26,7 @@
 namespace dxmt {
 
 constexpr size_t kResourceInitializerCpuCommandHeapSize = 0x100000; // 1MB
-constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x800000; // 8MB
+constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x2000000; // 32MB
 constexpr size_t kResourceInitializerGpuUploadHeapAlignment = 256;
 constexpr size_t kResourceInitializerChunks = 2;
 
@@ -110,14 +110,23 @@ private:
   template <typename T>
   bool
   allocateBlit(T **p) {
-    if (auto ptr = (wmtcmd_base *)allocateCpuHeap<T>()) {
+    if (auto cmd = allocateCpuHeap<T>()) {
+      cmd->type = WMTBlitCommandNop;
+      cmd->next.set(nullptr);
+      auto ptr = reinterpret_cast<wmtcmd_base *>(cmd);
       blit_cmd_tail->next.set(ptr);
       blit_cmd_tail = ptr;
-      ptr->next.set(nullptr);
-      *p = (T *)ptr;
+      *p = cmd;
       return true;
     }
     return false;
+  }
+
+  void
+  rollbackBlit(wmtcmd_base *saved_tail, size_t saved_cpu_offset) noexcept {
+    blit_cmd_tail = saved_tail;
+    blit_cmd_tail->next.set(nullptr);
+    cpu_command_heap_offset = saved_cpu_offset;
   }
 
   bool
@@ -133,7 +142,7 @@ private:
     return false;
   }
 
-  WMT::Buffer allocateGpuHeap(size_t size, size_t &offset);
+  WMT::Buffer allocateGpuHeap(size_t size, size_t &offset, void *&mapped);
 
   WMT::Buffer allocateZeroBuffer(size_t size);
 
@@ -146,7 +155,8 @@ private:
   WMT::Reference<WMT::SharedEvent> upload_queue_event_;
   WMT::Reference<WMT::Buffer> zero_buffer_;
   size_t zero_buffer_size_ = 0;
-  uint64_t zero_buffer_last_used_seq_ = 0;
+  uint64_t zero_buffer_last_used_seq_id_ = 0;
+  uint64_t idle_flush_ticks_ = 0;
   dxmt::mutex mutex_;
 
   void *cpu_command_heap;

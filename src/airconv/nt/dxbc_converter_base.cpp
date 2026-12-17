@@ -21,6 +21,7 @@
 #include "air_builder.hpp"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Value.h"
@@ -33,6 +34,17 @@ namespace dxmt::dxbc {
 llvm::ArrayType *
 GetArrayType(llvm::Value *Array) {
   return llvm::cast<llvm::ArrayType>(llvm::cast<llvm::PointerType>(Array->getType())->getNonOpaquePointerElementType());
+}
+
+// A single dynamically indexed access keeps a whole indexable temp array in thread memory, since SROA can only
+// promote allocas whose accesses all use constant indices. For arrays up to this many registers, dynamic accesses
+// are lowered to select chains over constant-index accesses instead, so the array can live in registers.
+constexpr unsigned kMaxSelectLoweredIndexableTempRegisters = 8;
+
+static bool
+UseSelectLowering(llvm::Value *Index, llvm::ArrayType *TyHandle, unsigned VecSize) {
+  return !llvm::isa<llvm::ConstantInt>(Index) &&
+         TyHandle->getNumElements() / VecSize <= kMaxSelectLoweredIndexableTempRegisters;
 }
 
 llvm::Value *
@@ -193,32 +205,40 @@ Converter::LoadOperand(const SrcOperandInput &SrcOp, mask_t Mask) {
   return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
 }
 
+static llvm::AllocaInst *
+GetOrCreateTempAlloca(
+    io_binding_map &Res, llvm::Function *Fn, llvm::Type *TyInt, uint32_t RegId, uint32_t Comp, uint32_t Phase
+) {
+  if (Phase != ~0u)
+    assert(Phase < Res.phases.size());
+  auto &RegFile = Phase != ~0u ? Res.phases[Phase].temp : Res.temp;
+  size_t Index = size_t(RegId) * 4 + Comp;
+  if (Index >= RegFile.temp_allocas.size()) {
+    size_t OldSize = RegFile.temp_allocas.size();
+    size_t NewSize = (size_t(RegId) + 1) * 4;
+    RegFile.temp_allocas.resize(NewSize);
+    auto &EntryBB = Fn->getEntryBlock();
+    llvm::IRBuilder<> EntryBuilder(&EntryBB, EntryBB.getFirstInsertionPt());
+    for (size_t i = OldSize; i < NewSize; i++) {
+      RegFile.temp_allocas[i] = EntryBuilder.CreateAlloca(TyInt);
+    }
+  }
+  return RegFile.temp_allocas[Index];
+}
+
 llvm::Value *
 Converter::LoadOperand(const SrcOperandTemp &SrcOp, mask_t Mask) {
-
-  auto Handle = res.temp.ptr_int4;
-
-  if (SrcOp.phase != ~0u) {
-    Handle = res.phases[SrcOp.phase].temp.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
   auto TyInt = air.getIntTy();
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateShl(ir.getInt32(SrcOp.regid), 2), ir.getInt32(Comp))}
-    );
+    auto Ptr = GetOrCreateTempAlloca(res, ctx.function, TyInt, SrcOp.regid, (uint32_t)Comp, SrcOp.phase);
     auto ValueInt = ir.CreateLoad(TyInt, Ptr);
     return ApplySrcModifier(SrcOp._, ValueInt, Mask);
   }
 
   llvm::Value *ValueIntVec4 = llvm::PoisonValue::get(air.getIntTy(4));
   for (auto [DstComp, _] : EnumerateComponents(MemoryAccessMask(Mask, SrcOp._.swizzle))) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateShl(ir.getInt32(SrcOp.regid), 2), ir.getInt32(DstComp))}
-    );
+    auto Ptr = GetOrCreateTempAlloca(res, ctx.function, TyInt, SrcOp.regid, DstComp, SrcOp.phase);
     ValueIntVec4 = ir.CreateInsertElement(ValueIntVec4, ir.CreateLoad(TyInt, Ptr), DstComp);
   }
   return ApplySrcModifier(SrcOp._, ValueIntVec4, Mask);
@@ -294,24 +314,31 @@ Converter::LoadOperand(const SrcOperandIndexableTemp &SrcOp, mask_t Mask) {
   auto TyHandle = GetArrayType(Handle);
   auto Index = LoadOperandIndex(SrcOp.regindex);
   auto TyInt = air.getIntTy();
+  auto VecSize = regfile.vec_size;
+
+  auto LoadElement = [&](llvm::Value *RegIndex, unsigned Comp) -> llvm::Value * {
+    auto Ptr = ir.CreateGEP(
+        TyHandle, Handle, {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(RegIndex, ir.getInt32(VecSize)), ir.getInt32(Comp))}
+    );
+    return ir.CreateLoad(TyInt, Ptr);
+  };
+  auto LoadComponent = [&](unsigned Comp) -> llvm::Value * {
+    if (!UseSelectLowering(Index, TyHandle, VecSize))
+      return LoadElement(Index, Comp);
+    llvm::Value *Value = LoadElement(ir.getInt32(0), Comp);
+    for (unsigned Reg = 1; Reg < TyHandle->getNumElements() / VecSize; Reg++)
+      Value = ir.CreateSelect(ir.CreateICmpEQ(Index, ir.getInt32(Reg)), LoadElement(ir.getInt32(Reg), Comp), Value);
+    return Value;
+  };
 
   if (auto Comp = ComponentFromScalarMask(Mask, SrcOp._.swizzle); Comp >= 0) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(Index, ir.getInt32(regfile.vec_size)), ir.getInt32(Comp))}
-    );
-    auto ValueInt = ir.CreateLoad(TyInt, Ptr);
-    return ApplySrcModifier(SrcOp._, ValueInt, Mask);
+    return ApplySrcModifier(SrcOp._, LoadComponent(Comp), Mask);
   }
 
-  auto TyIntVec = air.getIntTy(regfile.vec_size);
+  auto TyIntVec = air.getIntTy(VecSize);
   llvm::Value *ValueIntVec = llvm::PoisonValue::get(TyIntVec);
   for (auto [DstComp, _] : EnumerateComponents(MemoryAccessMask(Mask, SrcOp._.swizzle))) {
-    auto Ptr = ir.CreateGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(Index, ir.getInt32(regfile.vec_size)), ir.getInt32(DstComp))}
-    );
-    ValueIntVec = ir.CreateInsertElement(ValueIntVec, ir.CreateLoad(TyInt, Ptr), DstComp);
+    ValueIntVec = ir.CreateInsertElement(ValueIntVec, LoadComponent(DstComp), DstComp);
   }
   return ApplySrcModifier(SrcOp._, ValueIntVec, Mask);
 }
@@ -685,19 +712,10 @@ Converter::StoreOperandHull(const DstOperandIndexableOutput &DstOp, llvm::Value 
 void
 Converter::StoreOperand(const DstOperandTemp &DstOp, llvm::Value *Value) {
   auto ValueInt = ZExtAndBitcastToInt32(Value);
-
-  auto Handle = res.temp.ptr_int4;
-
-  if (DstOp.phase != ~0u) {
-    Handle = res.phases[DstOp.phase].temp.ptr_int4;
-  }
-  auto TyHandle = GetArrayType(Handle);
+  auto TyInt = air.getIntTy();
 
   for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
-    auto Ptr = ir.CreateInBoundsGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateShl(ir.getInt32(DstOp.regid), 2), ir.getInt32(DstComp))}
-    );
+    auto Ptr = GetOrCreateTempAlloca(res, ctx.function, TyInt, DstOp.regid, DstComp, DstOp.phase);
     ir.CreateStore(ExtractElement(ValueInt, SrcComp), Ptr);
   }
 }
@@ -716,13 +734,29 @@ Converter::StoreOperand(const DstOperandIndexableTemp &DstOp, llvm::Value *Value
   auto Handle = regfile.ptr_int_vec;
   auto TyHandle = GetArrayType(Handle);
   auto Index = LoadOperandIndex(DstOp.regindex);
+  auto VecSize = regfile.vec_size;
+
+  auto ElementPtr = [&](llvm::Value *RegIndex, unsigned Comp) {
+    return ir.CreateInBoundsGEP(
+        TyHandle, Handle, {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(RegIndex, ir.getInt32(VecSize)), ir.getInt32(Comp))}
+    );
+  };
+
+  if (UseSelectLowering(Index, TyHandle, VecSize)) {
+    // write every register, keeping the old value where the index doesn't match
+    auto TyInt = air.getIntTy();
+    for (unsigned Reg = 0; Reg < TyHandle->getNumElements() / VecSize; Reg++) {
+      auto Match = ir.CreateICmpEQ(Index, ir.getInt32(Reg));
+      for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
+        auto Ptr = ElementPtr(ir.getInt32(Reg), DstComp);
+        ir.CreateStore(ir.CreateSelect(Match, ExtractElement(ValueInt, SrcComp), ir.CreateLoad(TyInt, Ptr)), Ptr);
+      }
+    }
+    return;
+  }
 
   for (auto [DstComp, SrcComp] : EnumerateComponents(DstOp._.mask)) {
-    auto Ptr = ir.CreateInBoundsGEP(
-        TyHandle, Handle,
-        {ir.getInt32(0), ir.CreateAdd(ir.CreateMul(Index, ir.getInt32(regfile.vec_size)), ir.getInt32(DstComp))}
-    );
-    ir.CreateStore(ExtractElement(ValueInt, SrcComp), Ptr);
+    ir.CreateStore(ExtractElement(ValueInt, SrcComp), ElementPtr(Index, DstComp));
   }
 }
 
@@ -2432,7 +2466,7 @@ Converter::operator()(const InstAtomicBinOp &atomic) {
 
   if (Buf) {
     auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
-    auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
+    auto Ptr = CreateGEPInt32WithBoundCheck(Buf.getValue(), IntPtrOffset);
     auto Value = air.CreateAtomicRMW(Op, Ptr, LoadOperand(atomic.src, kMaskComponentX));
     StoreOperand(atomic.dst_original, Value);
     return;
@@ -2491,7 +2525,7 @@ Converter::operator()(const InstAtomicImmCmpExchange &atomic) {
 
   if (Buf) {
     auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
-    auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
+    auto Ptr = CreateGEPInt32WithBoundCheck(Buf.getValue(), IntPtrOffset);
     auto Value = ir.CreateAtomicCmpXchg(
         Ptr, LoadOperand(atomic.src0, kMaskComponentX), LoadOperand(atomic.src1, kMaskComponentX), {},
         AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
@@ -2931,11 +2965,10 @@ Converter::CreateGEPInt32WithBoundCheck(AtomicBufferResourceHandle &Buffer, llvm
   );
 }
 
-std::unique_ptr<llvm::IRBuilder<>::FastMathFlagGuard>
+std::optional<FastMathGuard>
 Converter::UseFastMath(bool OptOut) {
   if (OptOut)
-    return nullptr;
-  auto Guard = std::make_unique<llvm::IRBuilder<>::FastMathFlagGuard>(ir);
+    return std::nullopt;
   llvm::FastMathFlags FMF;
 
   /**
@@ -2952,8 +2985,7 @@ Converter::UseFastMath(bool OptOut) {
 
   FMF.setApproxFunc();
   FMF.setNoSignedZeros();
-  ir.setFastMathFlags(FMF);
-  return Guard;
+  return std::optional<FastMathGuard>(std::in_place, ir, FMF);
 }
 
 bool

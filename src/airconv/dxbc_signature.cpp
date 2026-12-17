@@ -48,6 +48,26 @@ to_air_interpolation(microsoft::D3D10_SB_INTERPOLATION_MODE mode) {
   }
 }
 
+template <typename Matcher>
+inline Signature
+findSignatureElement(const CSignatureParser &parser, Matcher &&matcher) {
+  const D3D11_SIGNATURE_PARAMETER *parameters;
+  parser.GetParameters(&parameters);
+  for (unsigned i = 0; i < parser.GetNumParameters(); i++) {
+    if (matcher(parameters[i])) {
+      return Signature(parameters[i]);
+    }
+  }
+  return Signature();
+}
+
+inline Signature
+findSignatureElement(const CSignatureParser &parser, unsigned reg, uint32_t mask) {
+  return findSignatureElement(parser, [&](const D3D11_SIGNATURE_PARAMETER &param) {
+    return (param.Register == reg) && ((param.Mask & mask) != 0);
+  });
+}
+
 void handle_signature_vs(
   CSignatureParser &inputParser, const CSignatureParser &outputParser,
   D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader,
@@ -57,29 +77,6 @@ void handle_signature_vs(
   uint32_t &max_output_register = sm50_shader->max_output_register;
   auto &signature_handlers = sm50_shader->signature_handlers;
   auto &func_signature = sm50_shader->func_signature;
-
-  auto findInputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    inputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < inputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
-  auto findOutputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    outputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
 
   switch (Inst.m_OpCode) {
   case D3D10_SB_OPCODE_DCL_INPUT_SGV: {
@@ -120,9 +117,7 @@ void handle_signature_vs(
       assert(Inst.m_Operands[0].m_IndexDimension == D3D10_SB_OPERAND_INDEX_1D);
 
       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-      auto sig = findInputElement([=](Signature &sig) {
-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-      });
+      auto sig = findSignatureElement(inputParser, reg, mask);
       max_input_register = std::max(reg + 1, max_input_register);
       if (sig.mask() == 0) break;
       signature_handlers.push_back(
@@ -171,7 +166,7 @@ void handle_signature_vs(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_OutputDeclSIV.Name;
-    auto sig = findOutputElement([=](Signature &sig) { return (sig.reg() == reg) && ((sig.mask() & mask) != 0); });
+    auto sig = findSignatureElement(outputParser, reg, mask);
     switch (siv) {
     case D3D10_SB_NAME_CLIP_DISTANCE: {
       for (unsigned i = 0; i < 4; i++) {
@@ -267,9 +262,7 @@ void handle_signature_vs(
       // normal output register
       auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-      auto sig = findOutputElement([=](Signature sig) {
-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-      });
+      auto sig = findSignatureElement(outputParser, reg, mask);
       max_output_register = std::max(reg + 1, max_output_register);
       if (sig.mask() == 0) break;
       uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
@@ -312,29 +305,6 @@ void handle_signature_ps(
   auto &signature_handlers = sm50_shader->signature_handlers;
   auto &func_signature = sm50_shader->func_signature;
 
-  auto findInputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    inputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < inputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
-  auto findOutputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    outputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
-
   switch (Inst.m_OpCode) {
   case D3D10_SB_OPCODE_DCL_INPUT_SIV: {
     assert(0);
@@ -369,7 +339,7 @@ void handle_signature_ps(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_InputPSDeclSIV.Name;
-    auto sig = findInputElement([=](Signature sig) { return (sig.reg() == reg) && ((sig.mask() & mask) != 0); });
+    auto sig = findSignatureElement(inputParser, reg, mask);
     auto interpolation =
       to_air_interpolation(Inst.m_InputPSDeclSIV.InterpolationMode);
     uint32_t assigned_index;
@@ -458,9 +428,7 @@ void handle_signature_ps(
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto interpolation =
       to_air_interpolation(Inst.m_InputPSDecl.InterpolationMode);
-    auto sig = findInputElement([=](Signature sig) {
-      return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-    });
+    auto sig = findSignatureElement(inputParser, reg, mask);
     max_input_register = std::max(reg + 1, max_input_register);
     if (sig.mask() == 0) break;
     signature_handlers.push_back([=, type = sig.componentType(), name = sig.consistentAttributeName()]
@@ -575,52 +543,32 @@ void handle_signature_ps(
       // normal output register
       auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-      auto sig = findOutputElement([=](Signature sig) {
-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-      });
+      auto sig = findSignatureElement(outputParser, reg, mask);
       max_output_register = std::max(reg + 1, max_output_register);
       pso_valid_output_reg_mask |= (1 << reg);
       if (sig.mask() == 0) break;
       auto sig_type = sig.componentType();
-      if (sig_type == RegisterComponentType::Uint)
-        sm50_shader->ps_output_declared_uint_mask |= (1 << reg);
-      else if (sig_type == RegisterComponentType::Int)
-        sm50_shader->ps_output_declared_sint_mask |= (1 << reg);
       signature_handlers.push_back([=](SignatureContext &ctx) {
         auto type = component_type_from_pixel_format(ctx.pixel_formats[reg]);
         if (ctx.dual_source_blending || type == RegisterComponentType::Unknown)
           type = sig_type;
         uint32_t assigned_index;
-        /* The bound RTV can carry an integer format while the shader
-         * declares a float output (undefined in D3D11, tolerated by
-         * real hardware as a bit-reinterpretation).  Metal rejects the
-         * mismatch at pipeline-state creation, so redeclare the output
-         * with the attachment's component type; PopulateOutput reads
-         * the typeless register file and bitcasts to the declared
-         * type, matching the hardware behavior. */
-        auto declared_type = type;
-        if (type == RegisterComponentType::Float) {
-          if (ctx.uint_output_reg_mask & (1 << reg))
-            declared_type = RegisterComponentType::Uint;
-          else if (ctx.sint_output_reg_mask & (1 << reg))
-            declared_type = RegisterComponentType::Int;
-        }
         if (ctx.dual_source_blending) {
           if (reg > 1 || reg < 0)
             return;
           assigned_index = ctx.func_signature.DefineOutput(OutputRenderTarget{
             .dual_source_blending = true,
             .index = reg,
-            .type = to_msl_type(declared_type),
+            .type = to_msl_type(type),
           });
         } else {
           assigned_index = ctx.func_signature.DefineOutput(OutputRenderTarget{
             .dual_source_blending = false,
             .index = reg,
-            .type = to_msl_type(declared_type),
+            .type = to_msl_type(type),
           });
         }
-        if (declared_type == RegisterComponentType::Float && ctx.unorm_output_reg_mask & (1 << reg))
+        if (type == RegisterComponentType::Float && ctx.unorm_output_reg_mask & (1 << reg))
           ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
             return io.PopulateOutputFixUnorm(reg, mask, ret, assigned_index);
           });
@@ -811,18 +759,6 @@ void handle_signature_ds(
   auto &mesh_output_handlers = sm50_shader->mesh_output_handlers;
   uint32_t &num_mesh_vertex_data = sm50_shader->num_mesh_vertex_data;
 
-  auto findOutputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    outputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
-
   switch (Inst.m_OpCode) {
   case D3D10_SB_OPCODE_DCL_INPUT_SIV: {
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
@@ -890,7 +826,7 @@ void handle_signature_ds(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_OutputDeclSIV.Name;
-    auto sig = findOutputElement([=](Signature &sig) { return (sig.reg() == reg) && ((sig.mask() & mask) != 0); });
+    auto sig = findSignatureElement(outputParser, reg, mask);
     switch (siv) {
     case D3D10_SB_NAME_CLIP_DISTANCE: {
       for (unsigned i = 0; i < 4; i++) {
@@ -967,9 +903,7 @@ void handle_signature_ds(
       // normal output register
       auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-      auto sig = findOutputElement([=](Signature sig) {
-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-      });
+      auto sig = findSignatureElement(outputParser, reg, mask);
       max_output_register = std::max(reg + 1, max_output_register);
       if (sig.mask() == 0) break;
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
@@ -1075,18 +1009,6 @@ handle_signature_gs(
   auto &mesh_output_handlers = sm50_shader->mesh_output_handlers;
   uint32_t &num_mesh_vertex_data = sm50_shader->num_mesh_vertex_data;
 
-  auto findOutputElement = [&](auto matcher) -> Signature {
-    const D3D11_SIGNATURE_PARAMETER *parameters;
-    outputParser.GetParameters(&parameters);
-    for (unsigned i = 0; i < outputParser.GetNumParameters(); i++) {
-      auto sig = Signature(parameters[i]);
-      if (matcher(sig)) {
-        return sig;
-      }
-    }
-    return Signature();
-  };
-
   switch (Inst.m_OpCode) {
   case D3D10_SB_OPCODE_DCL_INPUT_SGV: {
     // auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
@@ -1153,7 +1075,7 @@ handle_signature_gs(
     unsigned reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
     auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
     auto siv = Inst.m_OutputDeclSIV.Name;
-    auto sig = findOutputElement([=](Signature &sig) { return (sig.reg() == reg) && ((sig.mask() & mask) != 0); });
+    auto sig = findSignatureElement(outputParser, reg, mask);
     switch (siv) {
     case D3D10_SB_NAME_CLIP_DISTANCE: {
       for (unsigned i = 0; i < 4; i++) {
@@ -1226,9 +1148,7 @@ handle_signature_gs(
       // normal output register
       auto reg = Inst.m_Operands[0].m_Index[0].m_RegIndex;
       auto mask = Inst.m_Operands[0].m_WriteMask >> 4;
-      auto sig = findOutputElement([=](Signature sig) {
-        return (sig.reg() == reg) && ((sig.mask() & mask) != 0);
-      });
+      auto sig = findSignatureElement(outputParser, reg, mask);
       max_output_register = std::max(reg + 1, max_output_register);
       if (sig.mask() == 0) break;
       auto const mesh_vertex_data_index = num_mesh_vertex_data++;

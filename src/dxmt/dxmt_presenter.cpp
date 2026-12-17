@@ -1,8 +1,11 @@
 
 #include <algorithm>
+#include <chrono>
 #include "Metal.hpp"
+#include "config/config.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
+#include "dxmt_present_blit.hpp"
 #include "util_likely.hpp"
 
 
@@ -12,12 +15,15 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
     device_(device),
     layer_(layer),
     lib_(lib),
-    sample_count_(sample_count) {
+    sample_count_(sample_count),
+    display_setting_throttle_(
+        static_cast<uint64_t>(std::max(0, Config::getInstance().getOption<int>("dxgi.displaySettingRefreshMs", 1000)))
+    ) {
   layer_.getProps(layer_props_);
   layer_props_.device = device;
   layer_props_.opaque = true;
   layer_props_.display_sync_enabled = false;
-  layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
+  layer_props_.framebuffer_only = Config::getInstance().getOption<bool>("dxgi.framebufferOnly", true);
   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
 
   WMTTextureInfo texture_info;
@@ -51,6 +57,7 @@ Presenter::changeLayerProperties(
     pso_valid.clear(); // defer changes
   else
     layer_.setProps(layer_props_);
+  display_setting_throttle_.invalidate();
   return should_invalidated;
 }
 
@@ -58,8 +65,10 @@ bool
 Presenter::changeLayerColorSpace(WMTColorSpace colorspace) {
   bool should_invalidated = colorspace_ != colorspace;
   colorspace_ = colorspace;
-  if (should_invalidated)
+  if (should_invalidated) {
     pso_valid.clear();
+    display_setting_throttle_.invalidate();
+  }
   return should_invalidated;
 }
 
@@ -69,10 +78,12 @@ Presenter::changeHDRMetadata(const WMTHDRMetadata *metadata) {
     has_hdr_metadata_ = true;
     hdr_metadata_ = *metadata;
     pso_valid.clear();
+    display_setting_throttle_.invalidate();
   } else {
     if (has_hdr_metadata_) {
       has_hdr_metadata_ = false;
       pso_valid.clear();
+      display_setting_throttle_.invalidate();
     }
   }
 }
@@ -103,11 +114,19 @@ Presenter::changeGammaRamp(const DXMTGammaRamp *gamma_ramp) {
 
 Presenter::PresentState
 Presenter::synchronizeLayerProperties() {
-  uint64_t display_setting_version = 0;
-
-  WMTQueryDisplaySettingForLayer(
-      layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
+  uint64_t display_setting_version = display_setting_version_;
+  uint64_t now_ms = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()
   );
+
+  uint64_t query_gen = 0;
+  if (display_setting_throttle_.shouldQuery(now_ms, &query_gen)) {
+    display_setting_version = 0;
+    WMTQueryDisplaySettingForLayer(
+        layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
+    );
+    display_setting_throttle_.markQueried(now_ms, query_gen);
+  }
 
   if (display_setting_version != display_setting_version_) {
     display_setting_version_ = display_setting_version;
@@ -152,7 +171,115 @@ Presenter::synchronizeLayerProperties() {
 
 WMT::MetalDrawable
 Presenter::encodeCommands(
-    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
+    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
+    DXMTPresentMetadata metadata,
+    const obj_handle_t *wait_fences, size_t num_wait_fences,
+    const obj_handle_t *update_fences, size_t num_update_fences
+) {
+  auto drawable = layer_.nextDrawable();
+
+  WMTRenderPassInfo info;
+  WMT::InitializeRenderPassInfo(info);
+  info.colors[0].load_action = WMTLoadActionDontCare;
+  info.colors[0].store_action = WMTStoreActionStore;
+  info.colors[0].texture = drawable.texture();
+  auto encoder = cmdbuf.renderCommandEncoder(info);
+
+  double width = layer_props_.drawable_width;
+  double height = layer_props_.drawable_height;
+
+  wmtcmd_render_nop head{};
+  head.type = WMTRenderCommandNop;
+  wmtcmd_base *tail = reinterpret_cast<wmtcmd_base *>(&head);
+  auto append_cmd = [&](auto &cmd) {
+    tail->next.set(&cmd);
+    tail = reinterpret_cast<wmtcmd_base *>(&cmd);
+  };
+
+  constexpr size_t kMaxInlineFences = 64;
+  std::vector<wmtcmd_render_fence_op> overflow_wait;
+  wmtcmd_render_fence_op inline_wait[kMaxInlineFences];
+  wmtcmd_render_fence_op *wait_cmds = inline_wait;
+  const size_t safe_wait_fences = wait_fences ? num_wait_fences : 0;
+  if (safe_wait_fences > kMaxInlineFences) {
+    overflow_wait.resize(safe_wait_fences);
+    wait_cmds = overflow_wait.data();
+  }
+  for (size_t i = 0; i < safe_wait_fences; i++) {
+    wait_cmds[i] = {};
+    wait_cmds[i].type = WMTRenderCommandWaitForFence;
+    wait_cmds[i].fence = wait_fences[i];
+    wait_cmds[i].stages = WMTRenderStageFragment;
+    append_cmd(wait_cmds[i]);
+  }
+
+  wmtcmd_render_settexture tex0{};
+  tex0.type = WMTRenderCommandSetFragmentTexture;
+  tex0.texture = backbuffer;
+  tex0.index = 0;
+  append_cmd(tex0);
+  wmtcmd_render_settexture tex1{};
+  tex1.type = WMTRenderCommandSetFragmentTexture;
+  tex1.texture = gamma_lut_texture_;
+  tex1.index = 1;
+  append_cmd(tex1);
+  wmtcmd_render_setbytes bytes{};
+  bytes.type = WMTRenderCommandSetFragmentBytes;
+  bytes.bytes.set(&metadata);
+  bytes.length = sizeof(metadata);
+  bytes.index = 0;
+  append_cmd(bytes);
+  wmtcmd_render_setpso pso{};
+  wmtcmd_render_setviewport vp{};
+  wmtcmd_render_draw draw{};
+  auto present_pso =
+      PresentIsUnscaled(backbuffer_width, backbuffer_height, width, height) ? present_blit_ : present_scale_;
+  /* PSO creation failed at startup; skip the quad instead of encoding a draw with no pipeline state. */
+  if (present_pso != nullptr) {
+    pso.type = WMTRenderCommandSetPSO;
+    pso.pso = present_pso;
+    append_cmd(pso);
+    vp.type = WMTRenderCommandSetViewport;
+    vp.viewport = {0, 0, width, height, 0, 1};
+    append_cmd(vp);
+    draw.type = WMTRenderCommandDraw;
+    draw.primitive_type = WMTPrimitiveTypeTriangle;
+    draw.vertex_start = 0;
+    draw.vertex_count = 3;
+    draw.base_instance = 0;
+    draw.instance_count = 1;
+    append_cmd(draw);
+  }
+
+  std::vector<wmtcmd_render_fence_op> overflow_update;
+  wmtcmd_render_fence_op inline_update[kMaxInlineFences];
+  wmtcmd_render_fence_op *update_cmds = inline_update;
+  const size_t safe_update_fences = update_fences ? num_update_fences : 0;
+  if (safe_update_fences > kMaxInlineFences) {
+    overflow_update.resize(safe_update_fences);
+    update_cmds = overflow_update.data();
+  }
+  for (size_t i = 0; i < safe_update_fences; i++) {
+    update_cmds[i] = {};
+    update_cmds[i].type = WMTRenderCommandUpdateFence;
+    update_cmds[i].fence = update_fences[i];
+    update_cmds[i].stages = WMTRenderStageFragment;
+    append_cmd(update_cmds[i]);
+  }
+
+  wmtcmd_render_nop end{};
+  end.type = WMTRenderCommandEndEncoding;
+  append_cmd(end);
+  tail->next.set(nullptr);
+  encoder.encodeCommands(&head);
+
+  return drawable;
+}
+
+WMT::MetalDrawable
+Presenter::encodeCommands(
+    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
+    DXMTPresentMetadata metadata,
     std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
 ) {
@@ -165,25 +292,61 @@ Presenter::encodeCommands(
   info.colors[0].texture = drawable.texture();
   auto encoder = cmdbuf.renderCommandEncoder(info);
   wait_fences(encoder);
-  encoder.setFragmentTexture(backbuffer, 0);
-  encoder.setFragmentTexture(gamma_lut_texture_, 1);
 
   double width = layer_props_.drawable_width;
   double height = layer_props_.drawable_height;
 
-  encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
-  auto &present_pso = backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height
-                          ? present_blit_
-                          : present_scale_;
-  /* PSO creation failed at startup; skip the quad (black frame) instead
-   * of encoding a draw with no pipeline state. */
+  wmtcmd_render_nop head{};
+  head.type = WMTRenderCommandNop;
+  wmtcmd_render_settexture tex0{};
+  tex0.type = WMTRenderCommandSetFragmentTexture;
+  tex0.texture = backbuffer;
+  tex0.index = 0;
+  wmtcmd_render_settexture tex1{};
+  tex1.type = WMTRenderCommandSetFragmentTexture;
+  tex1.texture = gamma_lut_texture_;
+  tex1.index = 1;
+  wmtcmd_render_setbytes bytes{};
+  bytes.type = WMTRenderCommandSetFragmentBytes;
+  bytes.bytes.set(&metadata);
+  bytes.length = sizeof(metadata);
+  bytes.index = 0;
+  auto present_pso =
+      PresentIsUnscaled(backbuffer_width, backbuffer_height, width, height) ? present_blit_ : present_scale_;
+  wmtcmd_render_setpso pso{};
+  pso.type = WMTRenderCommandSetPSO;
+  pso.pso = present_pso;
+  wmtcmd_render_setviewport vp{};
+  vp.type = WMTRenderCommandSetViewport;
+  vp.viewport = {0, 0, width, height, 0, 1};
+  wmtcmd_render_draw draw{};
+  draw.type = WMTRenderCommandDraw;
+  draw.primitive_type = WMTPrimitiveTypeTriangle;
+  draw.vertex_start = 0;
+  draw.vertex_count = 3;
+  draw.base_instance = 0;
+  draw.instance_count = 1;
+  wmtcmd_render_nop end{};
+  end.type = WMTRenderCommandEndEncoding;
+
+  head.next.set(&tex0);
+  tex0.next.set(&tex1);
+  tex1.next.set(&bytes);
   if (present_pso != nullptr) {
-    encoder.setRenderPipelineState(present_pso);
-    encoder.setViewport({0, 0, width, height, 0, 1});
-    encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+    bytes.next.set(&pso);
+    pso.next.set(&vp);
+    vp.next.set(&draw);
+    draw.next.set(update_fences ? nullptr : &end);
+  } else {
+    bytes.next.set(update_fences ? nullptr : &end);
   }
-  update_fences(encoder);
-  encoder.endEncoding();
+  end.next.set(nullptr);
+  encoder.encodeCommands(&head);
+
+  if (update_fences) {
+    update_fences(encoder);
+    encoder.endEncoding();
+  }
 
   return drawable;
 }

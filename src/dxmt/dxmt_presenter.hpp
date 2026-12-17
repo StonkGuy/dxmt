@@ -1,6 +1,7 @@
 #pragma once
 #include "Metal.hpp"
 #include "dxmt_command.hpp"
+#include "dxmt_display_setting_cache.hpp"
 #include "rc/util_rc.hpp"
 #include "util_cpu_fence.hpp"
 #include "winemetal.h"
@@ -66,7 +67,15 @@ public:
   PresentState synchronizeLayerProperties();
 
   WMT::MetalDrawable encodeCommands(
-      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
+      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
+      DXMTPresentMetadata metadata,
+      const obj_handle_t *wait_fences, size_t num_wait_fences,
+      const obj_handle_t *update_fences, size_t num_update_fences
+  );
+
+  WMT::MetalDrawable encodeCommands(
+      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, uint32_t backbuffer_width, uint32_t backbuffer_height,
+      DXMTPresentMetadata metadata,
       std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
       std::function<void(WMT::RenderCommandEncoder)> &&update_fences
   );
@@ -95,5 +104,6 @@ private:
   std::atomic_flag pso_valid = 0;
   uint64_t frame_requested_ = 0;
   CpuFence frame_presented_ = 0;
+  DisplaySettingPollThrottle display_setting_throttle_;
 };
 } // namespace dxmt

@@ -223,6 +223,8 @@ DepthStencilBlitContext::copyFromBuffer(
   auto &setpso = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
   setpso.type = WMTRenderCommandSetPSO;
   setpso.pso = from_d24s8 ? pso_copy_d24s8_: pso_copy_d32s8_;
+  pass_info.clobbers_argbuf_bindings = true;
+  pass_info.last_pso.handle = setpso.pso;
 
   auto &setvp = ctx_.encodeRenderCommand<wmtcmd_render_setviewport>();
   setvp.type = WMTRenderCommandSetViewport;
@@ -412,11 +414,12 @@ TileBarrierContext::dispatch() {
     cmd_dispatch.width = kBarrierTileSize;
     cmd_dispatch.height = kBarrierTileSize;
 
-    if (auto pso_recover = ctx_.currentRenderEncoder()->last_pso) {
-      auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
-      cmd_recover.type = WMTRenderCommandSetPSO;
-      cmd_recover.pso = pso_recover;
-    }
+    /* Restore the pipeline the encoder had before the barrier. last_pso is
+     * null when that pipeline failed to compile; restoring "null" keeps the
+     * following draws dropped instead of running on the tile pipeline. */
+    auto &cmd_recover = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
+    cmd_recover.type = WMTRenderCommandSetPSO;
+    cmd_recover.pso = ctx_.currentRenderEncoder()->last_pso;
   }
 }
 

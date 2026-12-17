@@ -261,6 +261,29 @@ public:
          desc_.RenderTarget[0].SrcBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
          desc_.RenderTarget[0].DestBlendAlpha >= D3D11_BLEND_SRC1_COLOR ||
          desc_.RenderTarget[0].DestBlend >= D3D11_BLEND_SRC1_COLOR);
+    for (uint32_t k = 0; k <= 8; ++k) {
+      dxmt::HashState hash;
+      hash.add(((uint32_t)bool(desc_.IndependentBlendEnable) << 1) | (uint32_t)bool(desc_.AlphaToCoverageEnable));
+      uint32_t num_blend_target = desc_.IndependentBlendEnable ? k : 1u;
+      for (uint32_t i = 0; i < num_blend_target; ++i) {
+        const auto &rt = desc_.RenderTarget[i];
+        hash.add(rt.RenderTargetWriteMask);
+        hash.add(bool(rt.BlendEnable));
+        hash.add(bool(rt.LogicOpEnable));
+        if (rt.BlendEnable) {
+          hash.add(rt.BlendOp);
+          hash.add(rt.BlendOpAlpha);
+          hash.add(rt.SrcBlend);
+          hash.add(rt.SrcBlendAlpha);
+          hash.add(rt.DestBlend);
+          hash.add(rt.DestBlendAlpha);
+        }
+        if (rt.LogicOpEnable) {
+          hash.add(rt.LogicOp);
+        }
+      }
+      pipeline_hash_[k] = hash;
+    }
   }
   ~MTLD3D11BlendState() {}
 
@@ -314,6 +337,44 @@ public:
 
   bool IsDualSourceBlending() { return dual_source_blending_; }
 
+  size_t PipelineHash(uint32_t num_rt) const noexcept final {
+    return pipeline_hash_[std::min(num_rt, 8u)];
+  }
+
+  const D3D11_BLEND_DESC1 &Desc1Ref() const noexcept final { return desc_; }
+
+  bool PipelineEquals(const IMTLD3D11BlendState *other, uint32_t num_rt) const noexcept final {
+    if (this == other)
+      return true;
+    if (!other)
+      return false;
+    const auto &y = other->Desc1Ref();
+    if (desc_.IndependentBlendEnable != y.IndependentBlendEnable)
+      return false;
+    if (desc_.AlphaToCoverageEnable != y.AlphaToCoverageEnable)
+      return false;
+    uint32_t num_blend_target = desc_.IndependentBlendEnable ? std::min(num_rt, 8u) : 1u;
+    for (uint32_t i = 0; i < num_blend_target; ++i) {
+      const auto &bx = desc_.RenderTarget[i];
+      const auto &by = y.RenderTarget[i];
+      if (bx.RenderTargetWriteMask != by.RenderTargetWriteMask)
+        return false;
+      if (bx.BlendEnable != by.BlendEnable)
+        return false;
+      if (bx.LogicOpEnable != by.LogicOpEnable)
+        return false;
+      if (bx.BlendEnable) {
+        if (bx.BlendOp != by.BlendOp || bx.BlendOpAlpha != by.BlendOpAlpha ||
+            bx.SrcBlend != by.SrcBlend || bx.SrcBlendAlpha != by.SrcBlendAlpha ||
+            bx.DestBlend != by.DestBlend || bx.DestBlendAlpha != by.DestBlendAlpha)
+          return false;
+      }
+      if (bx.LogicOpEnable && bx.LogicOp != by.LogicOp)
+        return false;
+    }
+    return true;
+  }
+
   void SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo *info, uint32_t num_rt, uint32_t valid_rt) {
     for (unsigned rt = 0; rt < num_rt; rt++) {
       if (!(valid_rt & (1 << rt)))
@@ -356,6 +417,7 @@ public:
 
 private:
   const D3D11_BLEND_DESC1 desc_;
+  std::array<size_t, 9> pipeline_hash_{};
   bool dual_source_blending_;
   MTLD3D10BlendState d3d10_;
 };
@@ -493,9 +555,7 @@ public:
                             const D3D11_DEPTH_STENCIL_DESC &desc)
       : ManagedDeviceChild<IMTLD3D11DepthStencilState>(device), desc_(desc), d3d10_(this),
         state_default_(state), state_stencil_disabled_(stencil_disabled),
-        state_depthstencil_disabled_(depthsteancil_disabled),
-        writes_depth_(desc.DepthEnable && desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL),
-        writes_stencil_(desc.StencilEnable && desc.StencilWriteMask != 0) {}
+        state_depthstencil_disabled_(depthsteancil_disabled) {}
   ~MTLD3D11DepthStencilState() {};
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
@@ -548,9 +608,20 @@ public:
     return desc_.DepthEnable || desc_.StencilEnable;
   }
 
-  bool WritesDepth() override { return writes_depth_; }
+  bool WritesDepth() const noexcept final {
+    return desc_.DepthEnable && desc_.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
+  }
 
-  bool WritesStencil() override { return writes_stencil_; }
+  bool WritesStencil() const noexcept final {
+    if (!desc_.StencilEnable || desc_.StencilWriteMask == 0)
+      return false;
+    auto op_writes = [](const D3D11_DEPTH_STENCILOP_DESC &op) {
+      return op.StencilFailOp != D3D11_STENCIL_OP_KEEP ||
+             op.StencilDepthFailOp != D3D11_STENCIL_OP_KEEP ||
+             op.StencilPassOp != D3D11_STENCIL_OP_KEEP;
+    };
+    return op_writes(desc_.FrontFace) || op_writes(desc_.BackFace);
+  }
 
 private:
   const D3D11_DEPTH_STENCIL_DESC desc_;
@@ -558,15 +629,12 @@ private:
   WMT::Reference<WMT::DepthStencilState> state_default_;
   WMT::Reference<WMT::DepthStencilState> state_stencil_disabled_;
   WMT::Reference<WMT::DepthStencilState> state_depthstencil_disabled_;
-  bool writes_depth_;
-  bool writes_stencil_;
 };
 
 template <>
 HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
     CreateStateObject(const D3D11_DEPTH_STENCIL_DESC *pDesc,
                       IMTLD3D11DepthStencilState **ppDepthStencilState) {
-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
   InitReturnPtr(ppDepthStencilState);
 
   // TODO: validation
@@ -576,8 +644,17 @@ HRESULT StateObjectCache<D3D11_DEPTH_STENCIL_DESC, IMTLD3D11DepthStencilState>::
   if (!ppDepthStencilState)
     return S_FALSE;
 
-  if (cache.contains(*pDesc)) {
-    cache.at(*pDesc)->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
+  {
+    std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cache);
+    if (auto it = cache.find(*pDesc); it != cache.end()) {
+      it->second->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
+      return S_OK;
+    }
+  }
+
+  std::unique_lock<dxmt::shared_mutex> lock(mutex_cache);
+  if (auto it = cache.find(*pDesc); it != cache.end()) {
+    it->second->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
     return S_OK;
   }
 
@@ -663,7 +740,6 @@ template <>
 HRESULT StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>::
     CreateStateObject(const D3D11_RASTERIZER_DESC2 *pRasterizerDesc,
                       IMTLD3D11RasterizerState **ppRasterizerState) {
-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
   InitReturnPtr(ppRasterizerState);
 
   // TODO: validate
@@ -673,8 +749,17 @@ HRESULT StateObjectCache<D3D11_RASTERIZER_DESC2, IMTLD3D11RasterizerState>::
   if (!ppRasterizerState)
     return S_FALSE;
 
-  if (cache.contains(*pRasterizerDesc)) {
-    cache.at(*pRasterizerDesc)->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
+  {
+    std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cache);
+    if (auto it = cache.find(*pRasterizerDesc); it != cache.end()) {
+      it->second->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
+      return S_OK;
+    }
+  }
+
+  std::unique_lock<dxmt::shared_mutex> lock(mutex_cache);
+  if (auto it = cache.find(*pRasterizerDesc); it != cache.end()) {
+    it->second->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
     return S_OK;
   }
 
@@ -690,8 +775,6 @@ HRESULT
 StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
     const D3D11_SAMPLER_DESC *pSamplerDesc,
     D3D11SamplerState **ppSamplerState) {
-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
-
   InitReturnPtr(ppSamplerState);
 
   if (pSamplerDesc == nullptr)
@@ -704,8 +787,17 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
   if (!ppSamplerState)
     return S_FALSE;
 
-  if (cache.contains(*pSamplerDesc)) {
-    cache.at(*pSamplerDesc)->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
+  {
+    std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cache);
+    if (auto it = cache.find(*pSamplerDesc); it != cache.end()) {
+      it->second->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
+      return S_OK;
+    }
+  }
+
+  std::unique_lock<dxmt::shared_mutex> lock(mutex_cache);
+  if (auto it = cache.find(*pSamplerDesc); it != cache.end()) {
+    it->second->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
     return S_OK;
   }
 
@@ -804,7 +896,6 @@ HRESULT
 StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
     const D3D11_BLEND_DESC1 *pBlendStateDesc,
     IMTLD3D11BlendState **ppBlendState) {
-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
   InitReturnPtr(ppBlendState);
 
   if (!pBlendStateDesc)
@@ -826,9 +917,22 @@ StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState>::CreateStateObject(
       bool(desc_normalized.AlphaToCoverageEnable);
   desc_normalized.IndependentBlendEnable =
       bool(desc_normalized.IndependentBlendEnable);
+  for (unsigned i = 0; i < 8; ++i) {
+    desc_normalized.RenderTarget[i].BlendEnable = bool(desc_normalized.RenderTarget[i].BlendEnable);
+    desc_normalized.RenderTarget[i].LogicOpEnable = bool(desc_normalized.RenderTarget[i].LogicOpEnable);
+  }
 
-  if (cache.contains(desc_normalized)) {
-    cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
+  {
+    std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cache);
+    if (auto it = cache.find(desc_normalized); it != cache.end()) {
+      it->second->QueryInterface(IID_PPV_ARGS(ppBlendState));
+      return S_OK;
+    }
+  }
+
+  std::unique_lock<dxmt::shared_mutex> lock(mutex_cache);
+  if (auto it = cache.find(desc_normalized); it != cache.end()) {
+    it->second->QueryInterface(IID_PPV_ARGS(ppBlendState));
     return S_OK;
   }
 

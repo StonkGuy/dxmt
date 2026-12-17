@@ -9,29 +9,29 @@ DynamicBuffer::DynamicBuffer(Buffer *buffer, Flags<BufferAllocationFlag> flags) 
 
 void
 DynamicBuffer::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
+  refcount_.fetch_add(1u, std::memory_order_relaxed);
 };
 
 void
 DynamicBuffer::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+    std::atomic_thread_fence(std::memory_order_acquire);
     delete this;
+  }
 };
 
 Rc<BufferAllocation>
 DynamicBuffer::allocate(uint64_t coherent_seq_id) {
   std::lock_guard<dxmt::mutex> lock(mutex_);
+  constexpr uint64_t kIdleTrimChunks = 120;
   Rc<BufferAllocation> ret;
-  for (;;) {
-    if (fifo.empty()) {
-      break;
-    }
-    auto &entry = fifo.front();
-    if (entry.will_free_at > coherent_seq_id) {
-      break;
-    }
-    auto alloc = std::move(entry.allocation);
-    fifo.pop_front();
+  for (size_t i = fifo.size(); i > 0;) {
+    size_t idx = i - 1;
+    i = idx;
+    if (fifo[idx].will_free_at > coherent_seq_id)
+      continue;
+    auto alloc = std::move(fifo[idx].allocation);
+    fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
     if (alloc->flags().test(BufferAllocationFlag::ExternalShm)) {
       continue;
     }
@@ -39,11 +39,16 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id) {
     break;
   }
   while (fifo.size() > 2 && fifo.front().will_free_at <= coherent_seq_id &&
-         (coherent_seq_id - fifo.front().will_free_at) > 120) {
+         (coherent_seq_id - fifo.front().will_free_at) > kIdleTrimChunks) {
     fifo.pop_front();
   }
-  if (!ret.ptr())
-    ret = buffer->allocate(flags_);
+  if (!ret.ptr()) {
+    auto alloc_flags = flags_;
+    alloc_flags.set(BufferAllocationFlag::NoZeroInit);
+    if (alloc_flags.test(BufferAllocationFlag::SuballocateFromOnePage) && buffer->length() <= 16384)
+      alloc_flags.set(BufferAllocationFlag::SuballocLargeSlab);
+    ret = buffer->allocate(alloc_flags);
+  }
   return ret;
 }
 
@@ -85,37 +90,39 @@ DynamicLinearTexture::DynamicLinearTexture(Texture *texture, Flags<TextureAlloca
 
 void
 DynamicLinearTexture::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
+  refcount_.fetch_add(1u, std::memory_order_relaxed);
 };
 
 void
 DynamicLinearTexture::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+    std::atomic_thread_fence(std::memory_order_acquire);
     delete this;
+  }
 };
 
 Rc<TextureAllocation>
 DynamicLinearTexture::allocate(uint64_t coherent_seq_id) {
   std::lock_guard<dxmt::mutex> lock(mutex_);
+  constexpr uint64_t kIdleTrimChunks = 120;
   Rc<TextureAllocation> ret;
-  for (;;) {
-    if (fifo.empty()) {
+  for (size_t i = fifo.size(); i > 0; i--) {
+    size_t idx = i - 1;
+    if (fifo[idx].will_free_at <= coherent_seq_id) {
+      ret = std::move(fifo[idx].allocation);
+      fifo.erase(fifo.begin() + static_cast<std::ptrdiff_t>(idx));
       break;
     }
-    auto &entry = fifo.front();
-    if (entry.will_free_at > coherent_seq_id) {
-      break;
-    }
-    ret = std::move(entry.allocation);
-    fifo.pop_front();
-    break;
   }
   while (fifo.size() > 2 && fifo.front().will_free_at <= coherent_seq_id &&
-         (coherent_seq_id - fifo.front().will_free_at) > 120) {
+         (coherent_seq_id - fifo.front().will_free_at) > kIdleTrimChunks) {
     fifo.pop_front();
   }
-  if (!ret.ptr())
-    ret = texture->allocate(flags_);
+  if (!ret.ptr()) {
+    auto alloc_flags = flags_;
+    alloc_flags.set(TextureAllocationFlag::NoZeroInit);
+    ret = texture->allocate(alloc_flags);
+  }
   return ret;
 }
 

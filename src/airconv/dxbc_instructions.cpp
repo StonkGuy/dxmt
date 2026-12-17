@@ -570,11 +570,22 @@ Instruction readInstruction(
   ShaderInfo &shader_info, uint32_t phase
 ) {
   // HACK: ENB will access temp register out of range
+  if (phase != ~0u)
+    assert(shader_info.phases.size() > phase);
+  uint32_t &temp_count =
+    phase != ~0u ? shader_info.phases[phase].tempRegisterCount : shader_info.tempRegisterCount;
   for (unsigned i = 0; i < Inst.NumOperands(); i++) {
     auto &O = Inst.Operand(i);
     if (O.OperandType() == microsoft::D3D10_SB_OPERAND_TYPE_TEMP) {
-      shader_info.tempRegisterCount =
-        std::max(shader_info.tempRegisterCount, O.RegIndex(0) + 1);
+      temp_count = std::max(temp_count, O.RegIndex(0) + 1);
+    }
+    for (unsigned d = 0; d < (unsigned)O.OperandIndexDimension(); d++) {
+      auto index_type = O.OperandIndexType(d);
+      if ((index_type == microsoft::D3D10_SB_OPERAND_INDEX_RELATIVE ||
+           index_type == microsoft::D3D10_SB_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE) &&
+          O.OperandIndex(d)->m_RelRegType == microsoft::D3D10_SB_OPERAND_TYPE_TEMP) {
+        temp_count = std::max(temp_count, O.OperandIndex(d)->m_RelIndex + 1);
+      }
     }
   }
   using namespace microsoft;

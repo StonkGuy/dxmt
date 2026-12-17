@@ -29,6 +29,7 @@
 
 struct dxmt_evt_core {
   _Atomic uint32_t refs;
+  _Atomic int has_pipe;
   int manual_reset; /* immutable after creation */
   int kq;           /* the signaled state; immutable after creation */
   pthread_mutex_t pipe_mtx;
@@ -126,6 +127,10 @@ event_ensure_pipe(struct dxmt_evt_core *c) {
   set_cloexec_nonblock(fds[1]);
   c->pipe_r = fds[0];
   c->pipe_w = fds[1];
+  /* Publish pipe existence with seq_cst before peeking signaled state so any
+   * concurrent signal/clear/auto-reset wait either observes has_pipe == 1 and
+   * updates the pipe under pipe_mtx, or runs before this peek. */
+  atomic_store_explicit(&c->has_pipe, 1, memory_order_seq_cst);
   /* Prime the pipe if the event is already signaled so a dup taken after
    * the signal still reports readable. */
   if (event_peek_signaled(c))
@@ -139,6 +144,8 @@ event_signal_core(struct dxmt_evt_core *c) {
   struct kevent ev;
   EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
   kevent(c->kq, &ev, 1, NULL, 0, NULL);
+  if (atomic_load_explicit(&c->has_pipe, memory_order_seq_cst) == 0)
+    return;
   /* Trigger is set; take the lock only to poke the pipe.  A first-dup that
    * publishes the pipe after this trigger observes it via its post-creation
    * peek, so the token is never lost. */
@@ -153,6 +160,8 @@ event_clear_core(struct dxmt_evt_core *c) {
   EV_SET(&ev, 1, EVFILT_USER, EV_DELETE, 0, 0, NULL);
   kevent(c->kq, &ev, 1, NULL, 0, NULL);
   event_register(c->kq, c->manual_reset);
+  if (atomic_load_explicit(&c->has_pipe, memory_order_seq_cst) == 0)
+    return;
   pthread_mutex_lock(&c->pipe_mtx);
   pipe_drain(c->pipe_r);
   pthread_mutex_unlock(&c->pipe_mtx);
@@ -190,6 +199,7 @@ dxmt_event_create(int manual_reset, int initial_state) {
     return NULL;
   }
   atomic_store_explicit(&c->refs, 1, memory_order_relaxed);
+  atomic_store_explicit(&c->has_pipe, 0, memory_order_relaxed);
   c->manual_reset = manual_reset != 0;
   c->kq = kq;
   pthread_mutex_init(&c->pipe_mtx, NULL);
@@ -274,7 +284,8 @@ dxmt_event_wait(void *handle, uint64_t timeout_ns) {
        * after our kevent consumed the trigger; if the event is signaled
        * again already, put a token back so the exported fd stays in
        * sync with the kqueue state. */
-      if (!e->core->manual_reset) {
+      if (!e->core->manual_reset &&
+          atomic_load_explicit(&e->core->has_pipe, memory_order_seq_cst) != 0) {
         pthread_mutex_lock(&e->core->pipe_mtx);
         pipe_drain(e->core->pipe_r);
         if (event_peek_signaled(e->core))

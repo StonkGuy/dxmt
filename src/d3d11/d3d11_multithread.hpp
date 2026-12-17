@@ -1,19 +1,33 @@
 #pragma once
 #include "d3d11_4.h"
+#include "util_likely.hpp"
 #include <atomic>
 
 namespace dxmt {
 
 class d3d11_device_mutex {
 public:
-  void lock();
-  void unlock() noexcept;
+  void
+  lock() {
+    if (likely(!protected_.load(std::memory_order_acquire)))
+      return;
+    lock_slow();
+  }
+  void
+  unlock() noexcept {
+    if (likely(!protected_.load(std::memory_order_acquire) && owner_.load(std::memory_order_relaxed) == 0))
+      return;
+    unlock_slow();
+  }
 
   bool set_protected(bool Protected);
   bool get_protected();
 
 private:
-  bool protected_ = false;
+  void lock_slow();
+  void unlock_slow() noexcept;
+
+  std::atomic<bool> protected_{false};
   std::atomic_uint32_t owner_ = 0;
   uint32_t counter_ = 0;
 };

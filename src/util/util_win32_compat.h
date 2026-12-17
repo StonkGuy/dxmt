@@ -7,6 +7,9 @@
 #include "log/log.hpp"
 
 #define THREAD_PRIORITY_TIME_CRITICAL 15
+#define THREAD_PRIORITY_ABOVE_NORMAL 1
+#define THREAD_PRIORITY_NORMAL 0
+#define THREAD_PRIORITY_BELOW_NORMAL (-1)
 
 inline HANDLE GetCurrentProcess() {
   dxmt::Logger::warn("GetCurrentProcess not implemented.");

@@ -6,11 +6,51 @@
 #include "d3d11_resource.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 using namespace dxmt;
+
+namespace {
+
+uint64_t
+GetDeviceMaxTextureBufferAlignment(WMT::Device mtl) {
+  static std::atomic<obj_handle_t> cached_dev{NULL_OBJECT_HANDLE};
+  static std::atomic<uint64_t> cached_align{0};
+  const obj_handle_t handle = mtl.handle;
+  if (handle == NULL_OBJECT_HANDLE)
+    return 16ull;
+  if (cached_dev.load(std::memory_order_acquire) == handle)
+    return cached_align.load(std::memory_order_relaxed);
+
+  static dxmt::mutex cache_mutex;
+  static std::unordered_map<obj_handle_t, uint64_t> cache_map;
+  std::lock_guard<dxmt::mutex> lock(cache_mutex);
+  auto it = cache_map.find(handle);
+  if (it != cache_map.end())
+    return it->second;
+
+  uint64_t align_req = std::max<uint64_t>({
+      mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatR8Uint),
+      mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatR16Uint),
+      mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatR32Uint),
+      mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatRG32Uint),
+      mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatRGBA32Float),
+      16ull,
+  });
+  cache_map.emplace(handle, align_req);
+  if (cached_dev.load(std::memory_order_relaxed) == NULL_OBJECT_HANDLE) {
+    cached_align.store(align_req, std::memory_order_relaxed);
+    cached_dev.store(handle, std::memory_order_release);
+  }
+  return align_req;
+}
+
+} // namespace
 
 extern "C" {
 
@@ -88,15 +128,7 @@ dxmt_buffer_import_shm(void *device, void *resource, int fd, uint64_t offset, ui
   const uint64_t delta = offset - map_floor;
 
   if (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS)) {
-    auto mtl = mtl_dev->GetMTLDevice();
-    uint64_t align_req = std::max<uint64_t>({
-        mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatR8Uint),
-        mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatR16Uint),
-        mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatR32Uint),
-        mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatRG32Uint),
-        mtl.minimumTextureBufferAlignmentForPixelFormat(WMTPixelFormatRGBA32Float),
-        16ull,
-    });
+    uint64_t align_req = GetDeviceMaxTextureBufferAlignment(mtl_dev->GetMTLDevice());
     if ((delta % align_req) != 0)
       return E_INVALIDARG;
   }

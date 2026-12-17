@@ -77,6 +77,7 @@ struct D3D11ShaderStageState {
   SamplerBindingSet Samplers;
   ConstantBufferBindingSet ConstantBuffers;
   Com<IMTLD3D11Shader> Shader;
+  ID3D11DeviceChild *RawShaderPointer = nullptr;
 };
 
 struct VERTEX_BUFFER_B {
@@ -114,11 +115,11 @@ struct D3D11OutputMergerStageState {
   UINT MinUAVBinding = D3D11_1_UAV_SLOT_COUNT;
   UINT MaxUAVBinding = 0;
 
-  IMTLD3D11DepthStencilState* DepthStencilState;
+  IMTLD3D11DepthStencilState* DepthStencilState = nullptr;
   UINT StencilRef;
 
-  IMTLD3D11BlendState* BlendState;
-  FLOAT BlendFactor[4];
+  IMTLD3D11BlendState* BlendState = nullptr;
+  FLOAT BlendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 
   UINT SampleMask = 0xffffffff;
 
@@ -144,6 +145,7 @@ template <> struct redundant_binding_trait<STREAM_OUTPUT_BUFFER_B> {
 
 struct D3D11StreamOutputStageState {
   BindingSet<STREAM_OUTPUT_BUFFER_B, 4> Targets;
+  uint32_t VerticesPerInstance = 0;
 };
 
 struct D3D11RasterizerStageState {
@@ -154,7 +156,7 @@ struct D3D11RasterizerStageState {
   viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
   UINT NumScissorRects;
   UINT NumViewports;
-  IMTLD3D11RasterizerState* RasterizerState;
+  IMTLD3D11RasterizerState* RasterizerState = nullptr;
 };
 
 template <typename T> class D3D11StagesState: public std::array<T, 6> {

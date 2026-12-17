@@ -26,6 +26,7 @@
 #include "dxmt_command_list.hpp"
 #include "dxmt_context.hpp"
 #include "dxmt_counter.hpp"
+#include "dxmt_event_seq_mirror.hpp"
 #include "dxmt_occlusion_query.hpp"
 #include "dxmt_resource_initializer.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
@@ -44,7 +45,7 @@ namespace dxmt {
 
 template <typename T> class moveonly_list {
 public:
-  moveonly_list(T *storage, size_t size) : storage(storage), size_(size) {
+  moveonly_list(T *storage, size_t size) : storage(storage), size_(storage ? size : 0) {
     for (unsigned i = 0; i < size_; i++) {
       new (storage + i) T();
     }
@@ -102,11 +103,12 @@ public:
 
   inline void *
   allocate_cpu_heap(size_t size, size_t alignment) {
-    std::uintptr_t cur = reinterpret_cast<std::uintptr_t>(cpu_cursor_);
-    std::uintptr_t aligned = (cur + alignment - 1) & ~(alignment - 1);
-    std::uintptr_t next = aligned + size;
-    if (likely(next <= reinterpret_cast<std::uintptr_t>(cpu_end_))) {
-      cpu_cursor_ = reinterpret_cast<char *>(next);
+    const uintptr_t cur = reinterpret_cast<uintptr_t>(cpu_cursor_);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(cpu_end_);
+    const uintptr_t mask = alignment - 1;
+    const uintptr_t aligned = (cur + mask) & ~mask;
+    if (likely(aligned >= cur && aligned <= end && size <= end - aligned)) {
+      cpu_cursor_ = reinterpret_cast<char *>(aligned + size);
       return reinterpret_cast<void *>(aligned);
     }
     return allocate_cpu_heap_slow(size, alignment);
@@ -144,9 +146,9 @@ public:
 
 private:
   CommandQueue *queue;
+  WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
   char *cpu_cursor_ = nullptr;
   char *cpu_end_ = nullptr;
-  WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
   
   CommandList<ArgumentEncodingContext> list_enc;
   AllocationRefTracking ref_tracker;
@@ -162,9 +164,9 @@ public:
     readback = {};
     list_enc.reset();
     ref_tracker.clear();
+    attached_cmdbuf = nullptr;
     cpu_cursor_ = nullptr;
     cpu_end_ = nullptr;
-    attached_cmdbuf = nullptr;
   }
 };
 
@@ -180,9 +182,14 @@ private:
   std::atomic_uint64_t ready_for_encode = 1; // we start from 1, so 0 is always coherent
   std::atomic_uint64_t ready_for_commit = 1;
   std::atomic_uint64_t chunk_ongoing = 0;
+  uint64_t pending_chunk_event_id_ = 0;
   CpuFence cpu_coherent;
+  EventSeqMirror signaled_event_seq;
   CpuFence frame_latency_fence_;
   std::atomic_bool stopped;
+  /* The threads left their loops (~CommandQueue wakes them until then) */
+  std::atomic_bool encode_exited = false;
+  std::atomic_bool finish_exited = false;
 
   std::array<CommandChunk, kCommandChunkCount> chunks;
   uint64_t encoder_seq = 1;
@@ -196,7 +203,8 @@ private:
   dxmt::thread finishThread;
   WMT::Device device;
   WMT::Reference<WMT::CommandQueue> commandQueue;
-  ResidencySetTracker residency_tracker;
+  Rc<ResidencySetTracker> residency_set;
+  Rc<VisibilityBufferPool> visibility_pool_;
 
   obj_handle_t shared_event_listener;
   dxmt::thread event_listener_thread;
@@ -219,7 +227,6 @@ public:
   ArgumentEncodingContext argument_encoding_ctx;
   WMT::Reference<WMT::SharedEvent> event;
   std::uint64_t current_event_seq_id = 0;
-  std::uint64_t pending_chunk_event_id_ = 0;
   FrameStatisticsContainer statistics;
   ResourceInitializer initializer;
   CounterPool counter_pool;
@@ -262,9 +269,10 @@ public:
   };
 
 
+  /* what `event` has reached, as far as finished chunks show (never ahead of it, see EventSeqMirror) */
   uint64_t
   SignaledEventSeqId() {
-    return event.signaledValue();
+    return signaled_event_seq.signaledValue();
   };
 
   obj_handle_t GetSharedEventListener() {
@@ -312,10 +320,15 @@ public:
     cpu_coherent.wait(seq);
   };
 
-  std::tuple<WMT::Buffer, uint64_t>
+  std::tuple<void *, WMT::Buffer, uint64_t>
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
-    return {block.buffer, offset};
+    return {block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr, block.buffer, offset};
+  }
+
+  bool
+  IsStagingBufferManaged() const noexcept {
+    return staging_allocator.allocator().is_managed();
   }
 
   std::pair<WMT::Buffer, uint64_t>
@@ -333,17 +346,22 @@ public:
   std::tuple<void *, WMT::Buffer, uint64_t>
   AllocateArgumentBuffer(uint64_t seq, size_t size) {
     auto [block, offset] = argbuf_allocator.allocate(seq, cpu_coherent.signaledValue(), size, 64);
-    return {ptr_add(block.mapped_address, offset), block.buffer, offset};
+    return {block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr, block.buffer, offset};
   }
 
   void *
   AllocateCommandData(size_t size, size_t alignment) {
     auto [block, offset] =
         cpu_command_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
+    if (unlikely(!block.ptr))
+      return nullptr;
     return ptr_add(block.ptr, offset);
   }
 
-  ResidencySetTracker &residencyTracker() { return residency_tracker; }
+  Rc<VisibilityBufferPool>
+  visibilityBufferPool() const {
+    return visibility_pool_;
+  }
 
   void Retain(uint64_t seq, Allocation *allocation);
 };

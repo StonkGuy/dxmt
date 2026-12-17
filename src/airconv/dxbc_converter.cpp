@@ -16,6 +16,7 @@
 #include <bit>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "dxil_converter.hpp"
@@ -144,29 +145,30 @@ void setup_tgsm(
   }
 }
 
+static void init_temp_allocas(
+  register_file &temp, uint32_t temp_register_count,
+  llvm::Type *int_ty, llvm::IRBuilder<> &builder
+) {
+  const uint32_t total = 4 * temp_register_count;
+  temp.temp_allocas.resize(total);
+  for (uint32_t i = 0; i < total; i++) {
+    temp.temp_allocas[i] = builder.CreateAlloca(int_ty);
+  }
+}
+
 void setup_temp_register(
   const ShaderInfo *shader_info, io_binding_map &resource_map,
   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
 ) {
-  resource_map.temp.ptr_int4 = builder.CreateAlloca(
-    llvm::ArrayType::get(types._int, 4 * shader_info->tempRegisterCount)
-  );
-  resource_map.temp.ptr_float4 = builder.CreateBitCast(
-    resource_map.temp.ptr_int4,
-    llvm::ArrayType::get(types._float, 4 * shader_info->tempRegisterCount)
-      ->getPointerTo()
+  init_temp_allocas(
+    resource_map.temp, shader_info->tempRegisterCount, types._int, builder
   );
   for (auto &phase : shader_info->phases) {
     resource_map.phases.push_back({});
     auto &phase_temp = resource_map.phases.back();
 
-    phase_temp.temp.ptr_int4 = builder.CreateAlloca(
-      llvm::ArrayType::get(types._int, 4 * phase.tempRegisterCount)
-    );
-    phase_temp.temp.ptr_float4 = builder.CreateBitCast(
-      phase_temp.temp.ptr_int4,
-      llvm::ArrayType::get(types._float, 4 * phase.tempRegisterCount)
-        ->getPointerTo()
+    init_temp_allocas(
+      phase_temp.temp, phase.tempRegisterCount, types._int, builder
     );
 
     for (auto &[idx, info] : phase.indexableTempRegisterCounts) {
@@ -324,16 +326,12 @@ llvm::Error convert_dxbc_pixel_shader(
   bool pso_dual_source_blending = false;
   bool pso_disable_depth_output = false;
   uint32_t pso_unorm_output_reg_mask = 0;
-  uint32_t pso_uint_output_reg_mask = 0;
-  uint32_t pso_sint_output_reg_mask = 0;
   uint32_t *pso_pixel_formats = nullptr;
   SM50_SHADER_PSO_PIXEL_SHADER_DATA *pso_data = nullptr;
   if (args_get_data<SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_PSO_PIXEL_SHADER_DATA>(pArgs, &pso_data)) {
     pso_dual_source_blending = pso_data->dual_source_blending;
     pso_disable_depth_output = pso_data->disable_depth_output;
     pso_unorm_output_reg_mask = pso_data->unorm_output_reg_mask;
-    pso_uint_output_reg_mask = pso_data->uint_output_reg_mask;
-    pso_sint_output_reg_mask = pso_data->sint_output_reg_mask;
     pso_sample_mask = pso_data->sample_mask;
     pso_pixel_formats = pso_data->pixel_formats;
   }
@@ -359,8 +357,6 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.disable_depth_output = pso_disable_depth_output;
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
-    sig_ctx.uint_output_reg_mask = pso_uint_output_reg_mask;
-    sig_ctx.sint_output_reg_mask = pso_sint_output_reg_mask;
     sig_ctx.pso_sample_mask = pso_sample_mask;
     if (pso_pixel_formats)
       memcpy(sig_ctx.pixel_formats, pso_pixel_formats, sizeof(sig_ctx.pixel_formats));
@@ -624,6 +620,8 @@ llvm::Error convert_dxbc_vertex_shader(
   if (vertex_so) {
     auto bv = func_signature.DefineInput(air::InputBaseVertex{});
     auto vid = func_signature.DefineInput(air::InputVertexID{});
+    auto bi = func_signature.DefineInput(air::InputBaseInstance{});
+    auto iid = func_signature.DefineInput(air::InputInstanceID{});
     auto so_table = func_signature.DefineInput(air::ArgumentBindingBuffer{
       .buffer_size = {},
       .location_index = SM50_BINDING_INDEX_STREAM_OUTPUT0,
@@ -635,7 +633,7 @@ llvm::Error convert_dxbc_vertex_shader(
       .raster_order_group = {}
     });
     epilogue.Add([=](llvm::Value *value, IOHelper &io) -> llvm::Expected<llvm::Value *> {
-      return io.PopulateOutputStreamOutput(value, vertex_so, bv, vid, so_table);
+      return io.PopulateOutputStreamOutput(value, vertex_so, bv, vid, bi, iid, so_table);
     });
   }
 
@@ -851,25 +849,64 @@ llvm::Error convertDXBC(
 };
 } // namespace dxmt::dxbc
 
-bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
+static bool CheckGSBBIsPassThroughImpl(
+  dxmt::dxbc::BasicBlock *bb, uint32_t &emit_count,
+  std::unordered_set<dxmt::dxbc::BasicBlock *> &visited
+) {
   using namespace dxmt::dxbc;
+  if (!bb || !visited.insert(bb).second)
+    return false;
   if (bb->instructions.any(patterns{
-        [](InstNop &) { return false; }, [](InstMov &mov) { return false; },
-        [](InstEmit &) { return false; }, [](InstCut &) { return false; },
+        [](InstNop &) { return false; },
+        [](InstMov &mov) {
+          if (mov._.saturate)
+            return true;
+          auto *dst = std::get_if<DstOperandOutput>(&mov.dst);
+          if (!dst)
+            return true;
+          auto check_swizzle = [&](Swizzle swizzle) {
+            for (uint8_t c = 0; c < 4; c++) {
+              if ((dst->_.mask & (1u << c)) && swizzle[c] != (int32_t)c)
+                return false;
+            }
+            return true;
+          };
+          if (auto *src = std::get_if<SrcOperandInput>(&mov.src)) {
+            return src->regid != dst->regid || src->_.abs || src->_.neg || !check_swizzle(src->_.swizzle);
+          }
+          if (auto *src_icp = std::get_if<SrcOperandInputICP>(&mov.src)) {
+            auto *cpid = std::get_if<uint32_t>(&src_icp->cpid);
+            auto *regid = std::get_if<uint32_t>(&src_icp->regid);
+            return !cpid || *cpid != 0 || !regid || *regid != dst->regid ||
+                   src_icp->_.abs || src_icp->_.neg || !check_swizzle(src_icp->_.swizzle);
+          }
+          return true;
+        },
+        [&](InstEmit &) {
+          ++emit_count;
+          return emit_count > 1;
+        },
+        [](InstCut &) { return false; },
         [](auto &) { return true; }
       }))
     return false;
 
   return std::visit(
     patterns{
-      [](dxmt::dxbc::BasicBlockReturn) { return true; },
-      [](dxmt::dxbc::BasicBlockUnconditionalBranch uncond) {
-        return CheckGSBBIsPassThrough(uncond.target);
+      [&](dxmt::dxbc::BasicBlockReturn) { return emit_count == 1; },
+      [&](dxmt::dxbc::BasicBlockUnconditionalBranch uncond) {
+        return CheckGSBBIsPassThroughImpl(uncond.target, emit_count, visited);
       },
       [](auto) { return false; }
     },
     bb->target
   );
+}
+
+bool CheckGSBBIsPassThrough(dxmt::dxbc::BasicBlock *bb) {
+  uint32_t emit_count = 0;
+  std::unordered_set<dxmt::dxbc::BasicBlock *> visited;
+  return CheckGSBBIsPassThroughImpl(bb, emit_count, visited);
 }
 
 bool CheckGSSignatureIsPassThrough(
@@ -1072,21 +1109,60 @@ AIRCONV_API int SM50Initialize(
     if (srv.resource_type == ResourceType::NonApplicable) {
       flags |= MTL_SM50_SHADER_ARGUMENT_ELEMENT_WIDTH |
                MTL_SM50_SHADER_ARGUMENT_BUFFER;
-    } else if (srv.resource_type == ResourceType::TextureBuffer) {
-      flags |= MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET |
-               MTL_SM50_SHADER_ARGUMENT_TEXTURE;
     } else {
-      flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP |
-               MTL_SM50_SHADER_ARGUMENT_TEXTURE;
-      switch (srv.resource_type) {
-      case ResourceType::Texture1DArray:
-      case ResourceType::Texture2DArray:
-      case ResourceType::Texture2DMultisampledArray:
-      case ResourceType::TextureCubeArray:
-        flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY;
-        break;
-      default:
-        break;
+      if (srv.resource_type == ResourceType::TextureBuffer) {
+        flags |= MTL_SM50_SHADER_ARGUMENT_TBUFFER_OFFSET |
+                 MTL_SM50_SHADER_ARGUMENT_TEXTURE |
+                 MTL_SM50_SHADER_ARGUMENT_TEX_BUFFER;
+      } else {
+        flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP |
+                 MTL_SM50_SHADER_ARGUMENT_TEXTURE;
+        switch (srv.resource_type) {
+        case ResourceType::Texture1D:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_1D;
+          break;
+        case ResourceType::Texture1DArray:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_1D_ARRAY;
+          break;
+        case ResourceType::Texture2D:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_2D;
+          break;
+        case ResourceType::Texture2DArray:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_2D_ARRAY;
+          break;
+        case ResourceType::Texture2DMultisampled:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_2D_MS;
+          break;
+        case ResourceType::Texture2DMultisampledArray:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_2D_MS_ARRAY;
+          break;
+        case ResourceType::Texture3D:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_3D;
+          break;
+        case ResourceType::TextureCube:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_CUBE;
+          break;
+        case ResourceType::TextureCubeArray:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY | MTL_SM50_SHADER_ARGUMENT_TEX_CUBE_ARRAY;
+          break;
+        default:
+          break;
+        }
+      }
+      if (srv.compared) {
+        flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_DEPTH;
+      } else {
+        switch (srv.scaler_type) {
+        case ScalerDataType::Uint:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_UINT;
+          break;
+        case ScalerDataType::Int:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_SINT;
+          break;
+        default:
+          flags |= MTL_SM50_SHADER_ARGUMENT_TEX_SCALAR_FLOAT;
+          break;
+        }
       }
     }
     if (srv.read || srv.sampled || srv.compared) {
@@ -1249,6 +1325,9 @@ AIRCONV_API int SM50Initialize(
     if (sm50_shader->shader_type == microsoft::D3D10_SB_GEOMETRY_SHADER) {
       if (binding_cbuffer_mask || binding_sampler_mask || binding_uav_mask || binding_srv_hi_mask ||
           binding_srv_lo_mask ||
+          sm50_shader->gs_instance_count != 1 ||
+          sm50_shader->gs_input_primitive != microsoft::D3D10_SB_PRIMITIVE_POINT ||
+          sm50_shader->gs_output_topology != microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST ||
           !(CheckGSBBIsPassThrough(sm50_shader->entry()) &&
             CheckGSSignatureIsPassThrough(inputParser, outputParser, pRefl->GeometryShader.Data))) {
         pRefl->GeometryShader.GSPassThrough = ~0u;
@@ -1258,8 +1337,6 @@ AIRCONV_API int SM50Initialize(
     if (sm50_shader->shader_type == microsoft::D3D10_SB_PIXEL_SHADER) {
       pRefl->PixelShader.ValidRenderTargets = sm50_shader->pso_valid_output_reg_mask;
       pRefl->PixelShader.HasCoverageOutput = sm50_shader->ps_has_coverage_output;
-      pRefl->PixelShader.UintOutputRegisterMask = sm50_shader->ps_output_declared_uint_mask;
-      pRefl->PixelShader.SintOutputRegisterMask = sm50_shader->ps_output_declared_sint_mask;
     }
     pRefl->NumOutputElement = sm50_shader->max_output_register;
     pRefl->ArgumentTableQwords = binding_table.Size();
@@ -1331,7 +1408,9 @@ AIRCONV_API int SM50Compile(
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
 
-  runOptimizationPasses(*pModule);
+  runOptimizationPasses(
+    *pModule, shader_info.use_msad || shader_info.use_samplepos
+  );
 
   // Serialize AIR
   auto compiled = new SM50CompiledBitcodeInternal();
@@ -1371,7 +1450,9 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
 
   context.setOpaquePointers(false);
 
-  auto &shader_info =
+  const auto &vs_info =
+    ((dxmt::dxbc::SM50ShaderInternal *)pVertexShader)->shader_info;
+  const auto &hs_info =
     ((dxmt::dxbc::SM50ShaderInternal *)pHullShader)->shader_info;
 
   auto pModule = std::make_unique<Module>("shader.air", context);
@@ -1385,13 +1466,13 @@ AIRCONV_API int SM50CompileTessellationPipelineHull(
     SM50_RETURN_ERROR(errorObj, ppError, 1);
   }
 
-  if (shader_info.use_msad)
+  if (vs_info.use_msad || hs_info.use_msad)
     linkMSAD(*pModule);
-  if (shader_info.use_samplepos)
+  if (vs_info.use_samplepos || hs_info.use_samplepos)
     linkSamplePos(*pModule);
   linkTessellation(*pModule);
 
-  runOptimizationPasses(*pModule);
+  runOptimizationPasses(*pModule, true);
 
   // Serialize AIR
   auto compiled = new SM50CompiledBitcodeInternal();
@@ -1452,7 +1533,7 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
     linkSamplePos(*pModule);
   linkTessellation(*pModule);
   
-  runOptimizationPasses(*pModule);
+  runOptimizationPasses(*pModule, true);
 
   // Serialize AIR
   auto compiled = new SM50CompiledBitcodeInternal();
@@ -1492,7 +1573,7 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
 
   context.setOpaquePointers(false);
 
-  auto &shader_info = ((dxmt::dxbc::SM50ShaderInternal *)pGeometryShader)->shader_info;
+  auto &shader_info = ((dxmt::dxbc::SM50ShaderInternal *)pVertexShader)->shader_info;
 
   auto pModule = std::make_unique<Module>("shader.air", context);
   initializeModule(*pModule);
@@ -1511,7 +1592,9 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
 
-  runOptimizationPasses(*pModule);
+  runOptimizationPasses(
+    *pModule, shader_info.use_msad || shader_info.use_samplepos
+  );
 
   // Serialize AIR
   auto compiled = new SM50CompiledBitcodeInternal();
@@ -1571,7 +1654,9 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
   if (shader_info.use_samplepos)
     linkSamplePos(*pModule);
   
-  runOptimizationPasses(*pModule);
+  runOptimizationPasses(
+    *pModule, shader_info.use_msad || shader_info.use_samplepos
+  );
 
   // Serialize AIR
   auto compiled = new SM50CompiledBitcodeInternal();
@@ -1602,6 +1687,8 @@ AIRCONV_API void SM50DestroyBitcode(sm50_bitcode_t pBitcode) {
 }
 
 AIRCONV_API size_t SM50GetErrorMessage(sm50_error_t pError, char *pBuffer, size_t BufferSize) {
+  if (!pError || !pBuffer || BufferSize == 0)
+    return 0;
   auto pInternal = (dxmt::dxbc::SM50ErrorInternal *)pError;
   auto str_len = std::min(pInternal->buf.size(), BufferSize - 1);
   memcpy(pBuffer, pInternal->buf.data(), str_len);

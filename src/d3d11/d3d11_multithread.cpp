@@ -6,9 +6,7 @@
 
 namespace dxmt {
 
-void d3d11_device_mutex::lock() {
-  if (!protected_)
-    return;
+void d3d11_device_mutex::lock_slow() {
   uint32_t tid = dxmt::this_thread::get_id();
   uint32_t expected = 0;
   while(!owner_.compare_exchange_weak(expected, tid, std::memory_order_acquire)) {
@@ -28,23 +26,30 @@ void d3d11_device_mutex::lock() {
   }
   counter_++;
 }
-void d3d11_device_mutex::unlock() noexcept {
-  if (!protected_)
+void d3d11_device_mutex::unlock_slow() noexcept {
+  uint32_t tid = dxmt::this_thread::get_id();
+  if (unlikely(owner_.load(std::memory_order_relaxed) != tid))
     return;
+  if (unlikely(counter_ == 0)) {
+    owner_.store(0, std::memory_order_release);
+    return;
+  }
   counter_--;
   if (likely(counter_ == 0))
     owner_.store(0, std::memory_order_release);
 }
 
 bool d3d11_device_mutex::set_protected(bool Protected) {
-  bool ret = protected_;
-  protected_ = Protected;
+  bool ret = protected_.exchange(Protected, std::memory_order_acq_rel);
   if (ret && !Protected) {
-    counter_ = 0;
-    owner_.store(0, std::memory_order_release);
+    uint32_t tid = dxmt::this_thread::get_id();
+    if (owner_.load(std::memory_order_acquire) == tid) {
+      counter_ = 0;
+      owner_.store(0, std::memory_order_release);
+    }
   }
   return ret;
 }
-bool d3d11_device_mutex::get_protected() { return protected_; }
+bool d3d11_device_mutex::get_protected() { return protected_.load(std::memory_order_acquire); }
 
 }; // namespace dxmt

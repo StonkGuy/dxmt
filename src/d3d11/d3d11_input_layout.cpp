@@ -1,6 +1,9 @@
 #include "d3d11_input_layout.hpp"
+#include "DXBCParser/ShaderBinary.h"
+#include "airconv_public.h"
 #include "d3d11_device_child.hpp"
 #include "DXBCParser/DXBCUtils.h"
+#include "DXBCParser/BlobContainer.h"
 #include "d3d11_shader.hpp"
 #include "d3d11_state_object.hpp"
 #include "dxmt_format.hpp"
@@ -201,11 +204,7 @@ HRESULT ExtractMTLStreamOutputElements(
           entry.OutputSlot);
       return E_INVALIDARG;
     }
-    // FIXME: support more than 1 output slot
-    if (entry.OutputSlot != 0) {
-      ERR("CreateEmulatedVertexStreamOutputShader: only slot 0 supported");
-      return E_INVALIDARG;
-    }
+
     if ((entry.ComponentCount - entry.StartComponent) < 0 ||
         (entry.ComponentCount + entry.StartComponent) > 4) {
       ERR("CreateEmulatedVertexStreamOutputShader: invalid components");
@@ -252,11 +251,41 @@ HRESULT ExtractMTLStreamOutputElements(
   return S_OK;
 }
 
+bool
+CanEmulateStreamOutput(const void *pShaderBytecode, SIZE_T BytecodeLength) {
+  using namespace microsoft;
+  if (!pShaderBytecode || BytecodeLength < 4)
+    return false;
+  CDXBCParser parser;
+  if (parser.ReadDXBC(pShaderBytecode, BytecodeLength) != S_OK)
+    return false;
+  UINT codeBlobIdx = parser.FindNextMatchingBlob(DXBC_GenericShaderEx);
+  if (codeBlobIdx == DXBC_BLOB_NOT_FOUND)
+    codeBlobIdx = parser.FindNextMatchingBlob(DXBC_GenericShader);
+  if (codeBlobIdx == DXBC_BLOB_NOT_FOUND)
+    return false;
+  D3D10ShaderBinary::CShaderCodeParser codeParser((CShaderToken *)(BYTE *)parser.GetBlob(codeBlobIdx));
+  auto type = codeParser.ShaderType();
+  if (type == D3D10_SB_VERTEX_SHADER)
+    return true;
+  if (type != D3D10_SB_GEOMETRY_SHADER)
+    return false;
+  sm50_shader_t sm50 = nullptr;
+  sm50_error_t err = nullptr;
+  MTL_SHADER_REFLECTION refl{};
+  if (SM50Initialize(pShaderBytecode, BytecodeLength, &sm50, &refl, &err)) {
+    if (err)
+      SM50FreeError(err);
+    return false;
+  }
+  SM50Destroy(sm50);
+  return refl.GeometryShader.GSPassThrough != ~0u;
+}
+
 template <>
 HRESULT StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>::
     CreateStateObject(const MTL_STREAM_OUTPUT_DESC *pSOLayoutDesc,
                       IMTLD3D11StreamOutputLayout **ppSOLayout) {
-  std::lock_guard<dxmt::mutex> lock(mutex_cache);
   InitReturnPtr(ppSOLayout);
 
   if (!pSOLayoutDesc)
@@ -265,8 +294,17 @@ HRESULT StateObjectCache<MTL_STREAM_OUTPUT_DESC, IMTLD3D11StreamOutputLayout>::
   if (!ppSOLayout)
     return S_FALSE;
 
-  if (cache.contains(*pSOLayoutDesc)) {
-    cache.at(*pSOLayoutDesc)->QueryInterface(IID_PPV_ARGS(ppSOLayout));
+  {
+    std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_cache);
+    if (auto it = cache.find(*pSOLayoutDesc); it != cache.end()) {
+      it->second->QueryInterface(IID_PPV_ARGS(ppSOLayout));
+      return S_OK;
+    }
+  }
+
+  std::unique_lock<dxmt::shared_mutex> lock(mutex_cache);
+  if (auto it = cache.find(*pSOLayoutDesc); it != cache.end()) {
+    it->second->QueryInterface(IID_PPV_ARGS(ppSOLayout));
     return S_OK;
   }
 

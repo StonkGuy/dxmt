@@ -7,6 +7,9 @@
 #include "thread.hpp"
 #include "util_hash.hpp"
 #include "dxmt_sampler.hpp"
+#include <algorithm>
+#include <array>
+#include <shared_mutex>
 
 DEFINE_COM_INTERFACE("03629ed8-bcdd-4582-8997-3817209a34f4",
                      IMTLD3D11RasterizerState)
@@ -21,8 +24,8 @@ DEFINE_COM_INTERFACE("b01aaffa-b4d3-478a-91be-6195f215aaba",
     : public ID3D11DepthStencilState {
   virtual WMT::DepthStencilState GetDepthStencilState(uint32_t planar_flags) = 0;
   virtual bool IsEnabled() = 0;
-  virtual bool WritesDepth() = 0;
-  virtual bool WritesStencil() = 0;
+  virtual bool WritesDepth() const noexcept = 0;
+  virtual bool WritesStencil() const noexcept = 0;
 };
 
 DEFINE_COM_INTERFACE("279a1d66-2fc1-460c-a0a7-a7a5f2b7a48f",
@@ -30,6 +33,9 @@ DEFINE_COM_INTERFACE("279a1d66-2fc1-460c-a0a7-a7a5f2b7a48f",
     : public ID3D11BlendState1 {
   virtual bool IsDualSourceBlending() = 0;
   virtual void SetupMetalPipelineDescriptor(WMTRenderPipelineBlendInfo* blend_info, uint32_t num_rt, uint32_t valid_rt) = 0;
+  virtual size_t PipelineHash(uint32_t num_rt) const noexcept = 0;
+  virtual const D3D11_BLEND_DESC1 &Desc1Ref() const noexcept = 0;
+  virtual bool PipelineEquals(const IMTLD3D11BlendState *other, uint32_t num_rt) const noexcept = 0;
 };
 
 namespace std {
@@ -166,7 +172,7 @@ public:
 private:
   MTLD3D11Device *device;
   std::unordered_map<DESC, std::unique_ptr<ManagedDeviceChild<Object>>> cache;
-  dxmt::mutex mutex_cache;
+  dxmt::shared_mutex mutex_cache;
 };
 
 constexpr D3D11_RASTERIZER_DESC2 kDefaultRasterizerDesc = {
@@ -200,7 +206,11 @@ constexpr D3D11_RENDER_TARGET_BLEND_DESC1 kDefaultRenderTargetBlendDesc = {
 constexpr D3D11_BLEND_DESC1 kDefaultBlendDesc = {
     .AlphaToCoverageEnable = FALSE,
     .IndependentBlendEnable = FALSE,
-    .RenderTarget = {kDefaultRenderTargetBlendDesc}};
+    .RenderTarget = {
+        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc,
+        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc,
+        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc,
+        kDefaultRenderTargetBlendDesc, kDefaultRenderTargetBlendDesc}};
 
 constexpr D3D11_SAMPLER_DESC kDefaultSamplerDesc = {
     .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <atomic>
 #include <deque>
+#include <vector>
 
 namespace dxmt {
 
@@ -72,7 +73,7 @@ private:
   Rc<Buffer> buffer_;
   uint64_t immediate_name_;
   std::vector<Rc<BufferAllocation>> buffer_pool;
-  std::vector<uint64_t> free_slots_;
+  std::vector<uint64_t> free_ids_;
   std::atomic<uint32_t> refcount_ = {0u};
   std::deque<QueueEntry> fifo;
   dxmt::mutex mutex_;

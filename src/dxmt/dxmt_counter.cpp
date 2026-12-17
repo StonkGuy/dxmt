@@ -18,6 +18,7 @@
 
 #include "dxmt_counter.hpp"
 #include "dxmt_buffer.hpp"
+#include "dxmt_ring_bump_allocator.hpp"
 #include "util_bit.hpp"
 
 namespace dxmt {
@@ -70,7 +71,8 @@ CounterPool::CounterPool(WMT::Device device) : device_(device) {
 std::unique_ptr<CounterSet>
 CounterPool::allocateCounterSet() {
   Flags<BufferAllocationFlag> flags;
-  flags.set(BufferAllocationFlag::GpuManaged);
+  if (!UseSharedStagingBuffers(device_))
+    flags.set(BufferAllocationFlag::GpuManaged);
   flags.set(BufferAllocationFlag::NoTracking);
   return std::make_unique<CounterSet>(device_, buffer_->allocate(flags));
 }
@@ -93,6 +95,14 @@ CounterPool::allocate(uint32_t initial_value) {
 void
 CounterPool::updateCounter(const Rc<Counter> &counter, uint32_t new_value) {
   counter->current_ = allocate(new_value);
+}
+
+void
+CounterPool::clear() {
+  std::lock_guard<dxmt::mutex> lock(mutex_);
+  counter_sets_.clear();
+  buffer_ = nullptr;
+  next_set_index_ = 0;
 }
 
 void

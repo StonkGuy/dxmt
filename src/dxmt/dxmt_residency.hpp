@@ -80,6 +80,16 @@ public:
   }
 
   uint64_t
+  maxAllocBytes() const noexcept {
+    return budget_.max_alloc_bytes;
+  }
+
+  uint64_t
+  budgetEpoch() const noexcept {
+    return budget_epoch_.load(std::memory_order_relaxed);
+  }
+
+  uint64_t
   epochOf(WMT::Allocation allocation) const {
     if (!allocation)
       return 0;
@@ -157,46 +167,46 @@ public:
               remove_bytes = it->second.bytes;
             tracked_.erase(it);
           }
-          resident_bytes_ = resident_bytes_ >= remove_bytes ? resident_bytes_ - remove_bytes : 0;
-          return;
-        }
-      }
-      if (tracked_.find(allocation.handle) == tracked_.end()) {
-        if (!evicting_)
-          return;
-        wait_evict = true;
-      }
-    }
-    if (wait_evict) {
-      std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
-      return;
-    }
-
-    std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
-    std::vector<WMT::Allocation> adds;
-    bool should_commit = false;
-    {
-      std::lock_guard<dxmt::mutex> lock(mutex_);
-      for (size_t i = pending_add_.size(); i > 0; i--) {
-        if (pending_add_[i - 1] == allocation) {
-          pending_add_[i - 1] = pending_add_.back();
-          pending_add_.pop_back();
-          uint64_t remove_bytes = bytes;
-          if (auto it = tracked_.find(allocation.handle); it != tracked_.end()) {
-            if (it->second.bytes)
-              remove_bytes = it->second.bytes;
-            tracked_.erase(it);
+            decreaseResidentBytesLocked(remove_bytes);
+            return;
           }
-          resident_bytes_ = resident_bytes_ >= remove_bytes ? resident_bytes_ - remove_bytes : 0;
-          return;
+        }
+        if (tracked_.find(allocation.handle) == tracked_.end()) {
+          if (!evicting_)
+            return;
+          wait_evict = true;
         }
       }
-      auto it = tracked_.find(allocation.handle);
-      if (it == tracked_.end())
+      if (wait_evict) {
+        std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
         return;
-      uint64_t remove_bytes = it->second.bytes ? it->second.bytes : bytes;
-      tracked_.erase(it);
-      resident_bytes_ = resident_bytes_ >= remove_bytes ? resident_bytes_ - remove_bytes : 0;
+      }
+
+      std::lock_guard<dxmt::mutex> commit_lock(commit_mutex_);
+      std::vector<WMT::Allocation> adds;
+      bool should_commit = false;
+      {
+        std::lock_guard<dxmt::mutex> lock(mutex_);
+        for (size_t i = pending_add_.size(); i > 0; i--) {
+          if (pending_add_[i - 1] == allocation) {
+            pending_add_[i - 1] = pending_add_.back();
+            pending_add_.pop_back();
+            uint64_t remove_bytes = bytes;
+            if (auto it = tracked_.find(allocation.handle); it != tracked_.end()) {
+              if (it->second.bytes)
+                remove_bytes = it->second.bytes;
+              tracked_.erase(it);
+            }
+            decreaseResidentBytesLocked(remove_bytes);
+            return;
+          }
+        }
+        auto it = tracked_.find(allocation.handle);
+        if (it == tracked_.end())
+          return;
+        uint64_t remove_bytes = it->second.bytes ? it->second.bytes : bytes;
+        tracked_.erase(it);
+        decreaseResidentBytesLocked(remove_bytes);
       ++pending_removals_;
       pending_removal_bytes_ = satAdd(pending_removal_bytes_, remove_bytes);
       should_commit =
@@ -242,6 +252,7 @@ public:
         }
         return false;
       };
+      uint64_t old_resident = resident_bytes_;
       for (auto it = tracked_.begin(); it != tracked_.end();) {
         const auto &entry = it->second;
         if (!entry.pinned && entry.last_used_epoch < cutoff_epoch && entry.last_used_seq <= coherent_seq &&
@@ -253,6 +264,8 @@ public:
           ++it;
         }
       }
+      if (resident_bytes_ < old_resident)
+        budget_epoch_.fetch_add(1, std::memory_order_relaxed);
       min_resident_epoch_.store(cutoff_epoch, std::memory_order_release);
       for (auto eit = epoch_closing_seq_.begin(); eit != epoch_closing_seq_.end();) {
         if (eit->first < cutoff_epoch - 1)
@@ -394,10 +407,18 @@ private:
   std::unordered_map<uint64_t, uint64_t> epoch_closing_seq_;
   std::atomic<uint64_t> current_epoch_{1};
   std::atomic<uint64_t> min_resident_epoch_{1};
+  std::atomic<uint64_t> budget_epoch_{1};
   bool evicting_ = false;
   uint32_t pending_removals_ = 0;
   uint64_t pending_removal_bytes_ = 0;
   uint64_t resident_bytes_ = 0;
+  void
+  decreaseResidentBytesLocked(uint64_t bytes) noexcept {
+    if (bytes == 0 || resident_bytes_ == 0)
+      return;
+    resident_bytes_ = resident_bytes_ >= bytes ? resident_bytes_ - bytes : 0;
+    budget_epoch_.fetch_add(1, std::memory_order_relaxed);
+  }
   static uint64_t
   satAdd(uint64_t a, uint64_t b) noexcept {
     return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);

@@ -414,7 +414,7 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
     if (!poolable ||
         !GlobalBufferPool().acquire(
             device_.handle, buffer_info.length, buffer_info.options, buffer, gpu_address, mapped, residency_set,
-            residency_object, &residency_bytes, true, &buffer_length
+            residency_object, &residency_bytes, !flags.test(TextureAllocationFlag::NoZeroInit), &buffer_length
         )) {
       buffer = device_.newBuffer(buffer_info);
       gpu_address = buffer_info.gpu_address;
@@ -571,12 +571,14 @@ Texture::rename(Rc<TextureAllocation> &&newAllocation) {
 }
 
 void Texture::incRef(){
-  refcount_.fetch_add(1u, std::memory_order_acquire);
+  refcount_.fetch_add(1u, std::memory_order_relaxed);
 };
 
 void Texture::decRef(){
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+    std::atomic_thread_fence(std::memory_order_acquire);
     delete this;
+  }
 };
 
 RenamableTexturePool::RenamableTexturePool(
@@ -590,13 +592,15 @@ RenamableTexturePool::RenamableTexturePool(
 
 void
 RenamableTexturePool::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_acquire);
+  refcount_.fetch_add(1u, std::memory_order_relaxed);
 };
 
 void
 RenamableTexturePool::decRef() {
-  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u)
+  if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
+    std::atomic_thread_fence(std::memory_order_acquire);
     delete this;
+  }
 };
 
 Rc<TextureAllocation>

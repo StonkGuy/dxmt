@@ -35,6 +35,7 @@
 #include "rc/util_rc_ptr.hpp"
 #include "airconv_public.h"
 #include <cassert>
+#include <type_traits>
 
 #define DXMT_IMPLEMENT_ME __builtin_unreachable();
 #define DXMT_UNREACHABLE __builtin_unreachable();
@@ -232,6 +233,7 @@ struct ComputeEncoderData : EncoderData {
   WMT::Buffer tail_argbuf;
   uint64_t allocated_argbuf_offset;
   void *allocated_argbuf_mapping;
+  bool clobbers_argbuf = false;
 };
 
 struct BlitEncoderData : EncoderData {
@@ -256,6 +258,9 @@ struct ClearEncoderData : EncoderData {
 struct ResolveEncoderData : EncoderData {
   TextureViewRef src;
   TextureViewRef dst;
+  WMTStoreAction store_action = WMTStoreActionStoreAndMultisampleResolve;
+  bool resolve_store_read = false;
+  bool dead_resolve_store = false;
 };
 
 struct DiscardTarget {
@@ -615,7 +620,8 @@ public:
   // returns false if the allocation still needs `useResource`
   bool
   makeResidentInSet(BufferAllocation *allocation) {
-    if (!residency_set_ || allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+    if (!residency_set_ ||
+        allocation->flags().any(BufferAllocationFlag::AllocatedOnHeap, BufferAllocationFlag::TransientUpload))
       return false;
     if (likely(allocation->isResidentInCurrentEpoch(residency_set_)))
       return true;
@@ -626,7 +632,8 @@ public:
 
   bool
   makeResidentInSet(TextureAllocation *allocation) {
-    if (!residency_set_ || allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+    if (!residency_set_ ||
+        allocation->flags().any(TextureAllocationFlag::AllocatedOnHeap, TextureAllocationFlag::TransientUpload))
       return false;
     if (likely(allocation->isResidentInCurrentEpoch(residency_set_)))
       return true;
@@ -756,6 +763,11 @@ public:
   encodeComputeCommand() {
     assert(encoder_current->type == EncoderType::Compute);
     auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
+    if constexpr (std::is_same_v<cmd_struct, wmtcmd_compute_setbuffer> ||
+                  std::is_same_v<cmd_struct, wmtcmd_compute_setbytes>) {
+      encoder->clobbers_argbuf = true;
+      encoder->tail_argbuf = {};
+    }
     auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
     encoder->cmd_tail->next.set(storage);
     encoder->cmd_tail = (wmtcmd_base *)storage;
@@ -976,6 +988,7 @@ private:
   );
   TextureView &accessForResolveSrc(Rc<Texture> const &texture, TextureViewKey viewId, uint64_t resolve_id);
   void recordPendingRenderStores(RenderEncoderData *render);
+  void recordPendingResolveStore(TextureAllocation *alloc, TextureViewKey src_view, ResolveEncoderData *resolve);
   void invalidatePendingStoreOnAccess(
       TextureAllocation *allocation, unsigned slice_start, unsigned slice_end, unsigned mip_start, unsigned mip_end,
       unsigned plane_mask

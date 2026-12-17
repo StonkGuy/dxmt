@@ -98,34 +98,32 @@ public:
         return true;
     }
     if (residency_hint_ == ResidencyHint::TransientUpload) {
-      if (residency_set_.ptr()) {
-        residency_set_->remove(residency_object_, residency_bytes_);
-        residency_set_ = nullptr;
-        residency_object_ = {};
-        residency_bytes_ = 0;
-        residency_epoch_ = 0;
-      }
+      releaseResidency();
       return false;
     }
-    if (!residency_set) {
-      if (residency_set_.ptr()) {
-        residency_set_->remove(residency_object_, residency_bytes_);
-        residency_set_ = nullptr;
-        residency_object_ = {};
-        residency_bytes_ = 0;
-        residency_epoch_ = 0;
-      }
+    if (!residency_set || !object) {
+      releaseResidency();
       return false;
     }
-    if (residency_set_.ptr()) {
-      residency_set_->remove(residency_object_, residency_bytes_);
-      residency_set_ = nullptr;
-      residency_object_ = {};
-      residency_bytes_ = 0;
-      residency_epoch_ = 0;
-    }
-    if (!residency_set->tryAdd(object, bytes, seq_id))
+    if (uint64_t max_alloc = residency_set->maxAllocBytes(); max_alloc && bytes > max_alloc) {
+      releaseResidency();
+      residency_hint_ = ResidencyHint::TransientUpload;
       return false;
+    }
+    if (residency_refused_set_ == residency_set && residency_refused_epoch_ != 0 &&
+        residency_refused_epoch_ == residency_set->budgetEpoch()) {
+      releaseResidency();
+      return false;
+    }
+    releaseResidency();
+    uint64_t refusal_epoch = residency_set->budgetEpoch();
+    if (!residency_set->tryAdd(object, bytes, seq_id)) {
+      residency_refused_set_ = residency_set;
+      residency_refused_epoch_ = refusal_epoch;
+      return false;
+    }
+    residency_refused_set_ = nullptr;
+    residency_refused_epoch_ = 0;
     residency_set_ = residency_set;
     residency_object_ = object;
     residency_bytes_ = bytes;
@@ -146,6 +144,8 @@ public:
     residency_object_ = object;
     residency_bytes_ = bytes;
     residency_epoch_ = residency_set_.ptr() ? residency_set_->epochOf(object) : 0;
+    residency_refused_set_ = nullptr;
+    residency_refused_epoch_ = 0;
   }
 
 protected:
@@ -159,6 +159,8 @@ protected:
     residency_object_ = {};
     residency_bytes_ = 0;
     residency_epoch_ = 0;
+    residency_refused_set_ = nullptr;
+    residency_refused_epoch_ = 0;
     return ret;
   }
 
@@ -182,6 +184,8 @@ private:
   WMT::Allocation residency_object_;
   uint64_t residency_bytes_ = 0;
   uint64_t residency_epoch_ = 0;
+  const ResidencySetTracker *residency_refused_set_ = nullptr;
+  uint64_t residency_refused_epoch_ = 0;
   ResidencyHint residency_hint_ = ResidencyHint::Persistent;
 };
 

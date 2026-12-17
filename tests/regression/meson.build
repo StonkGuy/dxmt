@@ -149,6 +149,27 @@ test('track-a-opt', executable('track-a-opt',
        meson.current_source_dir() / '../../src/dxmt/dxmt_command_queue.cpp',
        meson.current_source_dir() / '../../src/dxmt/dxmt_command.cpp',
      ], timeout: 30)
+test('dxmt-rb-perf2', executable('dxmt-rb-perf2',
+     'dxmt_rb_perf2.cpp',
+     '../../src/dxmt/dxmt_context.cpp',
+     '../../src/dxmt/dxmt_deptrack.cpp',
+     '../../src/dxmt/dxmt_texture.cpp',
+     '../../src/dxmt/dxmt_buffer.cpp',
+     '../../src/dxmt/dxmt_allocation.cpp',
+     '../../src/dxmt/dxmt_dynamic.cpp',
+     '../../src/dxmt/dxmt_staging.cpp',
+     '../../src/dxmt/dxmt_resource_initializer.cpp',
+     '../../src/dxmt/dxmt_counter.cpp',
+     include_directories: [inc, include_directories('../../include'), include_directories('../../src/airconv')],
+     cpp_args: ['-DDXMT_PAGE_SIZE=4096'],
+     dependencies: threads),
+     args: [
+       meson.current_source_dir() / '../../src/d3d11/d3d11_device_child.hpp',
+       meson.current_source_dir() / '../../src/d3d11/d3d11_context_impl.cpp',
+       meson.current_source_dir() / '../../src/dxmt/dxmt_buffer.cpp',
+       meson.current_source_dir() / '../../src/dxmt/dxmt_texture.cpp',
+       meson.current_source_dir() / '../../src/dxmt/dxmt_staging.cpp',
+     ], timeout: 30)
 if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',

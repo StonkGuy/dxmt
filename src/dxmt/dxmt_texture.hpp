@@ -42,6 +42,7 @@ enum class TextureAllocationFlag : uint32_t {
   AllocatedOnHeap = 7,
   PixelFormatView = 8,
   TransientUpload = 9,
+  NoZeroInit = 10,
 };
 
 uint64_t EstimateTextureBytes(const WMTTextureInfo &info);
@@ -107,6 +108,7 @@ struct TextureViewKey {
 class Texture;
 class TextureAllocation;
 struct RenderEncoderData;
+struct ResolveEncoderData;
 
 struct PendingStoreSlot {
   uint64_t generation = 0;
@@ -120,8 +122,17 @@ struct PendingStoreSlot {
   uint8_t kind = 0; // 0 = color, 1 = depth, 2 = stencil
 };
 
+struct PendingResolveSlot {
+  uint64_t generation = 0;
+  ResolveEncoderData *encoder = nullptr;
+  TextureViewKey src_key{};
+  uint16_t width = 0;
+  uint16_t height = 0;
+};
+
 struct SubresourcePendingStores {
   PendingStoreSlot planes[2];
+  PendingResolveSlot resolve{};
 };
 
 class TextureView {

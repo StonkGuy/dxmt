@@ -113,8 +113,11 @@ DynamicLinearTexture::allocate(uint64_t coherent_seq_id) {
          (coherent_seq_id - fifo.front().will_free_at) > kIdleTrimChunks) {
     fifo.pop_front();
   }
-  if (!ret.ptr())
-    ret = texture->allocate(flags_);
+  if (!ret.ptr()) {
+    auto alloc_flags = flags_;
+    alloc_flags.set(TextureAllocationFlag::NoZeroInit);
+    ret = texture->allocate(alloc_flags);
+  }
   return ret;
 }
 

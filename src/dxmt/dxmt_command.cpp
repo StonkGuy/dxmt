@@ -220,6 +220,7 @@ DepthStencilBlitContext::copyFromBuffer(
   auto &setpso = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
   setpso.type = WMTRenderCommandSetPSO;
   setpso.pso = from_d24s8 ? pso_copy_d24s8_: pso_copy_d32s8_;
+  pass_info.last_pso.handle = setpso.pso;
 
   auto &setvp = ctx_.encodeRenderCommand<wmtcmd_render_setviewport>();
   setvp.type = WMTRenderCommandSetViewport;

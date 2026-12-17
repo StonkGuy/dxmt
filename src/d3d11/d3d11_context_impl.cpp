@@ -5010,10 +5010,12 @@ public:
       /* A null pipeline (compilation failed) is encoded anyway: it tells
        * winemetal to drop the draws queued for it rather than run them with
        * whatever pipeline the encoder had bound before. */
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-      cmd.type = WMTRenderCommandSetPSO;
-      cmd.pso = GraphicsPipeline.PipelineState;
-      render_encoder->last_pso = GraphicsPipeline.PipelineState;
+      if (!GraphicsPipeline.PipelineState || GraphicsPipeline.PipelineState != render_encoder->last_pso) {
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+        cmd.type = WMTRenderCommandSetPSO;
+        cmd.pso = GraphicsPipeline.PipelineState;
+        render_encoder->last_pso = GraphicsPipeline.PipelineState;
+      }
     });
 
     cmdbuf_state = CommandBufferState::TessellationRenderPipelineReady;
@@ -5057,10 +5059,12 @@ public:
       render_encoder->use_geometry = 1;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline); // may block
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-      cmd.type = WMTRenderCommandSetPSO;
-      cmd.pso = GraphicsPipeline.PipelineState;
-      render_encoder->last_pso = GraphicsPipeline.PipelineState;
+      if (!GraphicsPipeline.PipelineState || GraphicsPipeline.PipelineState != render_encoder->last_pso) {
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+        cmd.type = WMTRenderCommandSetPSO;
+        cmd.pso = GraphicsPipeline.PipelineState;
+        render_encoder->last_pso = GraphicsPipeline.PipelineState;
+      }
     });
 
     cmdbuf_state = CommandBufferState::GeometryRenderPipelineReady;
@@ -5135,10 +5139,13 @@ public:
       } else {
         pso->GetPipeline(&GraphicsPipeline); // may block
       }
-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-      cmd.type = WMTRenderCommandSetPSO;
-      cmd.pso = GraphicsPipeline.PipelineState;
-      enc.currentRenderEncoder()->last_pso = GraphicsPipeline.PipelineState;
+      auto encoder = enc.currentRenderEncoder();
+      if (!GraphicsPipeline.PipelineState || GraphicsPipeline.PipelineState != encoder->last_pso) {
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+        cmd.type = WMTRenderCommandSetPSO;
+        cmd.pso = GraphicsPipeline.PipelineState;
+        encoder->last_pso = GraphicsPipeline.PipelineState;
+      }
     });
 
     cmdbuf_state = CommandBufferState::RenderPipelineReady;
@@ -5168,104 +5175,106 @@ public:
     }
     UpdateVertexBuffer();
     UpdateSOTargets();
-    if (dirty_state.any(DirtyState::DepthStencilState)) {
-      IMTLD3D11DepthStencilState *state =
-          state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state;
-      bool writes_depth = (state_.OutputMerger.DepthStencilState == nullptr) || state->WritesDepth();
-      bool writes_stencil = state->WritesStencil();
-      EmitST([state, stencil_ref = state_.OutputMerger.StencilRef, writes_depth,
-              writes_stencil](ArgumentEncodingContext &enc) {
-        auto encoder = enc.currentRenderEncoder();
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setdsso>();
-        cmd.type = WMTRenderCommandSetDSSO;
-        cmd.dsso = state->GetDepthStencilState(encoder->dsv_planar_flags);
-        cmd.stencil_ref = stencil_ref;
-        if (writes_depth)
-          encoder->depth_written = true;
-        if (writes_stencil)
-          encoder->stencil_written = true;
-      });
-    }
-    if (dirty_state.any(DirtyState::RasterizerState)) {
-      IMTLD3D11RasterizerState *state =
-          state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
-      EmitST([state](ArgumentEncodingContext& enc) {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setrasterizerstate>();
-        cmd.type = WMTRenderCommandSetRasterizerState;
-        state->SetupRasterizerState(cmd);
-      });
-    }
-    if (dirty_state.any(DirtyState::BlendFactor)) {
-      EmitST([r = state_.OutputMerger.BlendFactor[0], g = state_.OutputMerger.BlendFactor[1],
-            b = state_.OutputMerger.BlendFactor[2], a = state_.OutputMerger.BlendFactor[3]](ArgumentEncodingContext &enc) {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setblendcolor>();
-        cmd.type = WMTRenderCommandSetBlendFactor;
-        cmd.red = r;
-        cmd.green = g;
-        cmd.blue = b;
-        cmd.alpha = a;
-      });
-    }
-    if (dirty_state.any(DirtyState::StencilRef) && !dirty_state.any(DirtyState::DepthStencilState)) {
-      EmitST([stencil_ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext &enc) {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setstencilref>();
-        cmd.type = WMTRenderCommandSetStencilRef;
-        cmd.stencil_ref = stencil_ref;
-      });
-    }
-    IMTLD3D11RasterizerState *current_rs =
-        state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
-    bool allow_scissor = current_rs->IsScissorEnabled();
-    if (dirty_state.any(DirtyState::Viewport)) {
-      auto viewports = AllocateCommandData<WMTViewport>(state_.Rasterizer.NumViewports);
-      if (likely(viewports.data() || state_.Rasterizer.NumViewports == 0)) {
-        for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
-          auto &d3dViewport = state_.Rasterizer.viewports[i];
-          viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
-                          d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
-        }
-        EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
-          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
-          cmd.type = WMTRenderCommandSetViewports;
-          cmd.viewports.set(viewports.data());
-          cmd.viewport_count = viewports.size();
+    if (unlikely(!dirty_state.isClear())) {
+      if (dirty_state.any(DirtyState::DepthStencilState)) {
+        IMTLD3D11DepthStencilState *state =
+            state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state;
+        bool writes_depth = (state_.OutputMerger.DepthStencilState == nullptr) || state->WritesDepth();
+        bool writes_stencil = state->WritesStencil();
+        EmitST([state, stencil_ref = state_.OutputMerger.StencilRef, writes_depth,
+                writes_stencil](ArgumentEncodingContext &enc) {
+          auto encoder = enc.currentRenderEncoder();
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setdsso>();
+          cmd.type = WMTRenderCommandSetDSSO;
+          cmd.dsso = state->GetDepthStencilState(encoder->dsv_planar_flags);
+          cmd.stencil_ref = stencil_ref;
+          if (writes_depth)
+            encoder->depth_written = true;
+          if (writes_stencil)
+            encoder->stencil_written = true;
         });
       }
-    }
-    if (dirty_state.any(DirtyState::Scissors)) {
-      auto render_target_width = state_.OutputMerger.RenderTargetWidth == 0
-                                     ? (UINT)state_.Rasterizer.viewports[0].Width
-                                     : state_.OutputMerger.RenderTargetWidth;
-      auto render_target_height = state_.OutputMerger.RenderTargetHeight == 0
-                                      ? (UINT)state_.Rasterizer.viewports[0].Height
-                                      : state_.OutputMerger.RenderTargetHeight;
-      auto scissors = AllocateCommandData<WMTScissorRect>(state_.Rasterizer.NumViewports);
-      if (likely(scissors.data() || state_.Rasterizer.NumViewports == 0)) {
-        for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
-          if (allow_scissor) {
-            if (i < state_.Rasterizer.NumScissorRects) {
-              auto &d3d_rect = state_.Rasterizer.scissor_rects[i];
-              LONG left = std::clamp(d3d_rect.left, (LONG)0, (LONG)render_target_width);
-              LONG top = std::clamp(d3d_rect.top, (LONG)0, (LONG)render_target_height);
-              LONG right = std::clamp(d3d_rect.right, left, (LONG)render_target_width);
-              LONG bottom = std::clamp(d3d_rect.bottom, top, (LONG)render_target_height);
-              scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
-            } else {
-              scissors[i] = {0, 0, 0, 0};
-            }
-          } else {
-            scissors[i] = {0, 0, render_target_width, render_target_height};
+      if (dirty_state.any(DirtyState::RasterizerState)) {
+        IMTLD3D11RasterizerState *state =
+            state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
+        EmitST([state](ArgumentEncodingContext& enc) {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setrasterizerstate>();
+          cmd.type = WMTRenderCommandSetRasterizerState;
+          state->SetupRasterizerState(cmd);
+        });
+      }
+      if (dirty_state.any(DirtyState::BlendFactor)) {
+        EmitST([r = state_.OutputMerger.BlendFactor[0], g = state_.OutputMerger.BlendFactor[1],
+              b = state_.OutputMerger.BlendFactor[2], a = state_.OutputMerger.BlendFactor[3]](ArgumentEncodingContext &enc) {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setblendcolor>();
+          cmd.type = WMTRenderCommandSetBlendFactor;
+          cmd.red = r;
+          cmd.green = g;
+          cmd.blue = b;
+          cmd.alpha = a;
+        });
+      }
+      if (dirty_state.any(DirtyState::StencilRef) && !dirty_state.any(DirtyState::DepthStencilState)) {
+        EmitST([stencil_ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext &enc) {
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setstencilref>();
+          cmd.type = WMTRenderCommandSetStencilRef;
+          cmd.stencil_ref = stencil_ref;
+        });
+      }
+      if (dirty_state.any(DirtyState::Viewport)) {
+        auto viewports = AllocateCommandData<WMTViewport>(state_.Rasterizer.NumViewports);
+        if (likely(viewports.data() || state_.Rasterizer.NumViewports == 0)) {
+          for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+            auto &d3dViewport = state_.Rasterizer.viewports[i];
+            viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
+                            d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
           }
+          EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
+            auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
+            cmd.type = WMTRenderCommandSetViewports;
+            cmd.viewports.set(viewports.data());
+            cmd.viewport_count = viewports.size();
+          });
         }
-        EmitST([scissors = std::move(scissors)](ArgumentEncodingContext& enc) {
-          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setscissorrects>();
-          cmd.type = WMTRenderCommandSetScissorRects;
-          cmd.scissor_rects.set(scissors.data());
-          cmd.rect_count = scissors.size();
-        });
       }
+      if (dirty_state.any(DirtyState::Scissors)) {
+        IMTLD3D11RasterizerState *current_rs =
+            state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
+        bool allow_scissor = current_rs->IsScissorEnabled();
+        auto render_target_width = state_.OutputMerger.RenderTargetWidth == 0
+                                       ? (UINT)state_.Rasterizer.viewports[0].Width
+                                       : state_.OutputMerger.RenderTargetWidth;
+        auto render_target_height = state_.OutputMerger.RenderTargetHeight == 0
+                                        ? (UINT)state_.Rasterizer.viewports[0].Height
+                                        : state_.OutputMerger.RenderTargetHeight;
+        auto scissors = AllocateCommandData<WMTScissorRect>(state_.Rasterizer.NumViewports);
+        if (likely(scissors.data() || state_.Rasterizer.NumViewports == 0)) {
+          for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+            if (allow_scissor) {
+              if (i < state_.Rasterizer.NumScissorRects) {
+                auto &d3d_rect = state_.Rasterizer.scissor_rects[i];
+                LONG left = std::clamp(d3d_rect.left, (LONG)0, (LONG)render_target_width);
+                LONG top = std::clamp(d3d_rect.top, (LONG)0, (LONG)render_target_height);
+                LONG right = std::clamp(d3d_rect.right, left, (LONG)render_target_width);
+                LONG bottom = std::clamp(d3d_rect.bottom, top, (LONG)render_target_height);
+                scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
+              } else {
+                scissors[i] = {0, 0, 0, 0};
+              }
+            } else {
+              scissors[i] = {0, 0, render_target_width, render_target_height};
+            }
+          }
+          EmitST([scissors = std::move(scissors)](ArgumentEncodingContext& enc) {
+            auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setscissorrects>();
+            cmd.type = WMTRenderCommandSetScissorRects;
+            cmd.scissor_rects.set(scissors.data());
+            cmd.rect_count = scissors.size();
+          });
+        }
+      }
+      dirty_state.clrAll();
     }
-    dirty_state.clrAll();
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady) {
       UploadShaderStageResourceBinding<PipelineStage::Vertex, PipelineKind::Tessellation>();
       UploadShaderStageResourceBinding<PipelineStage::Pixel, PipelineKind::Tessellation>();
@@ -5590,7 +5599,7 @@ protected:
     MTLCompiledGraphicsPipeline *pipeline = nullptr;
     bool valid = false;
   };
-  std::array<LocalGraphicsPSOCacheEntry, 64> local_graphics_pso_cache_{};
+  std::array<LocalGraphicsPSOCacheEntry, 256> local_graphics_pso_cache_{};
   bool optimize_state_updates_;
   bool skip_copy_on_clear_deferred_pfv_;
   bool async_pipelines_enabled_ = false;

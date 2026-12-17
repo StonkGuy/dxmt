@@ -888,6 +888,7 @@ ArgumentEncodingContext::resolveTexture(
 
   encoder_info->src = accessForResolveSrc(src, src_view, encoder_info->id);
   encoder_info->dst = access(dst, dst_view, ResourceAccess::Write);
+  recordPendingResolveStore(encoder_info->src->allocation, src_view, encoder_info);
 
   endPass();
 };
@@ -1198,7 +1199,8 @@ ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
   if (unlikely(encoder_argbuf_size > 0 && (!gpu_buffer_ || !gpu_buffer_contents)))
     ERR("startComputePass: failed to allocate argument buffer of size ", encoder_argbuf_size);
   encoder_info->allocated_argbuf = gpu_buffer_;
-  encoder_info->tail_argbuf = gpu_buffer_;
+  encoder_info->tail_argbuf = encoder_argbuf_size ? gpu_buffer_ : WMT::Buffer{};
+  encoder_info->clobbers_argbuf = (encoder_argbuf_size == 0);
   encoder_info->allocated_argbuf_offset = offset;
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
   encoder_current = encoder_info;
@@ -1334,6 +1336,8 @@ ArgumentEncodingContext::recordPendingRenderStores(RenderEncoderData *render) {
       slot.array_length = render->render_target_array_length;
       slot.att_index = att_index;
       slot.kind = kind;
+      if (kind == 0)
+        alloc->pendingStores[idx].resolve = {};
     }
   };
 
@@ -1352,6 +1356,36 @@ ArgumentEncodingContext::recordPendingRenderStores(RenderEncoderData *render) {
         render->stencil.attachment.ptr(), render->stencil.store_action, render->stencil.level, render->stencil.slice,
         render->stencil.depth_plane, 0, 2
     );
+  }
+}
+
+void
+ArgumentEncodingContext::recordPendingResolveStore(
+    TextureAllocation *alloc, TextureViewKey src_view, ResolveEncoderData *resolve
+) {
+  if (!alloc || alloc->pendingStores.empty() || !resolve)
+    return;
+  if (alloc->descriptor->textureType() == WMTTextureType3D)
+    return;
+  if (alloc->flags().test(TextureAllocationFlag::Shared) ||
+      alloc->flags().test(TextureAllocationFlag::GpuReadonly) ||
+      alloc->flags().test(TextureAllocationFlag::ShaderReadonly))
+    return;
+  if (src_view.mip_end <= src_view.mip_start || (src_view.mip_end - src_view.mip_start) != 1)
+    return;
+  const uint16_t mip = src_view.mip_start;
+  const uint16_t w = static_cast<uint16_t>(std::min<uint32_t>(alloc->descriptor->width(src_view), UINT16_MAX));
+  const uint16_t h = static_cast<uint16_t>(std::min<uint32_t>(alloc->descriptor->height(src_view), UINT16_MAX));
+  for (unsigned s = src_view.array_start; s < src_view.array_end; ++s) {
+    size_t idx = s * src_view.mip_count + mip;
+    if (idx >= alloc->pendingStores.size())
+      continue;
+    auto &rslot = alloc->pendingStores[idx].resolve;
+    rslot.generation = pending_store_generation_;
+    rslot.encoder = resolve;
+    rslot.src_key = src_view;
+    rslot.width = w;
+    rslot.height = h;
   }
 }
 
@@ -1384,6 +1418,13 @@ ArgumentEncodingContext::invalidatePendingStoreOnAccess(
         slot.encoder = nullptr;
         slot.generation = 0;
       }
+      if (plane_mask & 1) {
+        auto &rslot = allocation->pendingStores[idx].resolve;
+        if (rslot.generation == pending_store_generation_ && rslot.encoder)
+          rslot.encoder->resolve_store_read = true;
+        rslot.encoder = nullptr;
+        rslot.generation = 0;
+      }
     }
   }
 }
@@ -1407,15 +1448,20 @@ ArgumentEncodingContext::markPendingStoreResolved(
             slot.att_key.mip_start == src_view.mip_start && slot.att_key.mip_end == src_view.mip_end &&
             slot.att_key.array_start == src_view.array_start && slot.att_key.array_end == src_view.array_end) {
           slot.requires_resolve_id = resolve_id;
-          continue;
+        } else {
+          if (slot.kind == 0)
+            slot.encoder->color_store_read_mask |= (1u << slot.att_index);
+          else if (slot.kind == 1)
+            slot.encoder->depth_store_read = true;
+          slot.encoder = nullptr;
+          slot.generation = 0;
         }
-        if (slot.kind == 0)
-          slot.encoder->color_store_read_mask |= (1u << slot.att_index);
-        else if (slot.kind == 1)
-          slot.encoder->depth_store_read = true;
-        slot.encoder = nullptr;
-        slot.generation = 0;
       }
+      auto &rslot = allocation->pendingStores[idx].resolve;
+      if (rslot.generation == pending_store_generation_ && rslot.encoder)
+        rslot.encoder->resolve_store_read = true;
+      rslot.encoder = nullptr;
+      rslot.generation = 0;
     }
   }
 }
@@ -1464,6 +1510,26 @@ ArgumentEncodingContext::downgradePendingStoreOnOverwrite(
         }
         slot.encoder = nullptr;
         slot.generation = 0;
+      }
+      if (plane_mask & 1) {
+        auto &rslot = allocation->pendingStores[idx].resolve;
+        if (rslot.generation == pending_store_generation_ && rslot.encoder) {
+          bool covered = ov_view.mip_start <= rslot.src_key.mip_start && ov_view.mip_end >= rslot.src_key.mip_end &&
+                         ov_view.array_start <= rslot.src_key.array_start && ov_view.array_end >= rslot.src_key.array_end;
+          if (covered && check_dimensions) {
+            covered = (ov_width >= rslot.width && ov_height >= rslot.height &&
+                       (ov_array_length == 0
+                            ? (rslot.src_key.array_start == ov_view.array_start)
+                            : (ov_view.array_start + ov_array_length >= rslot.src_key.array_end)));
+          }
+          if (covered) {
+            rslot.encoder->dead_resolve_store = true;
+          } else {
+            rslot.encoder->resolve_store_read = true;
+          }
+        }
+        rslot.encoder = nullptr;
+        rslot.generation = 0;
       }
     }
   }
@@ -1635,6 +1701,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   }
 
   for (unsigned idx = 0; idx < encoder_count; idx++) {
+    if (encoders[idx]->type == EncoderType::Resolve) {
+      auto *res = static_cast<ResolveEncoderData *>(encoders[idx]);
+      if (res->dead_resolve_store && !res->resolve_store_read)
+        res->store_action = DowngradeStoreActionOnClear(res->store_action);
+      continue;
+    }
     if (encoders[idx]->type != EncoderType::Render)
       continue;
     auto *r = static_cast<RenderEncoderData *>(encoders[idx]);
@@ -1676,6 +1748,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         if (cur->type == EncoderType::Compute) {
           auto c0 = static_cast<ComputeEncoderData *>(prev);
           auto c1 = static_cast<ComputeEncoderData *>(cur);
+          if (c0->fence_wait.intersectedWith(c1->fence_update) ||
+              c0->fence_update.intersectedWith(c1->fence_update)) {
+            prev = cur;
+            continue;
+          }
           bool c0_has_cmds = c0->cmd_head.next.get() != nullptr;
           bool c1_has_cmds = c1->cmd_head.next.get() != nullptr;
           if (c0_has_cmds) {
@@ -1685,7 +1762,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
                 barrier.type = WMTComputeCommandMemoryBarrier;
                 barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
               }
-              if (c0->tail_argbuf != c1->allocated_argbuf) {
+              if ((c0->clobbers_argbuf || c0->tail_argbuf != c1->allocated_argbuf) && c1->allocated_argbuf) {
                 auto splice_compute_buf = [&](uint8_t index) {
                   auto &cmd = appendCommand<wmtcmd_compute_setbuffer>(c0);
                   cmd.type = WMTComputeCommandSetBuffer;
@@ -1699,8 +1776,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             }
             PrependCommandList(c0->cmd_head, c0->cmd_tail, c1->cmd_head, c1->cmd_tail);
             c1->allocated_argbuf = c0->allocated_argbuf;
-            if (!c1_has_cmds)
+            if (!c1_has_cmds) {
               c1->tail_argbuf = c0->tail_argbuf;
+              c1->clobbers_argbuf = c0->clobbers_argbuf;
+            }
           }
           c1->fence_update.merge(c0->fence_update);
           c1->fence_wait.merge(c0->fence_wait);
@@ -2108,7 +2187,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         WMT::InitializeRenderPassInfo(info);
         info.colors[0].texture = data->src.texture();
         info.colors[0].load_action = WMTLoadActionLoad;
-        info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+        info.colors[0].store_action = data->store_action;
         info.colors[0].resolve_texture = data->dst.texture();
 
         auto encoder = cmdbuf.renderCommandEncoder(info);
@@ -2757,6 +2836,7 @@ SimpleCommandContext<ArgumentEncodingContext>::setRenderPSO(WMT::RenderPipelineS
   auto &cmd = ctx.encodeRenderCommand<wmtcmd_render_setpso>();
   cmd.type = WMTRenderCommandSetPSO;
   cmd.pso = pso;
+  ctx.currentRenderEncoder()->last_pso = pso;
 }
 
 template <>

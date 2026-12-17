@@ -53,12 +53,14 @@ struct TextureViewDescriptor {
 struct TextureViewKey {
   union {
     struct {
-      uint64_t index       : 28;
-      uint64_t mip_count   : 4;
-      uint64_t mip_start   : 4;
-      uint64_t array_start : 12;
-      uint64_t mip_end     : 4;
-      uint64_t array_end   : 12;
+      uint64_t index        : 26;
+      uint64_t is_array     : 1;
+      uint64_t array_compat : 1;
+      uint64_t mip_count    : 4;
+      uint64_t mip_start    : 4;
+      uint64_t array_start  : 12;
+      uint64_t mip_end      : 4;
+      uint64_t array_end    : 12;
     };
     uint64_t impl_;
   };
@@ -67,12 +69,16 @@ struct TextureViewKey {
     impl_ = 0;
   }
   TextureViewKey(const TextureViewDescriptor &descriptor, unsigned index, unsigned total_mip_count) {
+    static constexpr uint32_t kArrayTypeMask = 0b0101001010;
+    static constexpr uint32_t kArrayCompatMask = 0b0101111111;
     mip_start = descriptor.firstMiplevel;
     array_start = descriptor.firstArraySlice;
     mip_end = descriptor.firstMiplevel + descriptor.miplevelCount;
     array_end = descriptor.firstArraySlice + descriptor.arraySize;
     mip_count = total_mip_count;
     this->index = index;
+    this->is_array = bool((1u << uint32_t(descriptor.type)) & kArrayTypeMask);
+    this->array_compat = bool((1u << uint32_t(descriptor.type)) & kArrayCompatMask);
   }
   TextureViewKey(uint64_t impl) {
     impl_ = impl;
@@ -309,7 +315,14 @@ public:
   TextureView &view(TextureViewKey key);
   TextureView &view(TextureViewKey key, TextureAllocation *allocation);
 
-  TextureViewKey checkViewUseArray(TextureViewKey key, bool isArray);
+  TextureViewKey checkViewUseArraySlow(TextureViewKey key, bool isArray);
+
+  inline TextureViewKey
+  checkViewUseArray(TextureViewKey key, bool isArray) {
+    if (unlikely(key.array_compat && bool(key.is_array) != isArray))
+      return checkViewUseArraySlow(key, isArray);
+    return key;
+  }
   TextureViewKey checkViewUseFormat(TextureViewKey key, WMTPixelFormat format);
 
   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);

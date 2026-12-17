@@ -98,8 +98,19 @@ class CommandChunk {
 public:
   CommandChunk(const CommandChunk &) = delete; // delete copy constructor
 
-  void *
-  allocate_cpu_heap(size_t size, size_t alignment);
+  void *allocate_cpu_heap_slow(size_t size, size_t alignment);
+
+  inline void *
+  allocate_cpu_heap(size_t size, size_t alignment) {
+    std::uintptr_t cur = reinterpret_cast<std::uintptr_t>(cpu_cursor_);
+    std::uintptr_t aligned = (cur + alignment - 1) & ~(alignment - 1);
+    std::uintptr_t next = aligned + size;
+    if (likely(next <= reinterpret_cast<std::uintptr_t>(cpu_end_))) {
+      cpu_cursor_ = reinterpret_cast<char *>(next);
+      return reinterpret_cast<void *>(aligned);
+    }
+    return allocate_cpu_heap_slow(size, alignment);
+  }
 
   template <CommandWithContext<ArgumentEncodingContext> F>
   void
@@ -133,6 +144,8 @@ public:
 
 private:
   CommandQueue *queue;
+  char *cpu_cursor_ = nullptr;
+  char *cpu_end_ = nullptr;
   WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
   
   CommandList<ArgumentEncodingContext> list_enc;
@@ -149,6 +162,8 @@ public:
     readback = {};
     list_enc.reset();
     ref_tracker.clear();
+    cpu_cursor_ = nullptr;
+    cpu_end_ = nullptr;
     attached_cmdbuf = nullptr;
   }
 };
@@ -204,6 +219,7 @@ public:
   ArgumentEncodingContext argument_encoding_ctx;
   WMT::Reference<WMT::SharedEvent> event;
   std::uint64_t current_event_seq_id = 0;
+  std::uint64_t pending_chunk_event_id_ = 0;
   FrameStatisticsContainer statistics;
   ResourceInitializer initializer;
   CounterPool counter_pool;
@@ -236,6 +252,13 @@ public:
   uint64_t
   GetCurrentEventSeqId() {
     return current_event_seq_id;
+  };
+
+  uint64_t
+  GetCurrentChunkEventId() {
+    if (!pending_chunk_event_id_)
+      pending_chunk_event_id_ = GetNextEventSeqId();
+    return pending_chunk_event_id_;
   };
 
 

@@ -368,12 +368,8 @@ public:
     case D3D11_QUERY_TIMESTAMP_DISJOINT:
     case D3D11_QUERY_EVENT: {
       if (ctx_state.has_dirty_op_since_last_event) {
-        auto event_id = cmd_queue.GetNextEventSeqId();
+        auto event_id = cmd_queue.GetCurrentChunkEventId();
         static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
-        InvalidateCurrentPass(true);
-        EmitOP([event_id](ArgumentEncodingContext &enc) mutable {
-          enc.signalEvent(event_id);
-        });
         promote_flush = true;
         ctx_state.has_dirty_op_since_last_event = false;
       } else {

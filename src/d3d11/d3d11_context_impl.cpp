@@ -1955,10 +1955,10 @@ public:
   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
     std::lock_guard<mutex_t> lock(mutex);
 
-    if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
+    auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout);
+    if (state_.InputAssembler.InputLayout.ptr() != expected.ptr()) {
       state_.InputAssembler.InputLayout = std::move(expected);
-    } else {
-      state_.InputAssembler.InputLayout = nullptr;
+      state_.InputAssembler.VertexBuffers.set_dirty();
     }
     InvalidateRenderPipeline();
   }
@@ -1981,8 +1981,6 @@ public:
   IASetVertexBuffers(
       UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppVertexBuffers, const UINT *pStrides, const UINT *pOffsets
   ) override {
-    std::lock_guard<mutex_t> lock(mutex);
-
     SetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
   }
 
@@ -1990,8 +1988,6 @@ public:
   STDMETHODCALLTYPE
   IAGetVertexBuffers(UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppVertexBuffers, UINT *pStrides, UINT *pOffsets)
       override {
-    std::lock_guard<mutex_t> lock(mutex);
-
     GetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
   }
 
@@ -3436,9 +3432,6 @@ public:
         ShaderStage.ConstantBuffers.set_dirty();
         ShaderStage.SRVs.set_dirty();
         ShaderStage.Samplers.set_dirty();
-        if constexpr (stage == PipelineStage::Vertex) {
-          state_.InputAssembler.VertexBuffers.set_dirty();
-        }
         if constexpr (stage == PipelineStage::Compute) {
           state_.ComputeStageUAV.UAVs.set_dirty();
         } else {
@@ -3515,14 +3508,12 @@ public:
           continue;
         }
         entry.FirstConstant = pFirstConstant ? pFirstConstant[slot - StartSlot] : 0;
+        entry.Buffer = GetResourceCommon(pConstantBuffer);
         if (pNumConstants) {
           entry.NumConstants = pNumConstants[slot - StartSlot];
         } else {
-          D3D11_BUFFER_DESC desc;
-          pConstantBuffer->GetDesc(&desc);
-          entry.NumConstants = desc.ByteWidth >> 4;
+          entry.NumConstants = entry.Buffer->buffer()->length() >> 4;
         }
-        entry.Buffer = GetResourceCommon(pConstantBuffer);
         EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.FirstConstant << 4](ArgumentEncodingContext &enc
              ) mutable { enc.bindConstantBuffer<Stage>(slot, offset, forward_rc(buffer)); });
       } else {
@@ -3771,18 +3762,23 @@ public:
         bool replaced = false;
         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
         if (!replaced) {
+          bool changed = false;
           if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
             VertexBuffers.set_dirty(slot);
             entry.Stride = pStrides[slot - StartSlot];
+            changed = true;
           }
           if (pOffsets && pOffsets[slot - StartSlot] != entry.Offset) {
             VertexBuffers.set_dirty(slot);
             entry.Offset = pOffsets[slot - StartSlot];
+            changed = true;
           }
-          EmitST([=, offset = entry.Offset,
-                stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
-            enc.bindVertexBufferOffset(slot, offset, stride);
-          });
+          if (changed) {
+            EmitST([=, offset = entry.Offset,
+                  stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
+              enc.bindVertexBufferOffset(slot, offset, stride);
+            });
+          }
           continue;
         }
         if (pStrides) {

@@ -31,8 +31,13 @@
 namespace dxmt {
 
 void *
-CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
-  return queue->AllocateCommandData(size, alignment);
+CommandChunk::allocate_cpu_heap_slow(size_t size, size_t alignment) {
+  constexpr size_t kSliceSize = 0x10000;
+  size_t slice = std::max(kSliceSize, size);
+  char *mem = static_cast<char *>(queue->AllocateCommandData(slice, alignment));
+  cpu_cursor_ = mem + size;
+  cpu_end_ = mem + slice;
+  return mem;
 }
 
 CommandQueue::CommandQueue(WMT::Device device) :
@@ -102,7 +107,8 @@ CommandQueue::CommitCurrentChunk() {
   auto chunk_id = ready_for_encode.load(std::memory_order_relaxed);
   auto &chunk = chunks[chunk_id % kCommandChunkCount];
   chunk.chunk_id = chunk_id;
-  chunk.chunk_event_id = GetNextEventSeqId();
+  chunk.chunk_event_id = pending_chunk_event_id_ ? pending_chunk_event_id_ : GetNextEventSeqId();
+  pending_chunk_event_id_ = 0;
   chunk.frame_ = frame_count;
   chunk.resource_initializer_event_id = initializer.flushToWait();
   auto& statistics = CurrentFrameStatistics();

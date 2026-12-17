@@ -199,60 +199,96 @@ private:
 };
 
 template <size_t Sz = kLane, size_t Forward = 1> class TrackingSet {
+  static_assert(Sz == 64);
+
 public:
-  TrackingSet() {
-    cursor = 0;
-    clear();
-  };
+  TrackingSet() : max_id_(0), bit64_(0), mask_(0) {}
 
   bool
   add(EncoderId id) {
-    assert(storage_[cursor] <= id);
-    if (storage_[cursor] == id)
+    assert(max_id_ <= id);
+    if (max_id_ == id)
       return false;
-    {
-      cursor++;
-      cursor = cursor % Sz;
+    if (max_id_ == 0) {
+      max_id_ = id;
+      bit64_ = 0;
+      mask_ = 1ull;
+      return true;
     }
-    storage_[cursor] = id;
+    EncoderId delta = id - max_id_;
+    if (delta <= 63) {
+      bit64_ = (mask_ >> (64 - delta)) & 1ull;
+      mask_ = (mask_ << delta) | 1ull;
+    } else if (delta == 64) {
+      bit64_ = mask_ & 1ull;
+      mask_ = 1ull;
+    } else {
+      bit64_ = 0;
+      mask_ = 1ull;
+    }
+    max_id_ = id;
     return true;
-  };
+  }
 
   bool
-  isLastAccess(EncoderId id) {
-    return storage_[cursor] == id;
+  isLastAccess(EncoderId id) const {
+    return max_id_ == id;
   }
 
   void
   clear() {
-    storage_[cursor] = 0;
-  };
+    max_id_ = 0;
+    bit64_ = 0;
+    mask_ = 0;
+  }
 
   template <typename Fn>
   size_t
-  enumerate(EncoderId id_before, Fn &&fn) {
-    size_t count = 0;
+  enumerate(EncoderId id_before, Fn &&fn) const {
     assert(id_before > Sz);
-    for (size_t i = 0; i < Sz; i++) {
-      auto c = storage_[(cursor + Sz - i) % Sz];
-      if (c >= id_before) {
-        assert(c - id_before <= Forward);
-        continue;
-      }
-      if (c > (id_before - Sz)) {
-        fn(c);
+    if (max_id_ == 0)
+      return 0;
+    size_t count = 0;
+    uint64_t m = mask_;
+    if (max_id_ >= id_before) {
+      EncoderId diff = max_id_ - id_before;
+      assert(diff <= Forward);
+      EncoderId skip = diff + 1;
+      if (skip >= 64)
+        m = 0;
+      else
+        m &= (~0ull << skip);
+    } else {
+      EncoderId gap = id_before - max_id_;
+      if (gap >= Sz)
+        return 0;
+      EncoderId keep = Sz - gap;
+      if (keep < 64)
+        m &= ((1ull << keep) - 1ull);
+    }
+    while (m) {
+      unsigned b = bit::tzcnt(m);
+      fn(max_id_ - b);
+      count++;
+      m &= (m - 1);
+    }
+    if (bit64_ && max_id_ > 64) {
+      EncoderId c64 = max_id_ - 64;
+      if (c64 < id_before && c64 > (id_before - Sz)) {
+        fn(c64);
         count++;
-        continue;
       }
-      break;
     }
     return count;
   }
 
 private:
-  EncoderId storage_[Sz + Forward];
-  uint32_t cursor;
+  uint64_t max_id_ : 63;
+  uint64_t bit64_  : 1;
+  uint64_t mask_;
 };
+
+static_assert(sizeof(TrackingSet<>) == 16);
 
 constexpr auto kBarrierTypeRW = 1 << 0;
 constexpr auto kBarrierTypeWaW = 1 << 1;
@@ -288,6 +324,8 @@ private:
   uint64_t isSharedPreRaster      : 1 = 0;
   uint64_t lastWriteFromPreRaster : 1 = 0;
 };
+
+static_assert(sizeof(GenericAccessTracker) == 32);
 
 class FenceLocalityCheck {
 public:

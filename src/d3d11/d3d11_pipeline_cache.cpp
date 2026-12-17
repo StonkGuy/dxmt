@@ -13,6 +13,7 @@
 #include "util_string.hpp"
 #include "../d3d10/d3d10_shader.hpp"
 #include "../d3d10/d3d10_input_layout.hpp"
+#include <chrono>
 #include <cstring>
 #include <shared_mutex>
 
@@ -280,8 +281,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       WMT::Reference<WMT::Error> ser_err;
       if (lookup_archive) {
         serialize_archive = mtl_device.newBinaryArchive(path_.c_str(), ser_err);
-      }
-      if (!serialize_archive) {
+      } else {
         WMT::Reference<WMT::Error> empty_err;
         serialize_archive = mtl_device.newBinaryArchive(nullptr, empty_err);
       }
@@ -298,8 +298,15 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
     void notifyCompiled() noexcept override {
       uint32_t pending = pending_count_.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (pending >= kFlushBatch && serialize_archive) {
-        std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (!serialize_archive)
+        return;
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      last_notify_time_ = std::chrono::steady_clock::now();
+      bool urgent = pending >= kFlushBatch;
+      if (urgent)
+        flush_immediate_ = true;
+      if (!armed_ || urgent) {
+        armed_ = true;
         flush_requested_ = true;
         cv_.notify_one();
       }
@@ -312,6 +319,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       {
         std::lock_guard<dxmt::mutex> lock(mutex_);
         stop_ = true;
+        flush_immediate_ = true;
         flush_requested_ = true;
       }
       cv_.notify_one();
@@ -321,7 +329,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     }
 
   private:
-    static constexpr uint32_t kFlushBatch = 16;
+    static constexpr uint32_t kFlushBatch = 128;
+    static constexpr auto kFlushIdleDelay = std::chrono::seconds(5);
 
     void flushNow() {
       if (!serialize_archive || path_.empty())
@@ -339,7 +348,17 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
         {
           std::unique_lock<dxmt::mutex> lock(mutex_);
           cv_.wait(lock, [this]() { return stop_ || flush_requested_; });
+          if (stop_)
+            break;
+          while (!stop_ && !flush_immediate_) {
+            auto deadline = last_notify_time_ + kFlushIdleDelay;
+            if (std::chrono::steady_clock::now() >= deadline)
+              break;
+            cv_.wait_until(lock, deadline);
+          }
           flush_requested_ = false;
+          flush_immediate_ = false;
+          armed_ = false;
           if (stop_)
             break;
         }
@@ -353,7 +372,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     dxmt::mutex mutex_;
     dxmt::condition_variable cv_;
     dxmt::thread writer_thread_;
+    std::chrono::steady_clock::time_point last_notify_time_{};
     bool flush_requested_ = false;
+    bool flush_immediate_ = false;
+    bool armed_ = false;
     bool stop_ = false;
   };
 

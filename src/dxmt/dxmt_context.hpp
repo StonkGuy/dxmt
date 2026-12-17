@@ -575,6 +575,11 @@ public:
       cmd.stages = GetStagesFromResidencyMask(requested);
     }
   }
+  void trackResidency(WMT::Allocation alloc, uint64_t bytes) {
+    if (residency_tracker_)
+      residency_tracker_->track(alloc, bytes, seq_id_);
+  }
+
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(Counter *counter) {
@@ -583,6 +588,7 @@ public:
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, true, true);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
       makeResident<stage, kind>(allocation->buffer(), requested);
+      trackResidency(allocation->buffer(), 4096);
     };
   }
   template <PipelineStage stage, PipelineKind kind>
@@ -593,6 +599,7 @@ public:
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
       makeResident<stage, kind>(allocation->buffer(), requested);
+      trackResidency(allocation->buffer(), buffer->length());
     };
   }
   template <PipelineStage stage, PipelineKind kind>
@@ -602,7 +609,9 @@ public:
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
-      makeResident<stage, kind>(buffer->view(viewId, allocation), requested);
+      auto view = buffer->view(viewId, allocation);
+      makeResident<stage, kind>(view, requested);
+      trackResidency(view, buffer->length());
     };
   }
   template <PipelineStage stage, PipelineKind kind>
@@ -614,6 +623,13 @@ public:
     auto &view = texture->view(viewId, allocation);
     if (CheckResourceResidency(view.residency, encoder_id, requested)) {
       makeResident<stage, kind>(view.texture, requested);
+      if (residency_tracker_) {
+        uint64_t est_bytes = std::max<uint64_t>(
+            4096, uint64_t(texture->width()) * texture->height() * texture->depth() *
+                      std::max(1u, texture->arrayLength()) * std::max(1u, texture->sampleCount()) * 4
+        );
+        residency_tracker_->track(allocation->texture(), est_bytes, seq_id_);
+      }
     };
   }
 
@@ -824,6 +840,7 @@ public:
   QueryReadbacks flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id);
 
   uint64_t currentSeqId() {return seq_id_;}
+  uint64_t currentCoherentSeqId();
 
   uint64_t currentFrameId() {return frame_id_;}
 
@@ -986,6 +1003,7 @@ private:
 
   uint64_t intrapass_barrier_control_bits_ = 0;
 
+  ResidencySetTracker *residency_tracker_ = nullptr;
   CommandQueue& queue_;
 };
 

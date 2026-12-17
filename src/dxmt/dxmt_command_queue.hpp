@@ -181,6 +181,7 @@ private:
   dxmt::thread finishThread;
   WMT::Device device;
   WMT::Reference<WMT::CommandQueue> commandQueue;
+  ResidencySetTracker residency_tracker;
 
   obj_handle_t shared_event_listener;
   dxmt::thread event_listener_thread;
@@ -318,6 +319,8 @@ public:
         cpu_command_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
     return ptr_add(block.ptr, offset);
   }
+
+  ResidencySetTracker &residencyTracker() { return residency_tracker; }
 
   void Retain(uint64_t seq, Allocation *allocation);
 };

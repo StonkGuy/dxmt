@@ -4,14 +4,15 @@
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_math.hpp"
+#include <deque>
 #include <mutex>
-#include <queue>
 
 namespace dxmt {
 
-constexpr size_t kStagingBlockSize = 0x2000000; // 32MB
+constexpr size_t kStagingBlockSize = 0x800000; // 8MB
 constexpr size_t kStagingBlockSizeForDeferredContext = 0x200000; // 2MB
-constexpr size_t kStagingBlockLifetime = 300;
+constexpr size_t kStagingBlockIdleChunks = 60;
+constexpr size_t kStagingBlockLifetime = kStagingBlockIdleChunks;
 
 template <typename Allocator, size_t BlockSize = kStagingBlockSize, class mutex = dxmt::mutex> class RingBumpState {
 
@@ -44,7 +45,7 @@ private:
     return {allocation.block, offset};
   };
 
-  std::queue<Allocation> fifo;
+  std::deque<Allocation> blocks_;
   mutex mutex_;
   Allocator allocator_;
 };
@@ -64,7 +65,9 @@ public:
 
     Block() = default;
     Block(const Block &copy) = delete;
+    Block &operator=(const Block &) = delete;
     Block(Block &&move) = default;
+    Block &operator=(Block &&move) = default;
   };
 
   Block
@@ -105,11 +108,24 @@ public:
     Block() = default;
 
     Block(const Block &) = delete;
+    Block &operator=(const Block &) = delete;
     Block(Block &&move) {
       buffer = std::move(move.buffer);
       gpu_address = move.gpu_address;
       mapped_address = move.mapped_address;
       move.mapped_address = nullptr;
+    };
+    Block &operator=(Block &&move) {
+      if (this != &move) {
+        if (mapped_address) {
+          free(mapped_address);
+        }
+        buffer = std::move(move.buffer);
+        gpu_address = move.gpu_address;
+        mapped_address = move.mapped_address;
+        move.mapped_address = nullptr;
+      }
+      return *this;
     };
   };
 
@@ -141,9 +157,20 @@ public:
     Block() = default;
 
     Block(const Block &) = delete;
+    Block &operator=(const Block &) = delete;
     Block(Block &&move) {
       ptr = move.ptr;
       move.ptr = nullptr;
+    };
+    Block &operator=(Block &&move) {
+      if (this != &move) {
+        if (ptr) {
+          free(ptr);
+        }
+        ptr = move.ptr;
+        move.ptr = nullptr;
+      }
+      return *this;
     };
 
     ~Block() {
@@ -168,13 +195,12 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
     uint64_t seq_id, uint64_t coherent_id, size_t size, size_t alignment
 ) {
   std::lock_guard<mutex> lock(mutex_);
-  while (!fifo.empty()) {
-    auto &latest = fifo.back();
-    if ((align(latest.allocated_size, alignment) + size) > latest.total_size) {
-      break;
+  if (!blocks_.empty()) {
+    auto &latest = blocks_.back();
+    if ((align(latest.allocated_size, alignment) + size) <= latest.total_size) {
+      latest.last_used_seq_id = seq_id;
+      return suballocate(latest, size, alignment);
     }
-    latest.last_used_seq_id = seq_id;
-    return suballocate(latest, size, alignment);
   }
   return suballocate(
       allocate_or_reuse_block(
@@ -188,20 +214,31 @@ template <typename Allocator, size_t BlockSize, class mutex>
 void
 RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
   std::lock_guard<mutex> lock(mutex_);
-  while (!fifo.empty()) {
-    auto &front = fifo.front();
-    if (front.last_used_seq_id > coherent_id)
-      break;
-    auto expired = (coherent_id - front.last_used_seq_id) > kStagingBlockLifetime ||
-                   front.inc_time_to_live > kStagingBlockLifetime || coherent_id == -1ull;
-    auto adhoc = front.total_size != BlockSize;
-    if (expired || adhoc) {
-      // can be deallocated
-      fifo.pop();
+  bool has_standard = false;
+  if (coherent_id != ~0ull) {
+    for (const auto &b : blocks_) {
+      if (b.total_size == BlockSize &&
+          (b.last_used_seq_id > coherent_id || (coherent_id - b.last_used_seq_id) <= kStagingBlockIdleChunks)) {
+        has_standard = true;
+        break;
+      }
+    }
+  }
+  for (size_t i = blocks_.size(); i > 0; --i) {
+    auto &b = blocks_[i - 1];
+    if (coherent_id != ~0ull && b.last_used_seq_id > coherent_id)
+      continue;
+    if (b.total_size != BlockSize || coherent_id == ~0ull) {
+      blocks_.erase(blocks_.begin() + (i - 1));
       continue;
     }
-    front.inc_time_to_live++;
-    break;
+    if ((coherent_id - b.last_used_seq_id) > kStagingBlockIdleChunks) {
+      if (!has_standard) {
+        has_standard = true;
+      } else {
+        blocks_.erase(blocks_.begin() + (i - 1));
+      }
+    }
   }
 };
 
@@ -210,32 +247,28 @@ RingBumpState<Allocator, BlockSize, mutex>::Allocation &
 RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
     uint64_t seq_id, uint64_t coherent_id, size_t block_size
 ) {
-  while (!fifo.empty()) {
-    auto &front = fifo.front();
-    if (front.last_used_seq_id < coherent_id) {
-      if (front.total_size != BlockSize) {
-        fifo.pop();
-        continue;
-      } else if (front.total_size >= block_size) {
-        front.last_used_seq_id = seq_id;
-        front.allocated_size = 0;
-        front.inc_time_to_live = 0;
-        fifo.push(std::move(front));
-        fifo.pop();
-        return fifo.back();
+  if (block_size == BlockSize) {
+    for (size_t i = blocks_.size(); i > 0; --i) {
+      auto idx = i - 1;
+      if (blocks_[idx].total_size == BlockSize && blocks_[idx].last_used_seq_id <= coherent_id) {
+        Allocation reused = std::move(blocks_[idx]);
+        blocks_.erase(blocks_.begin() + idx);
+        reused.last_used_seq_id = seq_id;
+        reused.allocated_size = 0;
+        reused.inc_time_to_live = 0;
+        blocks_.push_back(std::move(reused));
+        return blocks_.back();
       }
-      WARN("forced to allocate new block of size ", block_size);
     }
-    break;
   }
-  fifo.push({
+  blocks_.push_back({
       .allocated_size = 0,
       .total_size = block_size,
       .last_used_seq_id = seq_id,
       .inc_time_to_live = 0,
       .block = allocator_.allocate(block_size),
   });
-  return fifo.back();
+  return blocks_.back();
 };
 
 } // namespace dxmt

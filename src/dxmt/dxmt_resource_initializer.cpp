@@ -393,6 +393,11 @@ ResourceInitializer::flushInternal() {
   reset();
   cached_coherent_seq_id = upload_queue_event_.signaledValue();
   gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+  if (zero_buffer_ && cached_coherent_seq_id >= zero_buffer_last_used_seq_ &&
+      current_seq_id_ > zero_buffer_last_used_seq_ + 60) {
+    zero_buffer_ = nullptr;
+    zero_buffer_size_ = 0;
+  }
   return seq_id;
 }
 
@@ -402,6 +407,11 @@ ResourceInitializer::flushToWait() {
 
   if (idle()) {
     gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+    if (zero_buffer_ && cached_coherent_seq_id >= zero_buffer_last_used_seq_ &&
+        current_seq_id_ > zero_buffer_last_used_seq_ + 60) {
+      zero_buffer_ = nullptr;
+      zero_buffer_size_ = 0;
+    }
     if (cached_coherent_seq_id == current_seq_id_ - 1)
       return 0;
     cached_coherent_seq_id = upload_queue_event_.signaledValue();
@@ -493,6 +503,7 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     fill->offset = 0;
     fill->value = 0;
   }
+  zero_buffer_last_used_seq_ = current_seq_id_;
   return zero_buffer_;
 }
 

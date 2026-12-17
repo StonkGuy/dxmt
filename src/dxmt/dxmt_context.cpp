@@ -39,6 +39,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
     mv_scale_cmd(device, lib, *this),
     tile_barrier_cmd(device, lib, *this),
     timestamp_state_(device),
+    residency_tracker_(queue.residencyTracker().enabled() ? &queue.residencyTracker() : nullptr),
     queue_(queue) {
   dummy_sampler_info_.support_argument_buffers = true;
   dummy_sampler_info_.border_color = WMTSamplerBorderColorTransparentBlack;
@@ -880,6 +881,11 @@ ArgumentEncodingContext::bumpVisibilityResultOffset() {
       cmd.offset = offset << 3;
     }
   }
+}
+
+uint64_t
+ArgumentEncodingContext::currentCoherentSeqId() {
+  return queue_.CoherentSeqId();
 }
 
 FrameStatistics&

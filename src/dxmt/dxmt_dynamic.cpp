@@ -26,16 +26,21 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id) {
     if (fifo.empty()) {
       break;
     }
-    auto entry = fifo.front();
+    auto &entry = fifo.front();
     if (entry.will_free_at > coherent_seq_id) {
       break;
     }
-    fifo.pop();
-    if (entry.allocation->flags().test(BufferAllocationFlag::ExternalShm)) {
+    auto alloc = std::move(entry.allocation);
+    fifo.pop_front();
+    if (alloc->flags().test(BufferAllocationFlag::ExternalShm)) {
       continue;
     }
-    ret = std::move(entry.allocation);
+    ret = std::move(alloc);
     break;
+  }
+  while (fifo.size() > 2 && fifo.front().will_free_at <= coherent_seq_id &&
+         (coherent_seq_id - fifo.front().will_free_at) > 120) {
+    fifo.pop_front();
   }
   if (!ret.ptr())
     ret = buffer->allocate(flags_);
@@ -46,7 +51,7 @@ void
 DynamicBuffer::updateImmediateName(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation, uint32_t suballocation, bool owned_by_command_list) {
   std::lock_guard<dxmt::mutex> lock(mutex_);
   if (!owned_by_command_list_)
-    fifo.push(QueueEntry{.allocation = std::move(name_), .will_free_at = current_seq_id});
+    fifo.push_back(QueueEntry{.allocation = std::move(name_), .will_free_at = current_seq_id});
   name_ = std::move(allocation);
   name_suballocation_ = suballocation;
   owned_by_command_list_ = owned_by_command_list;
@@ -62,7 +67,7 @@ DynamicBuffer::recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocatio
       return;
     }
   }
-  fifo.push(QueueEntry{.allocation = std::move(allocation), .will_free_at = current_seq_id});
+  fifo.push_back(QueueEntry{.allocation = std::move(allocation), .will_free_at = current_seq_id});
 }
 
 uint32_t
@@ -97,13 +102,17 @@ DynamicLinearTexture::allocate(uint64_t coherent_seq_id) {
     if (fifo.empty()) {
       break;
     }
-    auto entry = fifo.front();
+    auto &entry = fifo.front();
     if (entry.will_free_at > coherent_seq_id) {
       break;
     }
     ret = std::move(entry.allocation);
-    fifo.pop();
+    fifo.pop_front();
     break;
+  }
+  while (fifo.size() > 2 && fifo.front().will_free_at <= coherent_seq_id &&
+         (coherent_seq_id - fifo.front().will_free_at) > 120) {
+    fifo.pop_front();
   }
   if (!ret.ptr())
     ret = texture->allocate(flags_);
@@ -114,7 +123,7 @@ void
 DynamicLinearTexture::updateImmediateName(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation, bool owned_by_command_list) {
   std::lock_guard<dxmt::mutex> lock(mutex_);
   if (!owned_by_command_list_)
-    fifo.push(QueueEntry{.allocation = std::move(name_), .will_free_at = current_seq_id});
+    fifo.push_back(QueueEntry{.allocation = std::move(name_), .will_free_at = current_seq_id});
   name_ = std::move(allocation);
   owned_by_command_list_ = owned_by_command_list;
 }
@@ -129,7 +138,7 @@ DynamicLinearTexture::recycle(uint64_t current_seq_id, Rc<TextureAllocation> &&a
       return;
     }
   }
-  fifo.push(QueueEntry{.allocation = std::move(allocation), .will_free_at = current_seq_id});
+  fifo.push_back(QueueEntry{.allocation = std::move(allocation), .will_free_at = current_seq_id});
 }
 
 } // namespace dxmt

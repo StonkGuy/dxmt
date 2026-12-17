@@ -2,6 +2,13 @@
 #include "winemetal.h"
 #include <cstdint>
 #include "ftl.hpp"
+#include "config/config.hpp"
+#include "thread.hpp"
+#include <algorithm>
+#include <list>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace dxmt {
 
@@ -76,5 +83,127 @@ GetStagesFromResidencyMask(DXMT_RESOURCE_RESIDENCY mask) {
               ? WMTRenderStageMesh
               : WMTRenderStages(0));
 }
+
+
+class ResidencySetTracker {
+public:
+  ResidencySetTracker(WMT::Device device, WMT::CommandQueue queue) {
+    uint64_t major = 0, minor = 0, patch = 0;
+    WMTGetOSVersion(&major, &minor, &patch);
+    if (major < 15)
+      return;
+
+    int32_t cfg_mib = Config::getInstance().getOption<int32_t>("dxmt.residencyMaxTotalMiB", 0);
+    if (cfg_mib < 0)
+      return;
+    if (cfg_mib > 0) {
+      budget_bytes_ = uint64_t(cfg_mib) * 1024ull * 1024ull;
+    } else {
+      uint64_t rec = device.recommendedMaxWorkingSetSize();
+      budget_bytes_ = rec ? std::min(rec / 4, 2048ull * 1024 * 1024) : (1024ull * 1024 * 1024);
+    }
+
+    WMT::Reference<WMT::Error> err;
+    set_ = device.newResidencySet(256, err);
+    if (set_) {
+      queue.addResidencySet(set_);
+    }
+  }
+
+  ~ResidencySetTracker() {
+    if (set_) {
+      set_.removeAllAllocations();
+      set_.commit();
+    }
+  }
+
+  bool enabled() const {
+    return static_cast<bool>(set_);
+  }
+
+  void track(WMT::Allocation alloc, uint64_t bytes, uint64_t current_seq) {
+    if (!set_ || !alloc)
+      return;
+    obj_handle_t handle = alloc.handle;
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    auto it = entries_.find(handle);
+    if (it != entries_.end()) {
+      it->second.last_used_seq = current_seq;
+      lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+      return;
+    }
+    lru_.push_front(handle);
+    entries_.emplace(handle, Entry{
+        .ref = alloc,
+        .bytes = bytes,
+        .last_used_seq = current_seq,
+        .lru_it = lru_.begin(),
+    });
+    total_bytes_ += bytes;
+    pending_add_.push_back(alloc);
+    dirty_ = true;
+  }
+
+  void commitAndEvict(uint64_t current_seq, uint64_t coherent_seq) {
+    if (!set_)
+      return;
+    std::vector<WMT::Reference<WMT::Allocation>> hold_until_commit;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      std::vector<WMT::Allocation> to_remove;
+      while (!lru_.empty()) {
+        obj_handle_t handle = lru_.back();
+        auto it = entries_.find(handle);
+        if (it == entries_.end()) {
+          lru_.pop_back();
+          continue;
+        }
+        auto &entry = it->second;
+        if (entry.last_used_seq > coherent_seq)
+          break;
+        bool over_budget = total_bytes_ > budget_bytes_;
+        bool expired = current_seq > entry.last_used_seq + kIdleEvictChunks;
+        if (!over_budget && !expired)
+          break;
+        to_remove.push_back(entry.ref);
+        hold_until_commit.push_back(std::move(entry.ref));
+        total_bytes_ -= entry.bytes;
+        lru_.pop_back();
+        entries_.erase(it);
+        dirty_ = true;
+      }
+      if (!dirty_)
+        return;
+      if (!to_remove.empty()) {
+        set_.removeAllocations(to_remove.data(), to_remove.size());
+      }
+      if (!pending_add_.empty()) {
+        set_.addAllocations(pending_add_.data(), pending_add_.size());
+        pending_add_.clear();
+      }
+      set_.commit();
+      dirty_ = false;
+    }
+  }
+
+private:
+  static constexpr uint64_t kIdleEvictChunks = 600;
+
+  struct Entry {
+    WMT::Reference<WMT::Allocation> ref;
+    uint64_t bytes = 0;
+    uint64_t last_used_seq = 0;
+    std::list<obj_handle_t>::iterator lru_it;
+  };
+
+  WMT::Reference<WMT::ResidencySet> set_;
+  uint64_t budget_bytes_ = 0;
+  uint64_t total_bytes_ = 0;
+  bool dirty_ = false;
+  dxmt::mutex mutex_;
+  std::list<obj_handle_t> lru_;
+  std::unordered_map<obj_handle_t, Entry> entries_;
+  std::vector<WMT::Allocation> pending_add_;
+};
 
 } // namespace dxmt

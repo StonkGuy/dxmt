@@ -26,7 +26,7 @@
 namespace dxmt {
 
 constexpr size_t kResourceInitializerCpuCommandHeapSize = 0x100000; // 1MB
-constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x2000000; // 32MB
+constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x800000; // 8MB
 constexpr size_t kResourceInitializerGpuUploadHeapAlignment = 256;
 constexpr size_t kResourceInitializerChunks = 2;
 
@@ -146,6 +146,7 @@ private:
   WMT::Reference<WMT::SharedEvent> upload_queue_event_;
   WMT::Reference<WMT::Buffer> zero_buffer_;
   size_t zero_buffer_size_ = 0;
+  uint64_t zero_buffer_last_used_seq_ = 0;
   dxmt::mutex mutex_;
 
   void *cpu_command_heap;

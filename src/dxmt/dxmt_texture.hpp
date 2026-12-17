@@ -338,13 +338,14 @@ class RenamableTexturePool {
 public:
   void incRef();
   void decRef();
-  Rc<TextureAllocation> getNext(uint64_t frame_);
+  Rc<TextureAllocation> getNext(uint64_t frame_, uint64_t coherent_seq = 0);
 
   RenamableTexturePool(Texture *texture, size_t capacity,Flags<TextureAllocationFlag> allocation_flags);
 
 private:
   Rc<Texture> texture_;
   std::vector<Rc<TextureAllocation>> allocations_;
+  std::vector<uint64_t> last_used_seq_;
   uint64_t last_frame_ = 0;
   Flags<TextureAllocationFlag> allocation_flags_;
   unsigned capacity_;

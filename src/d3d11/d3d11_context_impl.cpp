@@ -4464,7 +4464,7 @@ public:
       enc.discardTexture(old_alloc, view, ClearFlags);
       if (renamable.ptr() && ClearFlags == DepthStencilPlanarFlags(texture->pixelFormat()) &&
           old_alloc->last_access_chunk_seq == enc.currentSeqId()) {
-        texture->rename(renamable->getNext(enc.currentSeqId()));
+        texture->rename(renamable->getNext(enc.currentSeqId(), enc.currentCoherentSeqId()));
       }
       enc.clearDepthStencil(forward_rc(texture), view, array_length, ClearFlags, Depth, Stencil);
     });

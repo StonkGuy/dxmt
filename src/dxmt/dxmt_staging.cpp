@@ -72,16 +72,29 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
       break;
     }
     ret = entry.id;
-    fifo.pop();
+    fifo.pop_front();
     break;
+  }
+  while (fifo.size() > 2 && fifo.front().will_free_at <= coherent_seq_id &&
+         (coherent_seq_id - fifo.front().will_free_at) > 120) {
+    auto excess_id = fifo.front().id;
+    fifo.pop_front();
+    buffer_pool[excess_id] = nullptr;
+    free_slots_.push_back(excess_id);
   }
   if (ret == ~0ull) {
     Flags<BufferAllocationFlag> flags;
 #ifdef __i386__
     flags.set(BufferAllocationFlag::CpuPlaced);
 #endif
-    buffer_pool.push_back(buffer_->allocate(flags));
-    ret = buffer_pool.size() - 1;
+    if (!free_slots_.empty()) {
+      ret = free_slots_.back();
+      free_slots_.pop_back();
+      buffer_pool[ret] = buffer_->allocate(flags);
+    } else {
+      buffer_pool.push_back(buffer_->allocate(flags));
+      ret = buffer_pool.size() - 1;
+    }
   }
   return ret;
 }
@@ -89,7 +102,7 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
 void
 StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocation) {
   std::lock_guard<dxmt::mutex> lock(mutex_);
-  fifo.push(QueueEntry{.id = immediate_name_, .will_free_at = current_seq_id});
+  fifo.push_back(QueueEntry{.id = immediate_name_, .will_free_at = current_seq_id});
   immediate_name_ = allocation;
   cpu_coherent_after_finished_seq_id = 0;
   gpu_occupied_until_finished_seq_id = 0;

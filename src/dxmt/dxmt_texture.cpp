@@ -369,6 +369,7 @@ RenamableTexturePool::RenamableTexturePool(
 ) :
     texture_(texture),
     allocations_(capacity, nullptr),
+    last_used_seq_(capacity, 0),
     allocation_flags_(allocation_flags),
     capacity_(capacity) {}
 
@@ -384,14 +385,23 @@ RenamableTexturePool::decRef() {
 };
 
 Rc<TextureAllocation>
-RenamableTexturePool::getNext(uint64_t frame) {
+RenamableTexturePool::getNext(uint64_t frame, uint64_t coherent_seq) {
   if (frame > last_frame_) {
     last_frame_ = frame;
     current_index_ = 0;
   }
+  if (coherent_seq > 0) {
+    for (size_t i = 2; i < capacity_; i++) {
+      if (allocations_[i].ptr() && allocations_[i].ptr() != texture_->current() &&
+          last_used_seq_[i] <= coherent_seq && frame > last_used_seq_[i] + 120) {
+        allocations_[i] = nullptr;
+      }
+    }
+  }
   auto current_index = current_index_++ % capacity_;
   if (!allocations_[current_index].ptr())
     allocations_[current_index] = texture_->allocate(allocation_flags_);
+  last_used_seq_[current_index] = frame;
   return allocations_[current_index];
 }
 

@@ -40,6 +40,7 @@ CommandQueue::CommandQueue(WMT::Device device) :
     finishThread([this]() { this->WaitForFinishThread(); }),
     device(device),
     commandQueue(device.newCommandQueue(kCommandChunkCount)),
+    residency_tracker(device, commandQueue),
     shared_event_listener(SharedEventListener_create()),
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
     staging_allocator({
@@ -164,6 +165,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
   }
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
+  residency_tracker.commitAndEvict(seq, cpu_coherent.signaledValue());
   cmdbuf.commit();
 
   ready_for_commit.fetch_add(1, std::memory_order_release);

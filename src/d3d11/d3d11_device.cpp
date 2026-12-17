@@ -1049,6 +1049,18 @@ public:
     return S_OK;
   };
 
+  void GetBinaryArchiveLookup(const obj_handle_t *&archives, uint8_t &count) override {
+    pipeline_cache_->GetBinaryArchiveLookup(archives, count);
+  }
+
+  obj_handle_t GetBinaryArchiveForSerialization() override {
+    return pipeline_cache_->GetBinaryArchiveForSerialization();
+  }
+
+  void NotifyPipelineCompiled(bool cache_hit) override {
+    pipeline_cache_->NotifyPipelineCompiled(cache_hit);
+  }
+
   Device &GetDXMTDevice() override { return device_; };
 
   void CreateCommandList(ID3D11CommandList** pCommandList) final {

@@ -625,6 +625,10 @@ WINEMETAL_API obj_handle_t MTLDevice_newComputePipelineState(
     obj_handle_t device, const struct WMTComputePipelineInfo *info, obj_handle_t *err_out
 );
 
+WINEMETAL_API obj_handle_t MTLDevice_newComputePipelineStateEx(
+    obj_handle_t device, const struct WMTComputePipelineInfo *info, obj_handle_t *err_out, bool *cache_hit_out
+);
+
 WINEMETAL_API obj_handle_t MTLCommandBuffer_blitCommandEncoder(obj_handle_t cmdbuf);
 
 WINEMETAL_API obj_handle_t MTLCommandBuffer_computeCommandEncoder(obj_handle_t cmdbuf, bool concurrent);
@@ -862,6 +866,14 @@ MTLDevice_newRenderPipelineState(obj_handle_t device, const struct WMTRenderPipe
 
 WINEMETAL_API obj_handle_t MTLDevice_newMeshRenderPipelineState(
     obj_handle_t device, const struct WMTMeshRenderPipelineInfo *info, obj_handle_t *err_out
+);
+
+WINEMETAL_API obj_handle_t MTLDevice_newRenderPipelineStateEx(
+    obj_handle_t device, const struct WMTRenderPipelineInfo *info, obj_handle_t *err_out, bool *cache_hit_out
+);
+
+WINEMETAL_API obj_handle_t MTLDevice_newMeshRenderPipelineStateEx(
+    obj_handle_t device, const struct WMTMeshRenderPipelineInfo *info, obj_handle_t *err_out, bool *cache_hit_out
 );
 
 struct WMTSize {
@@ -1988,6 +2000,8 @@ enum WMTMetalVersion : uint32_t {
 WINEMETAL_API obj_handle_t MTLDevice_newBinaryArchive(obj_handle_t device, const char *url, obj_handle_t *err_out);
 
 WINEMETAL_API void MTLBinaryArchive_serialize(obj_handle_t archive, const char *url, obj_handle_t *err_out);
+
+WINEMETAL_API void MTLBinaryArchive_flushQueue(void);
 
 WINEMETAL_API obj_handle_t DispatchData_alloc_init(uint64_t native_ptr, uint64_t length);
 

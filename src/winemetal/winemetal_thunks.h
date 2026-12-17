@@ -130,6 +130,7 @@ struct unixcall_mtldevice_newcomputepso {
   struct WMTConstMemoryPointer info;
   obj_handle_t ret_error;
   obj_handle_t ret_pso;
+  uint8_t ret_cache_hit;
 };
 
 struct unixcall_mtldevice_newrenderpso {
@@ -137,6 +138,7 @@ struct unixcall_mtldevice_newrenderpso {
   struct WMTConstMemoryPointer info;
   obj_handle_t ret_error;
   obj_handle_t ret_pso;
+  uint8_t ret_cache_hit;
 };
 
 struct unixcall_mtldevice_newmeshrenderpso {
@@ -144,6 +146,7 @@ struct unixcall_mtldevice_newmeshrenderpso {
   struct WMTConstMemoryPointer info;
   obj_handle_t ret_error;
   obj_handle_t ret_pso;
+  uint8_t ret_cache_hit;
 };
 
 struct unixcall_generic_obj_cmd_noret {

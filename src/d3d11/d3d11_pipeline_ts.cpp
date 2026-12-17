@@ -182,10 +182,18 @@ public:
     // FIXME: might be different on AMD GPU, if it's ever supported
     info.object_tgsize_is_multiple_of_sgwidth = true;
 
+    const obj_handle_t *lookup_archives = nullptr;
+    uint8_t lookup_count = 0;
+    device_->GetBinaryArchiveLookup(lookup_archives, lookup_count);
+    info.binary_archives_for_lookup.set(lookup_archives);
+    info.num_binary_archives_for_lookup = lookup_count;
+    info.binary_archive_for_serialization = device_->GetBinaryArchiveForSerialization();
+
+    bool cache_hit = false;
     {
       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
       state_rasterization_ =
-          device_->GetMTLDevice().newRenderPipelineState(info, err);
+          device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
     }
     if (state_rasterization_ == nullptr) {
       ERR("Failed to create tessellation raster PSO: ",
@@ -198,9 +206,10 @@ public:
       bool retried = false;
       if (DropIntegerColorWrites(info, num_rtvs, ps_uint_output_registers, ps_sint_output_registers, false)) {
         retried = true;
+        cache_hit = false;
         std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
         state_rasterization_ =
-            device_->GetMTLDevice().newRenderPipelineState(info, err);
+            device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
         if (state_rasterization_ != nullptr)
           WARN("Created tessellation raster PSO with mismatched integer "
                "color attachment write(s) dropped");
@@ -208,9 +217,10 @@ public:
       if (state_rasterization_ == nullptr &&
           DropIntegerColorWrites(info, num_rtvs, 0, 0, true)) {
         retried = true;
+        cache_hit = false;
         std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
         state_rasterization_ =
-            device_->GetMTLDevice().newRenderPipelineState(info, err);
+            device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
         if (state_rasterization_ != nullptr)
           WARN("Created tessellation raster PSO with writes to integer "
                "color attachment(s) dropped");
@@ -219,6 +229,8 @@ public:
         ERR("Tessellation PSO retry without integer color writes also "
             "failed: ", err.description().getUTF8String());
     }
+    if (state_rasterization_ != nullptr)
+      device_->NotifyPipelineCompiled(cache_hit);
 
     return this;
   }

@@ -783,6 +783,11 @@ public:
   serialize(const char *url, Error &error) {
     MTLBinaryArchive_serialize(handle, url, error.out_handle());
   }
+
+  static void
+  flushQueue() {
+    MTLBinaryArchive_flushQueue();
+  }
 };
 
 class IndirectCommandBuffer : public Resource {
@@ -906,18 +911,24 @@ public:
   }
 
   Reference<RenderPipelineState>
-  newRenderPipelineState(const WMTRenderPipelineInfo &info, Error &error) {
-    return Reference<RenderPipelineState>(MTLDevice_newRenderPipelineState(handle, &info, error.out_handle()));
+  newRenderPipelineState(const WMTRenderPipelineInfo &info, Error &error, bool *cache_hit = nullptr) {
+    return Reference<RenderPipelineState>(
+        MTLDevice_newRenderPipelineStateEx(handle, &info, error.out_handle(), cache_hit)
+    );
   }
 
   Reference<ComputePipelineState>
-  newComputePipelineState(const WMTComputePipelineInfo &info, Error &error) {
-    return Reference<ComputePipelineState>(MTLDevice_newComputePipelineState(handle, &info, error.out_handle()));
+  newComputePipelineState(const WMTComputePipelineInfo &info, Error &error, bool *cache_hit = nullptr) {
+    return Reference<ComputePipelineState>(
+        MTLDevice_newComputePipelineStateEx(handle, &info, error.out_handle(), cache_hit)
+    );
   }
 
   Reference<RenderPipelineState>
-  newRenderPipelineState(const WMTMeshRenderPipelineInfo &info, Error &error) {
-    return Reference<RenderPipelineState>(MTLDevice_newMeshRenderPipelineState(handle, &info, error.out_handle()));
+  newRenderPipelineState(const WMTMeshRenderPipelineInfo &info, Error &error, bool *cache_hit = nullptr) {
+    return Reference<RenderPipelineState>(
+        MTLDevice_newMeshRenderPipelineStateEx(handle, &info, error.out_handle(), cache_hit)
+    );
   }
 
   Reference<RenderPipelineState>

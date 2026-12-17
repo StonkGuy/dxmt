@@ -105,7 +105,15 @@ public:
     info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
 
-    state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    const obj_handle_t *lookup_archives = nullptr;
+    uint8_t lookup_count = 0;
+    device_->GetBinaryArchiveLookup(lookup_archives, lookup_count);
+    info.binary_archives_for_lookup.set(lookup_archives);
+    info.num_binary_archives_for_lookup = lookup_count;
+    info.binary_archive_for_serialization = device_->GetBinaryArchiveForSerialization();
+
+    bool cache_hit = false;
+    state_ = device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
 
     if (state_ == nullptr) {
       ERR("Failed to create PSO: ", err.description().getUTF8String());
@@ -122,13 +130,15 @@ public:
       bool retried = false;
       if (DropIntegerColorWrites(info, num_rtvs, ps_uint_output_registers, ps_sint_output_registers, false)) {
         retried = true;
-        state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+        cache_hit = false;
+        state_ = device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
         if (state_ != nullptr)
           WARN("Created PSO with mismatched integer color attachment write(s) dropped");
       }
       if (state_ == nullptr && DropIntegerColorWrites(info, num_rtvs, 0, 0, true)) {
         retried = true;
-        state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+        cache_hit = false;
+        state_ = device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
         if (state_ != nullptr)
           WARN("Created PSO with writes to integer color attachment(s) dropped");
       }
@@ -139,6 +149,7 @@ public:
         return this;
       }
     }
+    device_->NotifyPipelineCompiled(cache_hit);
 
     TRACE("Compiled 1 PSO");
 
@@ -211,12 +222,21 @@ public:
     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
     info.immutable_buffers = (1 << 29) | (1 << 30);
 
-    state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+    const obj_handle_t *lookup_archives = nullptr;
+    uint8_t lookup_count = 0;
+    device_->GetBinaryArchiveLookup(lookup_archives, lookup_count);
+    info.binary_archives_for_lookup.set(lookup_archives);
+    info.num_binary_archives_for_lookup = lookup_count;
+    info.binary_archive_for_serialization = device_->GetBinaryArchiveForSerialization();
+
+    bool cache_hit = false;
+    state_ = device_->GetMTLDevice().newComputePipelineState(info, err, &cache_hit);
 
     if (!state_) {
       ERR("Failed to create compute PSO: ", err.description().getUTF8String());
       return this;
     }
+    device_->NotifyPipelineCompiled(cache_hit);
 
     TRACE("Compiled 1 PSO");
 

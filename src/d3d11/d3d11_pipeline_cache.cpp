@@ -9,8 +9,13 @@
 #include "sha1/sha1_util.hpp"
 #include "../d3d10/d3d10_shader.hpp"
 #include "../d3d10/d3d10_input_layout.hpp"
+#include "util_env.hpp"
+#include "util_string.hpp"
+#include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <shared_mutex>
+#include <unistd.h>
 
 namespace dxmt {
 
@@ -188,7 +193,152 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     uint32_t input_slot_mask_;
   };
 
+
+class BinaryArchiveManager {
+public:
+  BinaryArchiveManager(MTLD3D11Device *device) {
+    if (env::getEnvVar("DXMT_SHADER_CACHE") == "0" || env::getEnvVar("DXMT_BINARY_ARCHIVE") == "0")
+      return;
+
+    std::string dir = env::getEnvVar("DXMT_SHADER_CACHE_PATH");
+    if (dir.empty() || !dir.starts_with("/")) {
+      char buf[PATH_MAX];
+      size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
+      if (len > 0 && len < sizeof(buf)) {
+        dir = std::string(buf);
+      } else {
+        dir = "/tmp";
+      }
+      if (!dir.ends_with('/'))
+        dir += "/";
+      dir += str::format("dxmt/", env::getExeName(), "/");
+    } else if (!dir.ends_with('/')) {
+      dir += "/";
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec)
+      return;
+
+    auto mtl_dev = device->GetMTLDevice();
+    path_ = str::format(
+        dir, "pso_", (unsigned int)device->GetDXMTDevice().metalVersion(), "_v", kDXMTShaderCacheVersion, "_",
+        mtl_dev.registryID(), ".metallib_archive"
+    );
+
+    WMT::Reference<WMT::Error> err;
+    if (std::filesystem::exists(path_, ec) && !ec) {
+      lookup_archive_ = mtl_dev.newBinaryArchive(path_.c_str(), err);
+      if (lookup_archive_) {
+        lookup_handle_ = lookup_archive_;
+        serialize_archive_ = mtl_dev.newBinaryArchive(path_.c_str(), err);
+      }
+    }
+    if (!serialize_archive_) {
+      serialize_archive_ = mtl_dev.newBinaryArchive(nullptr, err);
+    }
+    if (!serialize_archive_) {
+      lookup_archive_ = nullptr;
+      lookup_handle_ = NULL_OBJECT_HANDLE;
+      return;
+    }
+
+    flush_thread_ = dxmt::thread([this]() { flushLoop(); });
+  }
+
+  ~BinaryArchiveManager() {
+    if (flush_thread_.joinable()) {
+      {
+        std::lock_guard<dxmt::mutex> lock(mutex_);
+        stop_ = true;
+      }
+      cv_.notify_all();
+      flush_thread_.join();
+    }
+    if (serialize_archive_) {
+      if (pending_count_ > 0 && !path_.empty()) {
+        WMT::Reference<WMT::Error> err;
+        serialize_archive_.serialize(path_.c_str(), err);
+        pending_count_ = 0;
+      }
+      WMT::BinaryArchive::flushQueue();
+    }
+  }
+
+  void
+  getLookup(const obj_handle_t *&archives, uint8_t &count) const {
+    if (lookup_handle_) {
+      archives = &lookup_handle_;
+      count = 1;
+    } else {
+      archives = nullptr;
+      count = 0;
+    }
+  }
+
+  obj_handle_t
+  getForSerialization() const {
+    return serialize_archive_ ? static_cast<obj_handle_t>(serialize_archive_) : NULL_OBJECT_HANDLE;
+  }
+
+  void
+  notifyCompiled(bool cache_hit) {
+    if (cache_hit || !serialize_archive_)
+      return;
+    bool should_wake = false;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      ++pending_count_;
+      last_compile_time_ = std::chrono::steady_clock::now();
+      should_wake = (pending_count_ == 1 || pending_count_ >= kFlushThreshold);
+    }
+    if (should_wake)
+      cv_.notify_one();
+  }
+
+private:
+  static constexpr uint32_t kFlushThreshold = 128;
+  static constexpr auto kIdleDelay = std::chrono::seconds(5);
+
+  void
+  flushLoop() {
+    env::setThreadName("dxmt-binarchive-flush");
+    std::unique_lock<dxmt::mutex> lock(mutex_);
+    while (!stop_) {
+      if (pending_count_ == 0) {
+        cv_.wait(lock, [this]() { return stop_ || pending_count_ > 0; });
+        continue;
+      }
+      auto deadline = last_compile_time_ + kIdleDelay;
+      cv_.wait_until(lock, deadline, [this]() { return stop_ || pending_count_ >= kFlushThreshold; });
+      if (stop_)
+        break;
+      if (pending_count_ >= kFlushThreshold || std::chrono::steady_clock::now() >= last_compile_time_ + kIdleDelay) {
+        pending_count_ = 0;
+        lock.unlock();
+        WMT::Reference<WMT::Error> err;
+        serialize_archive_.serialize(path_.c_str(), err);
+        lock.lock();
+      }
+    }
+  }
+
+  std::string path_;
+  WMT::Reference<WMT::BinaryArchive> lookup_archive_;
+  WMT::Reference<WMT::BinaryArchive> serialize_archive_;
+  obj_handle_t lookup_handle_ = NULL_OBJECT_HANDLE;
+
+  dxmt::mutex mutex_;
+  dxmt::condition_variable cv_;
+  dxmt::thread flush_thread_;
+  uint32_t pending_count_ = 0;
+  std::chrono::steady_clock::time_point last_compile_time_{};
+  bool stop_ = false;
+};
+
   ShaderCache& scache_;
+  BinaryArchiveManager binary_archives_;
 
   task_scheduler<ThreadpoolWork *> scheduler_;
 
@@ -447,9 +597,22 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     *ppPipeline = iter->second.get();
   }
 
+  void GetBinaryArchiveLookup(const obj_handle_t *&archives, uint8_t &count) override {
+    binary_archives_.getLookup(archives, count);
+  }
+
+  obj_handle_t GetBinaryArchiveForSerialization() override {
+    return binary_archives_.getForSerialization();
+  }
+
+  void NotifyPipelineCompiled(bool cache_hit) override {
+    binary_archives_.notifyCompiled(cache_hit);
+  }
+
 public:
   PipelineCache(MTLD3D11Device *pDevice) :
       scache_(ShaderCache::getInstance(pDevice->GetDXMTDevice().metalVersion())),
+      binary_archives_(pDevice),
       device(pDevice),
       blend_states(pDevice),
       so_layouts(pDevice) {};

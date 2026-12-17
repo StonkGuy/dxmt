@@ -55,6 +55,10 @@ public:
                                              MTLCompiledTessellationMeshPipeline *
                                                  *ppPipeline) = 0;
 
+  virtual void GetBinaryArchiveLookup(const obj_handle_t *&archives, uint8_t &count) = 0;
+  virtual obj_handle_t GetBinaryArchiveForSerialization() = 0;
+  virtual void NotifyPipelineCompiled(bool cache_hit) = 0;
+
   virtual bool IsTraced() = 0;
 
   virtual Device& GetDXMTDevice() = 0;

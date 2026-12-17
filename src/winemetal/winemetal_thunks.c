@@ -297,18 +297,28 @@ NSObject_description(obj_handle_t nserror) {
 }
 
 WINEMETAL_API obj_handle_t
-MTLDevice_newComputePipelineState(
-    obj_handle_t device, const struct WMTComputePipelineInfo *info, obj_handle_t *err_out
+MTLDevice_newComputePipelineStateEx(
+    obj_handle_t device, const struct WMTComputePipelineInfo *info, obj_handle_t *err_out, bool *cache_hit_out
 ) {
   struct unixcall_mtldevice_newcomputepso params;
   params.device = device;
   WMT_MEMPTR_SET(params.info, info);
   params.ret_error = 0;
   params.ret_pso = 0;
+  params.ret_cache_hit = 0;
   UNIX_CALL(29, &params);
   if (err_out)
     *err_out = params.ret_error;
+  if (cache_hit_out)
+    *cache_hit_out = params.ret_cache_hit != 0;
   return params.ret_pso;
+}
+
+WINEMETAL_API obj_handle_t
+MTLDevice_newComputePipelineState(
+    obj_handle_t device, const struct WMTComputePipelineInfo *info, obj_handle_t *err_out
+) {
+  return MTLDevice_newComputePipelineStateEx(device, info, err_out, NULL);
 }
 
 WINEMETAL_API obj_handle_t
@@ -349,15 +359,43 @@ MTLCommandEncoder_endEncoding(obj_handle_t encoder) {
 }
 
 WINEMETAL_API obj_handle_t
-MTLDevice_newRenderPipelineState(obj_handle_t device, const struct WMTRenderPipelineInfo *info, obj_handle_t *err_out) {
+MTLDevice_newRenderPipelineStateEx(
+    obj_handle_t device, const struct WMTRenderPipelineInfo *info, obj_handle_t *err_out, bool *cache_hit_out
+) {
   struct unixcall_mtldevice_newrenderpso params;
   params.device = device;
   WMT_MEMPTR_SET(params.info, info);
   params.ret_error = 0;
   params.ret_pso = 0;
+  params.ret_cache_hit = 0;
   UNIX_CALL(34, &params);
   if (err_out)
     *err_out = params.ret_error;
+  if (cache_hit_out)
+    *cache_hit_out = params.ret_cache_hit != 0;
+  return params.ret_pso;
+}
+
+WINEMETAL_API obj_handle_t
+MTLDevice_newRenderPipelineState(obj_handle_t device, const struct WMTRenderPipelineInfo *info, obj_handle_t *err_out) {
+  return MTLDevice_newRenderPipelineStateEx(device, info, err_out, NULL);
+}
+
+WINEMETAL_API obj_handle_t
+MTLDevice_newMeshRenderPipelineStateEx(
+    obj_handle_t device, const struct WMTMeshRenderPipelineInfo *info, obj_handle_t *err_out, bool *cache_hit_out
+) {
+  struct unixcall_mtldevice_newmeshrenderpso params;
+  params.device = device;
+  WMT_MEMPTR_SET(params.info, info);
+  params.ret_error = 0;
+  params.ret_pso = 0;
+  params.ret_cache_hit = 0;
+  UNIX_CALL(35, &params);
+  if (err_out)
+    *err_out = params.ret_error;
+  if (cache_hit_out)
+    *cache_hit_out = params.ret_cache_hit != 0;
   return params.ret_pso;
 }
 
@@ -365,15 +403,7 @@ WINEMETAL_API obj_handle_t
 MTLDevice_newMeshRenderPipelineState(
     obj_handle_t device, const struct WMTMeshRenderPipelineInfo *info, obj_handle_t *err_out
 ) {
-  struct unixcall_mtldevice_newmeshrenderpso params;
-  params.device = device;
-  WMT_MEMPTR_SET(params.info, info);
-  params.ret_error = 0;
-  params.ret_pso = 0;
-  UNIX_CALL(35, &params);
-  if (err_out)
-    *err_out = params.ret_error;
-  return params.ret_pso;
+  return MTLDevice_newMeshRenderPipelineStateEx(device, info, err_out, NULL);
 }
 
 WINEMETAL_API void
@@ -1174,6 +1204,7 @@ MTLDevice_newTileRenderPipelineState(
   WMT_MEMPTR_SET(params.info, info);
   params.ret_error = 0;
   params.ret_pso = 0;
+  params.ret_cache_hit = 0;
   UNIX_CALL(131, &params);
   if (err_out)
     *err_out = params.ret_error;
@@ -1383,4 +1414,11 @@ MTLTexture_createIOSurfaceMachPort(obj_handle_t texture) {
   params.ret = 0;
   UNIX_CALL(149, &params);
   return (mach_port_t)params.ret;
+}
+
+WINEMETAL_API void
+MTLBinaryArchive_flushQueue(void) {
+  struct unixcall_generic_obj_noret params;
+  params.handle = 0;
+  UNIX_CALL(150, &params);
 }

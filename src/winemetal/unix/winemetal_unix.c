@@ -396,13 +396,25 @@ _NSObject_description(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static dispatch_queue_t
+dxmt_binary_archive_queue(void) {
+  static dispatch_once_t once;
+  static dispatch_queue_t queue = NULL;
+  dispatch_once(&once, ^{
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    queue = dispatch_queue_create("dxmt.binary_archive", attr);
+  });
+  return queue;
+}
+
 static NTSTATUS
 _MTLDevice_newComputePipelineState(void *obj) {
   struct unixcall_mtldevice_newcomputepso *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   const struct WMTComputePipelineInfo *info = params->info.ptr;
   MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
-  NSError *err = NULL;
+  params->ret_cache_hit = 0;
+  params->ret_error = 0;
   descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
   descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
@@ -410,17 +422,44 @@ _MTLDevice_newComputePipelineState(void *obj) {
     if (info->immutable_buffers & (1 << i))
       descriptor.buffers[i].mutability = MTLMutabilityImmutable;
   }
-  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr) {
     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
                                                     count:info->num_binary_archives_for_lookup];
+    if (!info->fail_on_binary_archive_miss) {
+      id<MTLComputePipelineState> cached_pso = nil;
+      @autoreleasepool {
+        NSError *probe_err = nil;
+        cached_pso = [device newComputePipelineStateWithDescriptor:descriptor
+                                                           options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                        reflection:nil
+                                                             error:&probe_err];
+      }
+      if (cached_pso) {
+        params->ret_pso = (obj_handle_t)cached_pso;
+        params->ret_cache_hit = 1;
+        [descriptor release];
+        return STATUS_SUCCESS;
+      }
+      descriptor.binaryArchives = nil;
+    }
+  }
+  NSError *err = NULL;
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
   params->ret_pso =
       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
   params->ret_error = (obj_handle_t)[err retain];
-  if (!err && info->binary_archive_for_serialization) {
-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
-                                                                                                      error:&err];
+  if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+    id<MTLBinaryArchive> ser_archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
+    MTLComputePipelineDescriptor *desc_copy = [descriptor copy];
+    dispatch_async(dxmt_binary_archive_queue(), ^{
+      @autoreleasepool {
+        NSError *add_err = nil;
+        [ser_archive addComputePipelineFunctionsWithDescriptor:desc_copy error:&add_err];
+        [desc_copy release];
+        [ser_archive release];
+      }
+    });
   }
   [descriptor release];
   return STATUS_SUCCESS;
@@ -592,9 +631,30 @@ _MTLDevice_newRenderPipelineState(void *obj) {
   descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
 
-  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+  params->ret_cache_hit = 0;
+  params->ret_error = 0;
+  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr) {
     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
                                                     count:info->num_binary_archives_for_lookup];
+    if (!info->fail_on_binary_archive_miss) {
+      id<MTLRenderPipelineState> cached_pso = nil;
+      @autoreleasepool {
+        NSError *probe_err = nil;
+        cached_pso = [(id<MTLDevice>)params->device
+            newRenderPipelineStateWithDescriptor:descriptor
+                                         options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                      reflection:nil
+                                           error:&probe_err];
+      }
+      if (cached_pso) {
+        params->ret_pso = (obj_handle_t)cached_pso;
+        params->ret_cache_hit = 1;
+        [descriptor release];
+        return STATUS_SUCCESS;
+      }
+      descriptor.binaryArchives = nil;
+    }
+  }
   NSError *err = NULL;
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
@@ -603,9 +663,17 @@ _MTLDevice_newRenderPipelineState(void *obj) {
                                                                                            reflection:nil
                                                                                                 error:&err];
   params->ret_error = (obj_handle_t)[err retain];
-  if (!err && info->binary_archive_for_serialization) {
-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
-                                                                                                     error:&err];
+  if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+    id<MTLBinaryArchive> ser_archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
+    MTLRenderPipelineDescriptor *desc_copy = [descriptor copy];
+    dispatch_async(dxmt_binary_archive_queue(), ^{
+      @autoreleasepool {
+        NSError *add_err = nil;
+        [ser_archive addRenderPipelineFunctionsWithDescriptor:desc_copy error:&add_err];
+        [desc_copy release];
+        [ser_archive release];
+      }
+    });
   }
   [descriptor release];
   return STATUS_SUCCESS;
@@ -659,12 +727,33 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
   descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
 
+  params->ret_cache_hit = 0;
+  params->ret_error = 0;
   MTLPipelineOption options = MTLPipelineOptionNone;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr) {
       descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
                                                       count:info->num_binary_archives_for_lookup];
+      if (!info->fail_on_binary_archive_miss) {
+        id<MTLRenderPipelineState> cached_pso = nil;
+        @autoreleasepool {
+          NSError *probe_err = nil;
+          cached_pso = [(id<MTLDevice>)params->device
+              newRenderPipelineStateWithMeshDescriptor:descriptor
+                                               options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                            reflection:nil
+                                                 error:&probe_err];
+        }
+        if (cached_pso) {
+          params->ret_pso = (obj_handle_t)cached_pso;
+          params->ret_cache_hit = 1;
+          [descriptor release];
+          return STATUS_SUCCESS;
+        }
+        descriptor.binaryArchives = nil;
+      }
+    }
     options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
   }
 #endif
@@ -676,10 +765,17 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
   params->ret_error = (obj_handle_t)[err retain];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
-    if (!err && info->binary_archive_for_serialization) {
-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
-          addMeshRenderPipelineFunctionsWithDescriptor:descriptor
-                                                 error:&err];
+    if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+      id<MTLBinaryArchive> ser_archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
+      MTLMeshRenderPipelineDescriptor *desc_copy = [descriptor copy];
+      dispatch_async(dxmt_binary_archive_queue(), ^{
+        @autoreleasepool {
+          NSError *add_err = nil;
+          [ser_archive addMeshRenderPipelineFunctionsWithDescriptor:desc_copy error:&add_err];
+          [desc_copy release];
+          [ser_archive release];
+        }
+      });
     }
   }
 #endif
@@ -2753,13 +2849,37 @@ _MTLDevice_newBinaryArchive(void *obj) {
 static NTSTATUS
 _MTLBinaryArchive_serialize(void *obj) {
   struct unixcall_mtlbinaryarchive_serialize *params = obj;
-  NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-  NSURL *url = [[NSURL alloc] initFileURLWithPath:path_str];
-  NSError *err = NULL;
-  [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  [url release];
-  [path_str release];
+  id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)params->archive retain];
+  char *dst_cstr = params->url.ptr ? strdup(params->url.ptr) : NULL;
+  params->ret_error = 0;
+  if (!archive || !dst_cstr) {
+    if (archive)
+      [archive release];
+    free(dst_cstr);
+    return STATUS_SUCCESS;
+  }
+  dispatch_async(dxmt_binary_archive_queue(), ^{
+    @autoreleasepool {
+      NSString *dst_str = [[NSString alloc] initWithCString:dst_cstr encoding:NSUTF8StringEncoding];
+      NSString *tmp_str = [dst_str stringByAppendingString:@".tmp"];
+      NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_str];
+      NSError *err = nil;
+      if ([archive serializeToURL:tmp_url error:&err]) {
+        rename([tmp_str fileSystemRepresentation], dst_cstr);
+      }
+      [tmp_url release];
+      [dst_str release];
+      free(dst_cstr);
+      [archive release];
+    }
+  });
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLBinaryArchive_flushQueue(void *obj) {
+  (void)obj;
+  dispatch_sync(dxmt_binary_archive_queue(), ^{});
   return STATUS_SUCCESS;
 }
 
@@ -3089,12 +3209,33 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
 
   descriptor.tileFunction = (id<MTLFunction>)info->tile_function;
 
+  params->ret_cache_hit = 0;
+  params->ret_error = 0;
   MTLPipelineOption options = MTLPipelineOptionNone;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr) {
       descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
                                                       count:info->num_binary_archives_for_lookup];
+      if (!info->fail_on_binary_archive_miss) {
+        id<MTLRenderPipelineState> cached_pso = nil;
+        @autoreleasepool {
+          NSError *probe_err = nil;
+          cached_pso = [(id<MTLDevice>)params->device
+              newRenderPipelineStateWithTileDescriptor:descriptor
+                                               options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                            reflection:nil
+                                                 error:&probe_err];
+        }
+        if (cached_pso) {
+          params->ret_pso = (obj_handle_t)cached_pso;
+          params->ret_cache_hit = 1;
+          [descriptor release];
+          return STATUS_SUCCESS;
+        }
+        descriptor.binaryArchives = nil;
+      }
+    }
     options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
   }
 #endif
@@ -3106,10 +3247,17 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
   params->ret_error = (obj_handle_t)[err retain];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
-    if (!err && info->binary_archive_for_serialization) {
-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
-          addTileRenderPipelineFunctionsWithDescriptor:descriptor
-                                                 error:&err];
+    if (params->ret_pso && !err && info->binary_archive_for_serialization) {
+      id<MTLBinaryArchive> ser_archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
+      MTLTileRenderPipelineDescriptor *desc_copy = [descriptor copy];
+      dispatch_async(dxmt_binary_archive_queue(), ^{
+        @autoreleasepool {
+          NSError *add_err = nil;
+          [ser_archive addTileRenderPipelineFunctionsWithDescriptor:desc_copy error:&add_err];
+          [desc_copy release];
+          [ser_archive release];
+        }
+      });
     }
   }
 #endif
@@ -3487,6 +3635,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_newIOSurfaceTexture,
     &_MTLTexture_iosurfaceID,
     &_MTLTexture_createIOSurfaceMachPort,
+    &_MTLBinaryArchive_flushQueue,
 };
 
 #ifndef DXMT_NATIVE
@@ -3641,5 +3790,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_newIOSurfaceTexture,
     &_MTLTexture_iosurfaceID,
     &_MTLTexture_createIOSurfaceMachPort,
+    &_MTLBinaryArchive_flushQueue,
 };
 #endif

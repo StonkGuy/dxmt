@@ -493,7 +493,9 @@ public:
                             const D3D11_DEPTH_STENCIL_DESC &desc)
       : ManagedDeviceChild<IMTLD3D11DepthStencilState>(device), desc_(desc), d3d10_(this),
         state_default_(state), state_stencil_disabled_(stencil_disabled),
-        state_depthstencil_disabled_(depthsteancil_disabled) {}
+        state_depthstencil_disabled_(depthsteancil_disabled),
+        writes_depth_(desc.DepthEnable && desc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL),
+        writes_stencil_(desc.StencilEnable && desc.StencilWriteMask != 0) {}
   ~MTLD3D11DepthStencilState() {};
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
@@ -546,12 +548,18 @@ public:
     return desc_.DepthEnable || desc_.StencilEnable;
   }
 
+  bool WritesDepth() override { return writes_depth_; }
+
+  bool WritesStencil() override { return writes_stencil_; }
+
 private:
   const D3D11_DEPTH_STENCIL_DESC desc_;
   MTLD3D10DepthStencilState d3d10_;
   WMT::Reference<WMT::DepthStencilState> state_default_;
   WMT::Reference<WMT::DepthStencilState> state_stencil_disabled_;
   WMT::Reference<WMT::DepthStencilState> state_depthstencil_disabled_;
+  bool writes_depth_;
+  bool writes_stencil_;
 };
 
 template <>

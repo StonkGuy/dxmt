@@ -208,6 +208,8 @@ struct RenderEncoderData : EncoderData {
   bool use_tessellation = 0;
   bool use_geometry = 0;
   bool use_emulated_so = 0;
+  bool depth_written = false;
+  bool stencil_written = false;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   /* Set when a pipeline finalize yielded no PipelineState (Metal
@@ -224,6 +226,7 @@ struct ComputeEncoderData : EncoderData {
   wmtcmd_compute_nop cmd_head;
   wmtcmd_base *cmd_tail;
   WMT::Buffer allocated_argbuf;
+  WMT::Buffer tail_argbuf;
   uint64_t allocated_argbuf_offset;
   void *allocated_argbuf_mapping;
 };
@@ -250,6 +253,7 @@ struct ClearEncoderData : EncoderData {
 struct ResolveEncoderData : EncoderData {
   TextureViewRef src;
   TextureViewRef dst;
+  WMTStoreAction store_action = WMTStoreActionStoreAndMultisampleResolve;
 };
 
 class Presenter;
@@ -378,6 +382,10 @@ public:
   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
     auto allocation = texture->current();
     retainAllocation(allocation);
+    allocation->last_access_chunk_seq = seq_id_;
+    if ((flags & ResourceAccess::Read) && unlikely(!allocation->pendingStores.empty())) {
+      invalidatePendingStores(allocation, level, level + 1, slice, slice + 1);
+    }
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -395,6 +403,11 @@ public:
     assert(viewId);
     auto allocation = texture->current();
     retainAllocation(allocation);
+    allocation->last_access_chunk_seq = seq_id_;
+    if ((flags & ResourceAccess::Read) && unlikely(!allocation->pendingStores.empty())) {
+      TextureViewKey k = viewId;
+      invalidatePendingStores(allocation, k.mip_start, k.mip_end, k.array_start, k.array_end);
+    }
     auto &view = texture->view(viewId, allocation);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
@@ -723,6 +736,10 @@ public:
       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
   );
   void resolveTexture(Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view);
+  void discardTexture(TextureAllocation *allocation, TextureViewKey view, uint32_t aspect_mask);
+  void invalidatePendingStores(
+      TextureAllocation *allocation, uint32_t mip_start, uint32_t mip_end, uint32_t array_start, uint32_t array_end
+  );
 
   RenderEncoderData *startRenderPass(
       uint8_t dsv_planar_flags, uint8_t dsv_readonly_flags, uint8_t render_target_count, uint64_t argument_buffer_size
@@ -955,6 +972,14 @@ private:
   Flags<FeatureCompatibility> compatibility_flag_;
   TimestampQueryState timestamp_state_;
   std::vector<Rc<VisibilityResultQuery> *> deferred_visibility_query_stack_;
+
+  struct PendingStoreDowngrade {
+    RenderEncoderData *render;
+    ResolveEncoderData *resolve;
+    uint8_t kind;
+    uint8_t color_idx;
+  };
+  std::vector<PendingStoreDowngrade> pending_store_downgrades_;
 
   WMT::Reference<WMT::Event> barrier_event_;
   uint64_t barrier_index_ = 0;

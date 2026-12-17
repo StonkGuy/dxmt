@@ -1298,7 +1298,28 @@ public:
   void
   STDMETHODCALLTYPE
   DiscardView1(ID3D11View *pResourceView, const D3D11_RECT *pRects, UINT NumRects) override {
-    ERR_ONCE("Not implemented");
+    if (!pResourceView)
+      return;
+    if (NumRects != 0)
+      return;
+    std::lock_guard<mutex_t> lock(mutex);
+    if (auto expected = com_cast<ID3D11RenderTargetView>(pResourceView)) {
+      auto rtv = static_cast<D3D11RenderTargetView *>(expected.ptr());
+      InvalidateCurrentPass();
+      EmitOP([tex = rtv->texture(), view = rtv->viewId()](ArgumentEncodingContext &enc) mutable {
+        enc.discardTexture(tex->current(), view, 1);
+      });
+      return;
+    }
+    if (auto expected = com_cast<ID3D11DepthStencilView>(pResourceView)) {
+      auto dsv = static_cast<D3D11DepthStencilView *>(expected.ptr());
+      InvalidateCurrentPass();
+      EmitOP([tex = dsv->texture(), view = dsv->viewId(),
+              mask = DepthStencilPlanarFlags(dsv->pixelFormat())](ArgumentEncodingContext &enc) mutable {
+        enc.discardTexture(tex->current(), view, mask);
+      });
+      return;
+    }
   }
 #pragma endregion
 
@@ -4439,7 +4460,10 @@ public:
     EmitOP([texture = pDepthStencilView->texture(), view = pDepthStencilView->viewId(),
           renamable = pDepthStencilView->renamable(), array_length = props.RenderTargetArrayLength,
           ClearFlags = ClearFlags & 0b11, Depth, Stencil](ArgumentEncodingContext &enc) mutable {
-      if (renamable.ptr() && ClearFlags == DepthStencilPlanarFlags(texture->pixelFormat())) {
+      auto *old_alloc = texture->current();
+      enc.discardTexture(old_alloc, view, ClearFlags);
+      if (renamable.ptr() && ClearFlags == DepthStencilPlanarFlags(texture->pixelFormat()) &&
+          old_alloc->last_access_chunk_seq == enc.currentSeqId()) {
         texture->rename(renamable->getNext(enc.currentSeqId()));
       }
       enc.clearDepthStencil(forward_rc(texture), view, array_length, ClearFlags, Depth, Stencil);
@@ -4574,19 +4598,18 @@ public:
 
         if (dsv.Texture.ptr()) {
           auto access_flag = ResourceAccess::Read;
-          // TODO: ...should know more about store behavior (e.g. DiscardView)
           if (dsv_planar_flags & 1) {
             auto &depth = info.depth;
             depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
             depth.load_action = WMTLoadActionLoad;
-            depth.store_action = WMTStoreActionStore;
+            depth.store_action = (dsv.ReadOnlyFlags & 1) ? WMTStoreActionDontCare : WMTStoreActionStore;
           }
 
           if (dsv_planar_flags & 2) {
             auto &stencil = info.stencil;
             stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
             stencil.load_action = WMTLoadActionLoad;
-            stencil.store_action = WMTStoreActionStore;
+            stencil.store_action = (dsv.ReadOnlyFlags & 2) ? WMTStoreActionDontCare : WMTStoreActionStore;
           }
         }
         if (effective_render_target == 0) {
@@ -4929,6 +4952,10 @@ public:
         cmd.type = WMTRenderCommandSetDSSO;
         cmd.dsso = state->GetDepthStencilState(encoder->dsv_planar_flags);
         cmd.stencil_ref = stencil_ref;
+        if (state->WritesDepth())
+          encoder->depth_written = true;
+        if (state->WritesStencil())
+          encoder->stencil_written = true;
       });
     }
     if (dirty_state.any(DirtyState::RasterizerState)) {

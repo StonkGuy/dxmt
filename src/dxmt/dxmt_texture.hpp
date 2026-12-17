@@ -85,6 +85,19 @@ struct TextureViewKey {
 class Texture;
 class TextureAllocation;
 
+struct PendingStoreRef {
+  uint64_t chunk_seq = 0;
+  void *owner_encoder = nullptr;
+  void *resolve_encoder = nullptr;
+  uint16_t mip_start = 0;
+  uint16_t mip_end = 0;
+  uint16_t array_start = 0;
+  uint16_t array_end = 0;
+  uint8_t kind = 0;
+  uint8_t color_idx = 0;
+  uint8_t aspect_mask = 0;
+};
+
 class TextureView {
 public:
   virtual ~TextureView() {};
@@ -149,6 +162,8 @@ public:
   void *mappedMemory;
   uint64_t gpuResourceID;
   mach_port_t machPort;
+  uint64_t last_access_chunk_seq = 0;
+  small_vector<PendingStoreRef, 1> pendingStores;
   small_vector<GenericAccessTracker, 1> fenceTrackers;
 
 private:

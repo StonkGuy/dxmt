@@ -608,6 +608,21 @@ public:
     return desc_.DepthEnable || desc_.StencilEnable;
   }
 
+  bool WritesDepth() const noexcept final {
+    return desc_.DepthEnable && desc_.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
+  }
+
+  bool WritesStencil() const noexcept final {
+    if (!desc_.StencilEnable || desc_.StencilWriteMask == 0)
+      return false;
+    auto op_writes = [](const D3D11_DEPTH_STENCILOP_DESC &op) {
+      return op.StencilFailOp != D3D11_STENCIL_OP_KEEP ||
+             op.StencilDepthFailOp != D3D11_STENCIL_OP_KEEP ||
+             op.StencilPassOp != D3D11_STENCIL_OP_KEEP;
+    };
+    return op_writes(desc_.FrontFace) || op_writes(desc_.BackFace);
+  }
+
 private:
   const D3D11_DEPTH_STENCIL_DESC desc_;
   MTLD3D10DepthStencilState d3d10_;

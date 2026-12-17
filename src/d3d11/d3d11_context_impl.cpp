@@ -4646,7 +4646,11 @@ public:
           renamable = pDepthStencilView->renamable(), array_length = props.RenderTargetArrayLength,
           ClearFlags = ClearFlags & 0b11, Depth, Stencil](ArgumentEncodingContext &enc) mutable {
       if (renamable.ptr() && ClearFlags == DepthStencilPlanarFlags(texture->pixelFormat())) {
-        texture->rename(renamable->getNext(enc.currentSeqId()));
+        auto *old_alloc = texture->current();
+        if (old_alloc && enc.hasLiveReadInChunk(old_alloc)) {
+          enc.discardTexture(Rc(texture), view, ClearFlags, true);
+          texture->rename(renamable->getNext(enc.currentSeqId()));
+        }
       }
       enc.clearDepthStencil(forward_rc(texture), view, array_length, ClearFlags, Depth, Stencil);
     });
@@ -4807,14 +4811,14 @@ public:
             auto &depth = info.depth;
             depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
             depth.load_action = depth_discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
-            depth.store_action = WMTStoreActionStore;
+            depth.store_action = (dsv.ReadOnlyFlags & 1) ? WMTStoreActionDontCare : WMTStoreActionStore;
           }
 
           if (dsv_planar_flags & 2) {
             auto &stencil = info.stencil;
             stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
             stencil.load_action = stencil_discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
-            stencil.store_action = WMTStoreActionStore;
+            stencil.store_action = (dsv.ReadOnlyFlags & 2) ? WMTStoreActionDontCare : WMTStoreActionStore;
           }
         }
         if (effective_render_target == 0) {
@@ -5171,12 +5175,19 @@ public:
     if (dirty_state.any(DirtyState::DepthStencilState)) {
       IMTLD3D11DepthStencilState *state =
           state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state;
-      EmitST([state, stencil_ref = state_.OutputMerger.StencilRef](ArgumentEncodingContext& enc) {
+      bool writes_depth = (state_.OutputMerger.DepthStencilState == nullptr) || state->WritesDepth();
+      bool writes_stencil = state->WritesStencil();
+      EmitST([state, stencil_ref = state_.OutputMerger.StencilRef, writes_depth,
+              writes_stencil](ArgumentEncodingContext &enc) {
         auto encoder = enc.currentRenderEncoder();
         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setdsso>();
         cmd.type = WMTRenderCommandSetDSSO;
         cmd.dsso = state->GetDepthStencilState(encoder->dsv_planar_flags);
         cmd.stencil_ref = stencil_ref;
+        if (writes_depth)
+          encoder->depth_written = true;
+        if (writes_stencil)
+          encoder->stencil_written = true;
       });
     }
     if (dirty_state.any(DirtyState::RasterizerState)) {

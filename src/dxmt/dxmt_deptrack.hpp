@@ -223,6 +223,11 @@ public:
     return storage_[cursor] == id;
   }
 
+  EncoderId
+  lastAccess() const noexcept {
+    return storage_[cursor];
+  }
+
   void
   clear() {
     storage_[cursor] = 0;
@@ -294,6 +299,11 @@ public:
   void
   clearDiscarded() {
     discardedMask = 0;
+  }
+
+  bool
+  hasSharedSince(EncoderId min_id) const noexcept {
+    return shared_.lastAccess() >= min_id;
   }
 
 private:

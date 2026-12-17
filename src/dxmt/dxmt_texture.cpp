@@ -235,6 +235,8 @@ TextureAllocation::TextureAllocation(
   fenceTrackers.resize(
       flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
   );
+  if (!flags.test(TextureAllocationFlag::GpuReadonly) && !flags.test(TextureAllocationFlag::ShaderReadonly))
+    pendingStores.resize(fenceTrackers.size());
 };
 
 TextureAllocation::TextureAllocation(
@@ -254,6 +256,8 @@ TextureAllocation::TextureAllocation(
   fenceTrackers.resize(
       flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
   );
+  if (!flags.test(TextureAllocationFlag::GpuReadonly) && !flags.test(TextureAllocationFlag::ShaderReadonly))
+    pendingStores.resize(fenceTrackers.size());
 };
 
 void

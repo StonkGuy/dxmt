@@ -100,6 +100,23 @@ struct TextureViewKey {
 
 class Texture;
 class TextureAllocation;
+struct RenderEncoderData;
+
+struct PendingStoreSlot {
+  uint64_t generation = 0;
+  uint64_t requires_resolve_id = 0;
+  RenderEncoderData *encoder = nullptr;
+  TextureViewKey att_key{};
+  uint16_t width = 0;
+  uint16_t height = 0;
+  uint16_t array_length = 0;
+  uint8_t att_index = 0;
+  uint8_t kind = 0; // 0 = color, 1 = depth, 2 = stencil
+};
+
+struct SubresourcePendingStores {
+  PendingStoreSlot planes[2];
+};
 
 class TextureView {
 public:
@@ -184,6 +201,7 @@ public:
   uint64_t gpuResourceID;
   mach_port_t machPort;
   small_vector<GenericAccessTracker, 1> fenceTrackers;
+  small_vector<SubresourcePendingStores, 1> pendingStores;
 
 private:
   TextureAllocation(

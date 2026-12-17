@@ -213,6 +213,16 @@ struct RenderEncoderData : EncoderData {
   bool clobbers_argbuf_bindings = false;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
+  bool depth_written = false;
+  bool stencil_written = false;
+  uint8_t color_store_read_mask = 0;
+  uint8_t dead_color_store_mask = 0;
+  bool depth_store_read = false;
+  bool stencil_store_read = false;
+  bool dead_depth_store = false;
+  bool dead_stencil_store = false;
+  uint64_t dead_color_requires_resolve_id[8] = {};
+  uint64_t folded_resolve_id[8] = {};
 };
 
 struct ComputeEncoderData : EncoderData {
@@ -392,6 +402,8 @@ public:
     retainAllocation(allocation);
     if (unlikely(!pending_discards_.empty()) && (flags & ResourceAccess::Write))
       cancelPendingDiscard(allocation, slice, slice + 1, level, level + 1);
+    if (unlikely(!allocation->pendingStores.empty()) && (flags & (ResourceAccess::Read | ResourceAccess::Write)))
+      invalidatePendingStoreOnAccess(allocation, slice, slice + 1, level, level + 1, 3);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -414,6 +426,10 @@ public:
       TextureViewKey v = viewId;
       cancelPendingDiscard(allocation, v.array_start, v.array_end, v.mip_start, v.mip_end);
     }
+    if (unlikely(!allocation->pendingStores.empty()) && (flags & (ResourceAccess::Read | ResourceAccess::Write))) {
+      TextureViewKey v = viewId;
+      invalidatePendingStoreOnAccess(allocation, v.array_start, v.array_end, v.mip_start, v.mip_end, 3);
+    }
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -428,6 +444,17 @@ public:
       }
     }
     return view;
+  }
+
+  bool
+  hasLiveReadInChunk(TextureAllocation *allocation) const noexcept {
+    if (!allocation)
+      return false;
+    for (const auto &tracker : allocation->fenceTrackers) {
+      if (tracker.hasSharedSince(chunk_start_encoder_id_))
+        return true;
+    }
+    return false;
   }
 
   CounterAllocation *getCounterAllocation(Rc<Counter> const &counter);
@@ -943,6 +970,17 @@ private:
   void cancelPendingDiscard(
       TextureAllocation *allocation, unsigned slice_start, unsigned slice_end, unsigned mip_start, unsigned mip_end
   );
+  TextureView &accessForResolveSrc(Rc<Texture> const &texture, TextureViewKey viewId, uint64_t resolve_id);
+  void recordPendingRenderStores(RenderEncoderData *render);
+  void invalidatePendingStoreOnAccess(
+      TextureAllocation *allocation, unsigned slice_start, unsigned slice_end, unsigned mip_start, unsigned mip_end,
+      unsigned plane_mask
+  );
+  void markPendingStoreResolved(TextureAllocation *allocation, TextureViewKey src_view, uint64_t resolve_id);
+  void downgradePendingStoreOnOverwrite(
+      TextureAllocation *allocation, TextureViewKey ov_view, unsigned plane_mask, uint32_t ov_width,
+      uint32_t ov_height, uint32_t ov_array_length, bool check_dimensions
+  );
 
   DXMT_ENCODER_LIST_OP checkEncoderRelation(
       EncoderData **encoders, unsigned encoder_count, unsigned former_idx, unsigned latter_idx
@@ -1014,6 +1052,8 @@ private:
   unsigned encoder_count_ = 0;
   
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
+  EncoderId chunk_start_encoder_id_ = kParityLane;
+  uint64_t pending_store_generation_ = 1;
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;
   FenceLocalityCheck fence_locality_;
 

@@ -287,6 +287,8 @@ DepthStencilBlitContext::copyFromTexture(
   view_desc.format = WMTPixelFormatX32_Stencil8;
   auto stencil_view = depth_stencil->createView(view_desc);
 
+  if (depth_stencil->sampleCount() > 1)
+    depth_stencil->markNonResolveRead();
   ctx_.startComputePass(0);
   auto tex_depth = ctx_.access(depth_stencil, depth_view, ResourceAccess::Read).texture;
   auto tex_stencil = ctx_.access(depth_stencil, stencil_view, ResourceAccess::Read).texture;
@@ -356,6 +358,8 @@ MTLFXMVScaleContext::dispatch(
     TextureViewKey view_downscaled, float mv_scale_x, float mv_scale_y
 ) {
   ctx_.startComputePass(0);
+  if (dilated && dilated->sampleCount() > 1)
+    dilated->markNonResolveRead();
   auto tex_dilated = ctx_.access(dilated, view_dilated, ResourceAccess::Read).texture;
   auto tex_downscaled = ctx_.access(downscaled, view_downscaled, ResourceAccess::Write).texture;
 

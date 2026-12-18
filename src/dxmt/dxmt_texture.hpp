@@ -419,6 +419,60 @@ public:
   /** marks the texture pending if a view in `format` needs pixel-format-view usage it does not have yet */
   void requirePixelFormatView(WMTPixelFormat format);
 
+  void
+  setBindFlags(bool has_srv, bool has_uav, bool is_depth_stencil) noexcept {
+    has_srv_ = has_srv;
+    has_uav_ = has_uav;
+    is_depth_stencil_ = is_depth_stencil;
+  }
+
+  bool
+  hasSrvBindFlag() const noexcept {
+    return has_srv_;
+  }
+
+  bool
+  hasUavBindFlag() const noexcept {
+    return has_uav_;
+  }
+
+  bool
+  isDepthStencil() const noexcept {
+    return is_depth_stencil_;
+  }
+
+  bool
+  everNonResolveRead() const noexcept {
+    return ever_non_resolve_read_;
+  }
+
+  void
+  markNonResolveRead() noexcept {
+    ever_non_resolve_read_ = true;
+    clear_resolve_streak_ = 0;
+  }
+
+  uint32_t
+  clearResolveStreak() const noexcept {
+    return clear_resolve_streak_;
+  }
+
+  void
+  resetClearResolveStreak() noexcept {
+    clear_resolve_streak_ = 0;
+  }
+
+  uint32_t
+  incrementClearResolveStreak(uint64_t frame_id) noexcept {
+    if (!has_clear_resolve_frame_ || last_clear_resolve_frame_ != frame_id) {
+      has_clear_resolve_frame_ = true;
+      last_clear_resolve_frame_ = frame_id;
+      if (clear_resolve_streak_ < UINT32_MAX)
+        ++clear_resolve_streak_;
+    }
+    return clear_resolve_streak_;
+  }
+
   Texture(const WMTTextureInfo &info, WMT::Device device);
 
   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
@@ -439,6 +493,13 @@ private:
   static constexpr uint8_t kPixelFormatViewPending = 1;
   static constexpr uint8_t kPixelFormatViewPromoted = 2;
   bool defer_pixel_format_view_ = false;
+  bool has_srv_ = false;
+  bool has_uav_ = false;
+  bool is_depth_stencil_ = false;
+  bool ever_non_resolve_read_ = false;
+  bool has_clear_resolve_frame_ = false;
+  uint32_t clear_resolve_streak_ = 0;
+  uint64_t last_clear_resolve_frame_ = 0;
   std::atomic<uint8_t> pixel_format_view_state_ = {kPixelFormatViewNone};
 
   TextureViewDescriptor fullViewDescriptor_{};

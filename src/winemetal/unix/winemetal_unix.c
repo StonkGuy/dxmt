@@ -6,6 +6,7 @@
 #include <pthread/qos.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <os/lock.h>
 #import <Cocoa/Cocoa.h>
 #import <ColorSync/ColorSync.h>
 #import <CoreFoundation/CFRunLoop.h>
@@ -40,6 +41,7 @@ static char kWmtBinaryArchiveDirtyKey;
 
 static atomic_int g_live_pso_compiles_in_flight = 0;
 static atomic_uint g_binary_archive_pending_adds = 0;
+static atomic_bool g_binary_archive_shutting_down = false;
 static pthread_mutex_t g_live_pso_compile_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_live_pso_compile_cond = PTHREAD_COND_INITIALIZER;
 
@@ -64,10 +66,13 @@ wmt_live_pso_compile_leave(bool active) {
 
 static inline void
 wmt_wait_no_live_pso_compiles(void) {
+  if (atomic_load_explicit(&g_binary_archive_shutting_down, memory_order_acquire))
+    return;
   if (atomic_load_explicit(&g_live_pso_compiles_in_flight, memory_order_acquire) <= 0)
     return;
   pthread_mutex_lock(&g_live_pso_compile_mutex);
-  while (atomic_load_explicit(&g_live_pso_compiles_in_flight, memory_order_acquire) > 0) {
+  while (!atomic_load_explicit(&g_binary_archive_shutting_down, memory_order_acquire) &&
+         atomic_load_explicit(&g_live_pso_compiles_in_flight, memory_order_acquire) > 0) {
     pthread_cond_wait(&g_live_pso_compile_cond, &g_live_pso_compile_mutex);
   }
   pthread_mutex_unlock(&g_live_pso_compile_mutex);
@@ -96,6 +101,146 @@ wmt_is_binary_archive_dirty(id<MTLBinaryArchive> archive) {
 static inline void
 wmt_clear_binary_archive_dirty(id<MTLBinaryArchive> archive) {
   objc_setAssociatedObject(archive, &kWmtBinaryArchiveDirtyKey, nil, OBJC_ASSOCIATION_RETAIN);
+}
+
+@interface WMTBinaryArchiveSerializeState : NSObject {
+@public
+  os_unfair_lock lock;
+  bool in_flight;
+  bool reschedule;
+  NSString *pending_path;
+}
+@end
+
+@implementation WMTBinaryArchiveSerializeState
+
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    lock = OS_UNFAIR_LOCK_INIT;
+    in_flight = false;
+    reschedule = false;
+    pending_path = nil;
+  }
+  return self;
+}
+
+- (void)dealloc {
+  [pending_path release];
+  [super dealloc];
+}
+
+@end
+
+static char kWmtBinaryArchiveSerializeStateKey;
+static _Atomic(dispatch_group_t) g_binary_archive_serialize_group = NULL;
+
+static WMTBinaryArchiveSerializeState *
+wmt_binary_archive_state(id<MTLBinaryArchive> archive) {
+  if (!archive)
+    return nil;
+  WMTBinaryArchiveSerializeState *st = objc_getAssociatedObject(archive, &kWmtBinaryArchiveSerializeStateKey);
+  if (st)
+    return st;
+  static os_unfair_lock state_init_lock = OS_UNFAIR_LOCK_INIT;
+  os_unfair_lock_lock(&state_init_lock);
+  st = objc_getAssociatedObject(archive, &kWmtBinaryArchiveSerializeStateKey);
+  if (!st) {
+    st = [[WMTBinaryArchiveSerializeState alloc] init];
+    objc_setAssociatedObject(archive, &kWmtBinaryArchiveSerializeStateKey, st, OBJC_ASSOCIATION_RETAIN);
+    [st release];
+  }
+  os_unfair_lock_unlock(&state_init_lock);
+  return st;
+}
+
+static dispatch_group_t wmt_binary_archive_get_serialize_group(void);
+
+static void
+wmt_binary_archive_drain(void) {
+  dispatch_group_wait(wmt_binary_archive_get_serialize_group(), DISPATCH_TIME_FOREVER);
+}
+
+static dispatch_group_t
+wmt_binary_archive_get_serialize_group(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    dispatch_group_t group = dispatch_group_create();
+    atomic_store_explicit(&g_binary_archive_serialize_group, group, memory_order_release);
+  });
+  return atomic_load_explicit(&g_binary_archive_serialize_group, memory_order_acquire);
+}
+
+__attribute__((destructor))
+static void
+wmt_binary_archive_shutdown_drain(void) {
+  atomic_store_explicit(&g_binary_archive_shutting_down, true, memory_order_release);
+  pthread_mutex_lock(&g_live_pso_compile_mutex);
+  pthread_cond_broadcast(&g_live_pso_compile_cond);
+  pthread_mutex_unlock(&g_live_pso_compile_mutex);
+  dispatch_group_t group = atomic_load_explicit(&g_binary_archive_serialize_group, memory_order_acquire);
+  if (group) {
+    dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC);
+    dispatch_group_wait(group, timeout);
+  }
+}
+
+static void
+wmt_binary_archive_run_serialize(id<MTLBinaryArchive> archive, WMTBinaryArchiveSerializeState *st) {
+  static atomic_uint_fast64_t tmp_seq = 0;
+
+  @autoreleasepool {
+    dispatch_group_t group = wmt_binary_archive_get_serialize_group();
+
+    os_unfair_lock_lock(&st->lock);
+    NSString *path = [st->pending_path retain];
+    os_unfair_lock_unlock(&st->lock);
+
+    if (path && wmt_is_binary_archive_dirty(archive)) {
+      wmt_clear_binary_archive_dirty(archive);
+      uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
+      NSString *tmp_path =
+          [NSString stringWithFormat:@"%@.tmp.%d.%llu", path, (int)getpid(), (unsigned long long)seq];
+      NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_path];
+      NSError *err = NULL;
+      BOOL ok = [archive serializeToURL:tmp_url error:&err];
+      if (ok) {
+        if (rename([tmp_path fileSystemRepresentation], [path fileSystemRepresentation]) != 0) {
+          int saved_errno = errno;
+          unlink([tmp_path fileSystemRepresentation]);
+          (void)saved_errno;
+          wmt_mark_binary_archive_dirty(archive);
+        }
+      } else {
+        unlink([tmp_path fileSystemRepresentation]);
+        wmt_mark_binary_archive_dirty(archive);
+      }
+      [tmp_url release];
+    }
+    [path release];
+
+    /* Yield the serial queue when rescheduled so any queued add* blocks run before the next pass. */
+    bool should_resched = false;
+    os_unfair_lock_lock(&st->lock);
+    if (st->reschedule) {
+      st->reschedule = false;
+      should_resched = true;
+    } else {
+      st->in_flight = false;
+    }
+    os_unfair_lock_unlock(&st->lock);
+
+    if (should_resched) {
+      dispatch_async(wmt_binary_archive_queue(), ^{
+        wmt_binary_archive_run_serialize(archive, st);
+      });
+      return;
+    }
+
+    [archive release];
+    [st release];
+    dispatch_group_leave(group);
+  }
 }
 
 struct wmt_qos_scope {
@@ -591,7 +736,9 @@ _MTLDevice_newComputePipelineState(void *obj) {
     if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
       MTLComputePipelineDescriptor *desc_copy = [descriptor copy];
       id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
+      dispatch_group_t group = wmt_binary_archive_get_serialize_group();
       atomic_fetch_add_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
+      dispatch_group_enter(group);
       dispatch_async(wmt_binary_archive_queue(), ^{
         @autoreleasepool {
           wmt_wait_no_live_pso_compiles();
@@ -602,6 +749,7 @@ _MTLDevice_newComputePipelineState(void *obj) {
           atomic_fetch_sub_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
           [desc_copy release];
           [archive release];
+          dispatch_group_leave(group);
         }
       });
     }
@@ -930,7 +1078,9 @@ _MTLDevice_newRenderPipelineState(void *obj) {
     if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
       MTLRenderPipelineDescriptor *desc_copy = [descriptor copy];
       id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
+      dispatch_group_t group = wmt_binary_archive_get_serialize_group();
       atomic_fetch_add_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
+      dispatch_group_enter(group);
       dispatch_async(wmt_binary_archive_queue(), ^{
         @autoreleasepool {
           wmt_wait_no_live_pso_compiles();
@@ -941,6 +1091,7 @@ _MTLDevice_newRenderPipelineState(void *obj) {
           atomic_fetch_sub_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
           [desc_copy release];
           [archive release];
+          dispatch_group_leave(group);
         }
       });
     }
@@ -1047,7 +1198,9 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
       if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
         MTLMeshRenderPipelineDescriptor *desc_copy = [descriptor copy];
         id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
+        dispatch_group_t group = wmt_binary_archive_get_serialize_group();
         atomic_fetch_add_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
+        dispatch_group_enter(group);
         dispatch_async(wmt_binary_archive_queue(), ^{
           @autoreleasepool {
             wmt_wait_no_live_pso_compiles();
@@ -1058,6 +1211,7 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
             atomic_fetch_sub_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
             [desc_copy release];
             [archive release];
+            dispatch_group_leave(group);
           }
         });
       }
@@ -3484,6 +3638,11 @@ static NTSTATUS
 _MTLBinaryArchive_serialize(void *obj) {
   @autoreleasepool {
     struct unixcall_mtlbinaryarchive_serialize *params = obj;
+    if (params->url.ptr == NULL) {
+      wmt_binary_archive_drain();
+      params->ret_error = 0;
+      return STATUS_SUCCESS;
+    }
     id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)params->archive;
     NSString *resolved = resolve_binary_archive_path(params->url.ptr);
     if (!archive || !resolved) {
@@ -3495,33 +3654,34 @@ _MTLBinaryArchive_serialize(void *obj) {
       params->ret_error = 0;
       return STATUS_SUCCESS;
     }
-    static atomic_uint_fast64_t tmp_seq = 0;
-    __block NSError *retained_err = NULL;
-    dispatch_sync(wmt_binary_archive_queue(), ^{
-      @autoreleasepool {
-        if (!wmt_is_binary_archive_dirty(archive))
-          return;
-        uint64_t seq = atomic_fetch_add_explicit(&tmp_seq, 1, memory_order_relaxed);
-        NSString *tmp_path = [NSString stringWithFormat:@"%@.tmp.%d.%llu", resolved, (int)getpid(), (unsigned long long)seq];
-        NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_path];
-        NSError *err = NULL;
-        BOOL ok = [archive serializeToURL:tmp_url error:&err];
-        if (ok) {
-          if (rename([tmp_path fileSystemRepresentation], [resolved fileSystemRepresentation]) != 0) {
-            int saved_errno = errno;
-            unlink([tmp_path fileSystemRepresentation]);
-            err = [NSError errorWithDomain:NSPOSIXErrorDomain code:saved_errno userInfo:nil];
-          } else {
-            wmt_clear_binary_archive_dirty(archive);
-          }
-        } else {
-          unlink([tmp_path fileSystemRepresentation]);
-        }
-        retained_err = [err retain];
-        [tmp_url release];
-      }
-    });
-    params->ret_error = (obj_handle_t)retained_err;
+    dispatch_group_t group = wmt_binary_archive_get_serialize_group();
+    dispatch_group_enter(group);
+    WMTBinaryArchiveSerializeState *st = wmt_binary_archive_state(archive);
+    NSString *path_copy = [resolved copy];
+    NSString *old_path = nil;
+    bool should_dispatch = false;
+    os_unfair_lock_lock(&st->lock);
+    old_path = st->pending_path;
+    st->pending_path = path_copy;
+    if (!st->in_flight) {
+      st->in_flight = true;
+      should_dispatch = true;
+    } else {
+      st->reschedule = true;
+    }
+    os_unfair_lock_unlock(&st->lock);
+    [old_path release];
+
+    if (should_dispatch) {
+      [archive retain];
+      [st retain];
+      dispatch_async(wmt_binary_archive_queue(), ^{
+        wmt_binary_archive_run_serialize(archive, st);
+      });
+    } else {
+      dispatch_group_leave(group);
+    }
+    params->ret_error = 0;
     return STATUS_SUCCESS;
   }
 }
@@ -3802,7 +3962,9 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
       if (params->ret_pso && !err && info->binary_archive_for_serialization && !archive_hit) {
         MTLTileRenderPipelineDescriptor *desc_copy = [descriptor copy];
         id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
+        dispatch_group_t group = wmt_binary_archive_get_serialize_group();
         atomic_fetch_add_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
+        dispatch_group_enter(group);
         dispatch_async(wmt_binary_archive_queue(), ^{
           @autoreleasepool {
             wmt_wait_no_live_pso_compiles();
@@ -3813,6 +3975,7 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
             atomic_fetch_sub_explicit(&g_binary_archive_pending_adds, 1, memory_order_acq_rel);
             [desc_copy release];
             [archive release];
+            dispatch_group_leave(group);
           }
         });
       }

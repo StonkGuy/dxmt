@@ -401,6 +401,11 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
   auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
   if (defer_pixel_format_view)
     texture->deferPixelFormatView();
+  texture->setBindFlags(
+      bool(finalDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE),
+      bool(finalDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS),
+      bool(finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)
+  );
 
   auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
 

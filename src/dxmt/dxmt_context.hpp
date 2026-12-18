@@ -445,6 +445,8 @@ public:
   template<PipelineStage stage = PipelineStage::Compute>
   WMT::Texture
   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
+    if ((flags & ResourceAccess::Read) && texture->sampleCount() > 1)
+      texture->markNonResolveRead();
     auto allocation = texture->current();
     retainAllocation(allocation);
     if (unlikely(!pending_discards_.empty()) && (flags & ResourceAccess::Write))
@@ -563,6 +565,8 @@ public:
   template <PipelineStage stage>
   void
   bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) noexcept {
+    if (texture && texture->sampleCount() > 1)
+      texture->markNonResolveRead();
     unsigned idx = slot + kSRVBindings * unsigned(stage);
     auto &entry = resview_[idx];
     if (unlikely(entry.buffer.ptr() != nullptr))
@@ -1260,6 +1264,8 @@ inline void
 ArgumentEncodingContext::bindOutputTexture<PipelineStage::Compute>(
     unsigned slot, Rc<Texture> &&texture, uint64_t viewId
 ) noexcept {
+  if (texture && texture->sampleCount() > 1)
+    texture->markNonResolveRead();
   auto &entry = cs_uav_[slot];
   if (unlikely(entry.buffer.ptr() != nullptr))
     entry.buffer = {};
@@ -1271,6 +1277,8 @@ inline void
 ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
     unsigned slot, Rc<Texture> &&texture, uint64_t viewId
 ) noexcept {
+  if (texture && texture->sampleCount() > 1)
+    texture->markNonResolveRead();
   auto &entry = om_uav_[slot];
   if (unlikely(entry.buffer.ptr() != nullptr))
     entry.buffer = {};

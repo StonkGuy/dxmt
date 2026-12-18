@@ -189,6 +189,28 @@ test('w7-opt', executable('w7-opt',
      include_directories: [inc, include_directories('../../include'), include_directories('../../src/airconv')],
      cpp_args: ['-DDXMT_PAGE_SIZE=4096'],
      dependencies: threads), timeout: 30)
+test('w8-opt', executable('w8-opt',
+     'w8_opt.cpp',
+     '../../src/dxmt/dxmt_context.cpp',
+     '../../src/dxmt/dxmt_deptrack.cpp',
+     '../../src/dxmt/dxmt_texture.cpp',
+     '../../src/dxmt/dxmt_buffer.cpp',
+     '../../src/dxmt/dxmt_allocation.cpp',
+     '../../src/dxmt/dxmt_dynamic.cpp',
+     '../../src/dxmt/dxmt_staging.cpp',
+     '../../src/dxmt/dxmt_resource_initializer.cpp',
+     '../../src/dxmt/dxmt_counter.cpp',
+     include_directories: [inc, include_directories('../../include'), include_directories('../../src/airconv')],
+     cpp_args: ['-DDXMT_PAGE_SIZE=4096'],
+     dependencies: threads),
+     args: [
+       meson.current_source_dir() / '../../src/winemetal/unix/winemetal_unix.c',
+       meson.current_source_dir() / '../../src/d3d11/d3d11_pipeline_cache.cpp',
+       meson.current_source_dir() / '../../src/d3d11/d3d11_texture_device.cpp',
+       meson.current_source_dir() / '../../src/dxmt/dxmt_context.cpp',
+       meson.current_source_dir() / '../../src/d3d11/d3d11_swapchain.cpp',
+       meson.current_source_dir() / '../../src/dxmt/dxmt_command.cpp',
+     ], timeout: 30)
 if host_machine.system() == 'darwin' and add_languages('objcpp', required: false, native: false)
   metal_dep = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
   test('pixel-format-view-metal', executable('pixel-format-view-metal', 'pixel_format_view_metal.mm',
@@ -198,4 +220,6 @@ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false
        include_directories: inc, dependencies: metal_dep, override_options: ['cpp_std=c++20']),
        args: [meson.current_source_dir() / '../../src/winemetal/unix/winemetal_unix.c'],
        env: ['MTL_DEBUG_LAYER=1'])
+  test('w8-binary-archive-metal', executable('w8-binary-archive-metal', 'w8_binary_archive_metal.mm',
+       include_directories: inc, dependencies: metal_dep, override_options: ['cpp_std=c++20']))
 endif

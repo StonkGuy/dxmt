@@ -337,6 +337,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       if (writer_thread_.joinable())
         writer_thread_.join();
       flushNow();
+      if (serialize_archive) {
+        WMT::Reference<WMT::Error> drain_err;
+        serialize_archive.serialize(nullptr, drain_err);
+      }
     }
 
   private:

@@ -512,6 +512,8 @@ public:
     // CreateDeviceTexture2D returns public reference, change to private one here
     backbuffer_->AddRefPrivate();
     backbuffer_->Release();
+    if (desc_.SampleDesc.Count > 1 && backbuffer_->texture())
+      backbuffer_->texture()->markNonResolveRead();
 
     if constexpr (EnableMetalFX) {
       D3D11_TEXTURE2D_DESC1 upscaled_desc_ = backbuffer_desc_;

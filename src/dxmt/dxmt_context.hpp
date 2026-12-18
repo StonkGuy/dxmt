@@ -124,9 +124,9 @@ enum class EncoderType {
 };
 
 struct EncoderData {
-  EncoderType type;
+  EncoderType type = EncoderType::Null;
   EncoderData *next = nullptr;
-  EncoderId id;
+  EncoderId id = 0;
   FenceSet fence_wait;
   FenceSet fence_update;
   EncoderBarrierState barrier_state;
@@ -153,36 +153,36 @@ struct TSDispatchArgumentsMarshal {
 
 struct RenderEncoderColorAttachmentData {
   TextureViewRef attachment;
-  enum WMTLoadAction load_action;
-  enum WMTStoreAction store_action;
-  uint16_t level;
-  uint16_t slice;
-  uint32_t depth_plane;
-  struct WMTClearColor clear_color;
+  enum WMTLoadAction load_action = WMTLoadActionDontCare;
+  enum WMTStoreAction store_action = WMTStoreActionDontCare;
+  uint16_t level = 0;
+  uint16_t slice = 0;
+  uint32_t depth_plane = 0;
+  struct WMTClearColor clear_color = {};
   TextureViewRef resolve_attachment;
-  uint16_t resolve_level;
-  uint16_t resolve_slice;
-  uint32_t resolve_depth_plane;
+  uint16_t resolve_level = 0;
+  uint16_t resolve_slice = 0;
+  uint32_t resolve_depth_plane = 0;
 };
 
 struct RenderEncoderDepthAttachmentData {
   TextureViewRef attachment;
-  enum WMTLoadAction load_action;
-  enum WMTStoreAction store_action;
-  uint16_t level;
-  uint16_t slice;
-  uint32_t depth_plane;
-  float clear_depth;
+  enum WMTLoadAction load_action = WMTLoadActionDontCare;
+  enum WMTStoreAction store_action = WMTStoreActionDontCare;
+  uint16_t level = 0;
+  uint16_t slice = 0;
+  uint32_t depth_plane = 0;
+  float clear_depth = 0.0f;
 };
 
 struct RenderEncoderStencilAttachmentData {
   TextureViewRef attachment;
-  enum WMTLoadAction load_action;
-  enum WMTStoreAction store_action;
-  uint16_t level;
-  uint16_t slice;
-  uint32_t depth_plane;
-  uint8_t clear_stencil;
+  enum WMTLoadAction load_action = WMTLoadActionDontCare;
+  enum WMTStoreAction store_action = WMTStoreActionDontCare;
+  uint16_t level = 0;
+  uint16_t slice = 0;
+  uint32_t depth_plane = 0;
+  uint8_t clear_stencil = 0;
 };
 
 struct RenderEncoderData : EncoderData {
@@ -191,24 +191,24 @@ struct RenderEncoderData : EncoderData {
   };
   RenderEncoderDepthAttachmentData depth;
   RenderEncoderStencilAttachmentData stencil;
-  uint8_t default_raster_sample_count;
-  uint16_t render_target_array_length;
-  uint32_t render_target_height;
-  uint32_t render_target_width;
+  uint8_t default_raster_sample_count = 0;
+  uint16_t render_target_array_length = 0;
+  uint32_t render_target_height = 0;
+  uint32_t render_target_width = 0;
   std::vector<GSDispatchArgumentsMarshal> gs_arg_marshal_tasks;
   std::vector<TSDispatchArgumentsMarshal> ts_arg_marshal_tasks;
-  wmtcmd_render_nop cmd_head;
-  wmtcmd_base *cmd_tail;
+  wmtcmd_render_nop cmd_head = {};
+  wmtcmd_base *cmd_tail = nullptr;
   WMT::Buffer allocated_argbuf;
   WMT::Buffer tail_argbuf;
-  uint64_t allocated_argbuf_offset;
-  uint64_t encoder_id_vertex;
+  uint64_t allocated_argbuf_offset = 0;
+  uint64_t encoder_id_vertex = 0;
   FenceSet fence_wait_vertex;
   FenceSet fence_update_vertex;
-  void *allocated_argbuf_mapping;
-  uint8_t dsv_planar_flags;
-  uint8_t dsv_readonly_flags;
-  uint8_t render_target_count;
+  void *allocated_argbuf_mapping = nullptr;
+  uint8_t dsv_planar_flags = 0;
+  uint8_t dsv_readonly_flags = 0;
+  uint8_t render_target_count = 0;
   bool use_visibility_result = 0;
   bool use_tessellation = 0;
   bool use_geometry = 0;
@@ -235,8 +235,8 @@ struct RenderEncoderData : EncoderData {
   uint8_t valid_cb_cache_mask = 0;
   uint8_t valid_res_cache_mask = 0;
   uint16_t valid_bound_offset_mask = 0;
-  uint64_t dead_color_requires_resolve_id[8];
-  uint64_t folded_resolve_id[8];
+  uint64_t dead_color_requires_resolve_id[8] = {};
+  uint64_t folded_resolve_id[8] = {};
 
   struct StageArgbufCache {
     const void *reflection;
@@ -248,7 +248,7 @@ struct RenderEncoderData : EncoderData {
   StageArgbufCache res_cache[5];
   uint64_t bound_argbuf_offset[10];
 
-  explicit RenderEncoderData(uint8_t rt_count) noexcept : render_target_count(rt_count) {
+  explicit RenderEncoderData(uint8_t rt_count) noexcept : EncoderData{}, render_target_count(rt_count) {
     assert(rt_count <= 8);
     for (uint8_t i = 0; i < rt_count; ++i) {
       new (&colors[i]) RenderEncoderColorAttachmentData{};

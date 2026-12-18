@@ -14,6 +14,7 @@
 #include <string>
 
 #include "../thread.hpp"
+#include "../util_likely.hpp"
 #include "../util_string.hpp"
 
 namespace dxmt {
@@ -72,9 +73,17 @@ private:
 } // namespace dxmt
 
 
-#define TRACE(...) Logger::trace(str::format(__VA_ARGS__))
+#define TRACE(...)                                                             \
+  do {                                                                         \
+    if (unlikely(dxmt::Logger::logLevel() <= dxmt::LogLevel::Trace))           \
+      dxmt::Logger::trace(dxmt::str::format(__VA_ARGS__));                     \
+  } while (0)
 
-#define DEBUG(...) Logger::debug(str::format(__VA_ARGS__))
+#define DEBUG(...)                                                             \
+  do {                                                                         \
+    if (unlikely(dxmt::Logger::logLevel() <= dxmt::LogLevel::Debug))           \
+      dxmt::Logger::debug(dxmt::str::format(__VA_ARGS__));                     \
+  } while (0)
 
 #define WARN(...) Logger::warn(str::format(__VA_ARGS__))
 

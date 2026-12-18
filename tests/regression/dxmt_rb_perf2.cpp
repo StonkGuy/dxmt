@@ -283,7 +283,7 @@ CommandQueue::CommandQueue(WMT::Device device) :
 CommandQueue::~CommandQueue() = default;
 
 void
-CommandQueue::Retain(uint64_t, Allocation *) {}
+CommandQueue::RetainSlow(uint64_t, Allocation *) {}
 
 } // namespace dxmt
 

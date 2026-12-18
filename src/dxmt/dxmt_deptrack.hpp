@@ -195,6 +195,7 @@ public:
   }
 
 private:
+  friend class FenceLocalityCheck;
   LaneStorage storage_[kParity];
 };
 

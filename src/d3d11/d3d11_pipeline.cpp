@@ -116,7 +116,10 @@ public:
     obj_handle_t lookup_archive = 0;
     AttachBinaryArchives(info, archive_sink_, lookup_archive);
 
-    state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    {
+      ScopedArchiveCompileActivity compile_activity(archive_sink_);
+      state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    }
 
     if (state_ == nullptr) {
       ERR("Failed to create PSO: ", err.description().getUTF8String());
@@ -212,7 +215,10 @@ public:
     obj_handle_t lookup_archive = 0;
     AttachBinaryArchives(info, archive_sink_, lookup_archive);
 
-    state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+    {
+      ScopedArchiveCompileActivity compile_activity(archive_sink_);
+      state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+    }
 
     if (!state_) {
       ERR("Failed to create compute PSO: ", err.description().getUTF8String());

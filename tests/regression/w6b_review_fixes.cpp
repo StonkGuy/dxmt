@@ -252,6 +252,9 @@ MTLCommandBuffer_encodeSignalEvent(obj_handle_t, obj_handle_t event, uint64_t va
 }
 
 extern "C" void
+MTLCommandBuffer_encodeWaitForEvent(obj_handle_t, obj_handle_t, uint64_t) {}
+
+extern "C" void
 MTLCommandBuffer_commit(obj_handle_t) {
   ++g_commit_count;
   for (auto &fn : g_on_commit_hooks)
@@ -634,15 +637,12 @@ main(int argc, char **argv) {
     g_encoded_fill_buffers.clear();
     g_commit_count = 0;
     init.initWithZero(tex64.ptr(), alloc64.ptr(), 0, 0);
-    assert(g_encoded_fill_buffers.empty()); // still queued in current batch
-    obj_handle_t small_zero = 0;
-    {
-      // Flush small zero buffer creation first, or trigger growth while queued!
-      init.flushToWait();
-      assert(g_encoded_fill_buffers.size() == 1);
-      small_zero = g_encoded_fill_buffers[0];
-      assert(g_objects.contains(small_zero));
-    }
+    // W7-04: zero_buffer_ creation commits FillBuffer immediately on upload_queue_ to avoid cross-queue hazards.
+    assert(g_encoded_fill_buffers.size() == 1);
+    obj_handle_t small_zero = g_encoded_fill_buffers[0];
+    assert(g_objects.contains(small_zero));
+    init.flushToWait();
+    assert(g_objects.contains(small_zero));
 
     // Now queue a blit using small_zero, then immediately request a LARGER zero buffer in the same batch.
     init.initWithZero(tex64.ptr(), alloc64.ptr(), 0, 0);
@@ -659,7 +659,9 @@ main(int argc, char **argv) {
     g_commit_count = 0;
     g_encoded_fill_buffers.clear();
     init.initWithZero(tex128.ptr(), alloc128.ptr(), 0, 0);
-    assert(g_commit_count == 1); // H4: NO double-flush!
+    // Commit 1: flushInternal() commits queued blits using small_zero then releases it;
+    // Commit 2: allocateZeroBuffer() commits FillBuffer(med_zero, 0) immediately on upload_queue_.
+    assert(g_commit_count == 2);
     assert(old_alive_at_first_commit);
     assert(!g_objects.contains(small_zero)); // old zero_buffer released after commit
     g_on_commit_hooks.clear();

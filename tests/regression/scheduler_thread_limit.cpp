@@ -41,6 +41,8 @@ int main() {
   // a limit bounds the workers however many CPUs the process is told about
   assert(workers_after_burst(3) == 3);
   assert(workers_after_burst(1) == 1);
-  // 0 keeps upstream's choice: twice the CPU count, so a burst grows past the small limits above
-  assert(workers_after_burst(0) == std::min<uint64_t>(16, dxmt::thread::hardware_concurrency() * 2));
+  // 0 caps default worker threads to clamp(hw / 2, 2, 6) when hw <= 12 (else hw * 2)
+  const uint64_t hw = std::max<uint64_t>(dxmt::thread::hardware_concurrency(), 1u);
+  const uint64_t expected_default = hw <= 12 ? std::clamp<uint64_t>(hw / 2, 2u, 6u) : hw * 2;
+  assert(workers_after_burst(0) == std::min<uint64_t>(16, expected_default));
 }

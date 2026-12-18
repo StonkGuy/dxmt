@@ -153,60 +153,93 @@ struct TSDispatchArgumentsMarshal {
 
 struct RenderEncoderColorAttachmentData {
   TextureViewRef attachment;
-  enum WMTLoadAction load_action;
-  enum WMTStoreAction store_action;
-  uint16_t level;
-  uint16_t slice;
-  uint32_t depth_plane;
-  struct WMTClearColor clear_color;
+  enum WMTLoadAction load_action = WMTLoadActionDontCare;
+  enum WMTStoreAction store_action = WMTStoreActionDontCare;
+  uint16_t level = 0;
+  uint16_t slice = 0;
+  uint32_t depth_plane = 0;
+  struct WMTClearColor clear_color = {};
   TextureViewRef resolve_attachment;
-  uint16_t resolve_level;
-  uint16_t resolve_slice;
-  uint32_t resolve_depth_plane;
+  uint16_t resolve_level = 0;
+  uint16_t resolve_slice = 0;
+  uint32_t resolve_depth_plane = 0;
 };
 
 struct RenderEncoderDepthAttachmentData {
   TextureViewRef attachment;
-  enum WMTLoadAction load_action;
-  enum WMTStoreAction store_action;
-  uint16_t level;
-  uint16_t slice;
-  uint32_t depth_plane;
-  float clear_depth;
+  enum WMTLoadAction load_action = WMTLoadActionDontCare;
+  enum WMTStoreAction store_action = WMTStoreActionDontCare;
+  uint16_t level = 0;
+  uint16_t slice = 0;
+  uint32_t depth_plane = 0;
+  float clear_depth = 0.0f;
 };
 
 struct RenderEncoderStencilAttachmentData {
   TextureViewRef attachment;
-  enum WMTLoadAction load_action;
-  enum WMTStoreAction store_action;
-  uint16_t level;
-  uint16_t slice;
-  uint32_t depth_plane;
-  uint8_t clear_stencil;
+  enum WMTLoadAction load_action = WMTLoadActionDontCare;
+  enum WMTStoreAction store_action = WMTStoreActionDontCare;
+  uint16_t level = 0;
+  uint16_t slice = 0;
+  uint32_t depth_plane = 0;
+  uint8_t clear_stencil = 0;
 };
 
 struct RenderEncoderData : EncoderData {
-  std::array<RenderEncoderColorAttachmentData, 8> colors;
+  struct CachedArgBufTable {
+    const void *reflection;
+    uint64_t h1;
+    uint64_t h2;
+  };
+
+  explicit RenderEncoderData(uint8_t rt_count = 0) noexcept : render_target_count(rt_count) {
+    assert(rt_count <= 8);
+    for (unsigned i = 0; i < rt_count; i++) {
+      std::construct_at(&colors[i]);
+      dead_color_requires_resolve_id[i] = 0;
+      folded_resolve_id[i] = 0;
+    }
+  }
+  ~RenderEncoderData() {
+    for (unsigned i = 0; i < render_target_count; i++) {
+      std::destroy_at(&colors[i]);
+    }
+  }
+
+  void
+  ensureColorAttachment(uint8_t index) noexcept {
+    assert(index < 8);
+    while (render_target_count <= index) {
+      std::construct_at(&colors[render_target_count]);
+      dead_color_requires_resolve_id[render_target_count] = 0;
+      folded_resolve_id[render_target_count] = 0;
+      render_target_count++;
+    }
+  }
+
+  union {
+    RenderEncoderColorAttachmentData colors[8];
+  };
   RenderEncoderDepthAttachmentData depth;
   RenderEncoderStencilAttachmentData stencil;
-  uint8_t default_raster_sample_count;
-  uint16_t render_target_array_length;
-  uint32_t render_target_height;
-  uint32_t render_target_width;
+  uint8_t default_raster_sample_count = 0;
+  uint16_t render_target_array_length = 0;
+  uint32_t render_target_height = 0;
+  uint32_t render_target_width = 0;
   std::vector<GSDispatchArgumentsMarshal> gs_arg_marshal_tasks;
   std::vector<TSDispatchArgumentsMarshal> ts_arg_marshal_tasks;
-  wmtcmd_render_nop cmd_head;
-  wmtcmd_base *cmd_tail;
+  wmtcmd_render_nop cmd_head = {};
+  wmtcmd_base *cmd_tail = nullptr;
   WMT::Buffer allocated_argbuf;
   WMT::Buffer tail_argbuf;
-  uint64_t allocated_argbuf_offset;
-  uint64_t encoder_id_vertex;
+  uint64_t allocated_argbuf_offset = 0;
+  uint64_t encoder_id_vertex = 0;
   FenceSet fence_wait_vertex;
   FenceSet fence_update_vertex;
-  void *allocated_argbuf_mapping;
-  uint8_t dsv_planar_flags;
-  uint8_t dsv_readonly_flags;
-  uint8_t render_target_count;
+  void *allocated_argbuf_mapping = nullptr;
+  uint8_t dsv_planar_flags = 0;
+  uint8_t dsv_readonly_flags = 0;
+  uint8_t render_target_count = 0;
   bool use_visibility_result = 0;
   bool use_tessellation = 0;
   bool use_geometry = 0;
@@ -214,6 +247,11 @@ struct RenderEncoderData : EncoderData {
   bool clobbers_argbuf_bindings = false;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
+  /* Set when a pipeline finalize yielded no PipelineState (pending async
+   * compile or failed PSO); draw commands are diverted to scratch until a
+   * later finalize binds a valid pipeline and clears this. */
+  bool pipeline_invalid = false;
+  bool samples_dsv_as_srv = false;
   bool depth_written = false;
   bool stencil_written = false;
   uint8_t color_store_read_mask = 0;
@@ -222,8 +260,12 @@ struct RenderEncoderData : EncoderData {
   bool stencil_store_read = false;
   bool dead_depth_store = false;
   bool dead_stencil_store = false;
-  uint64_t dead_color_requires_resolve_id[8] = {};
-  uint64_t folded_resolve_id[8] = {};
+  uint16_t argbuf_cb_valid_mask = 0;
+  uint16_t argbuf_srv_valid_mask = 0;
+  CachedArgBufTable last_argbuf_cb[5];
+  CachedArgBufTable last_argbuf_srv[5];
+  uint64_t dead_color_requires_resolve_id[8];
+  uint64_t folded_resolve_id[8];
 };
 
 struct ComputeEncoderData : EncoderData {
@@ -483,7 +525,7 @@ public:
 
   template <PipelineStage stage>
   void
-  bindConstantBuffer(unsigned slot, unsigned offset, Rc<Buffer> &&buffer) {
+  bindConstantBuffer(unsigned slot, unsigned offset, Rc<Buffer> &&buffer) noexcept {
     unsigned idx = slot + 14 * unsigned(stage);
     auto &entry = cbuf_[idx];
     entry.offset = offset;
@@ -492,7 +534,7 @@ public:
 
   template <PipelineStage stage>
   void
-  bindConstantBufferOffset(unsigned slot, unsigned offset) {
+  bindConstantBufferOffset(unsigned slot, unsigned offset) noexcept {
     unsigned idx = slot + 14 * unsigned(stage);
     auto &entry = cbuf_[idx];
     entry.offset = offset;
@@ -500,7 +542,7 @@ public:
 
   template <PipelineStage stage>
   void
-  bindSampler(unsigned slot, Rc<Sampler> sampler) {
+  bindSampler(unsigned slot, Rc<Sampler> sampler) noexcept {
     unsigned idx = slot + 16 * unsigned(stage);
     auto &entry = sampler_[idx];
     entry.sampler = sampler;
@@ -508,10 +550,11 @@ public:
 
   template <PipelineStage stage>
   void
-  bindBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, BufferSlice slice) {
+  bindBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, BufferSlice slice) noexcept {
     unsigned idx = slot + kSRVBindings * unsigned(stage);
     auto &entry = resview_[idx];
-    entry.texture = {};
+    if (unlikely(entry.texture.ptr() != nullptr))
+      entry.texture = {};
     entry.buffer = std::move(buffer);
     entry.viewId = viewId;
     entry.slice = slice;
@@ -519,37 +562,38 @@ public:
 
   template <PipelineStage stage>
   void
-  bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) {
+  bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) noexcept {
     unsigned idx = slot + kSRVBindings * unsigned(stage);
     auto &entry = resview_[idx];
-    entry.buffer = {};
+    if (unlikely(entry.buffer.ptr() != nullptr))
+      entry.buffer = {};
     entry.texture = std::move(texture);
     entry.viewId = viewId;
   }
 
   template <PipelineStage stage>
-  void bindOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice);
+  void bindOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice) noexcept;
 
-  template <PipelineStage stage> void bindOutputTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId);
+  template <PipelineStage stage> void bindOutputTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) noexcept;
 
-  void bindStreamOutputBuffer(unsigned slot, unsigned offset, Rc<Buffer> &&buffer, Rc<Buffer> &&counter) {
+  void bindStreamOutputBuffer(unsigned slot, unsigned offset, Rc<Buffer> &&buffer, Rc<Buffer> &&counter) noexcept {
     auto &entry = so_[slot];
     entry.buffer = std::move(buffer);
     entry.offset = offset;
     entry.counter = std::move(counter);
   }
   
-  void bindStreamOutputBufferOffset(unsigned slot, unsigned offset) {
+  void bindStreamOutputBufferOffset(unsigned slot, unsigned offset) noexcept {
     auto &entry = so_[slot];
     entry.offset = offset;
   }
 
-  void setStreamOutputVerticesPerInstance(uint32_t vertices_per_instance) {
+  void setStreamOutputVerticesPerInstance(uint32_t vertices_per_instance) noexcept {
     so_vertices_per_instance_ = vertices_per_instance;
   }
 
   void
-  bindVertexBuffer(unsigned slot, unsigned offset, unsigned stride, Rc<Buffer> &&buffer) {
+  bindVertexBuffer(unsigned slot, unsigned offset, unsigned stride, Rc<Buffer> &&buffer) noexcept {
     auto &entry = vbuf_[slot];
     entry.buffer = std::move(buffer);
     entry.offset = offset;
@@ -557,14 +601,14 @@ public:
   }
 
   void
-  bindVertexBufferOffset(unsigned slot, unsigned offset, unsigned stride) {
+  bindVertexBufferOffset(unsigned slot, unsigned offset, unsigned stride) noexcept {
     auto &entry = vbuf_[slot];
     entry.offset = offset;
     entry.stride = stride;
   }
 
   void
-  bindIndexBuffer(Rc<Buffer> &&buffer) {
+  bindIndexBuffer(Rc<Buffer> &&buffer) noexcept {
     ibuf_ = std::move(buffer);
   }
 
@@ -613,7 +657,26 @@ public:
   );
   template <PipelineKind kind> void encodeStreamOutputBuffers(uint64_t offset);
 
-  void retainAllocation(Allocation* allocation);
+  inline void
+  markSamplesDsvAsSrvIfNeeded(const TextureAllocation *allocation) noexcept {
+    if (unlikely(encoder_current && encoder_current->type == EncoderType::Render && allocation)) {
+      auto *render = static_cast<RenderEncoderData *>(encoder_current);
+      if ((render->depth.attachment && render->depth.attachment->allocation == allocation) ||
+          (render->stencil.attachment && render->stencil.attachment->allocation == allocation)) {
+        render->samples_dsv_as_srv = true;
+      }
+    }
+  }
+
+  inline void
+  retainAllocation(Allocation *allocation) noexcept {
+    if (likely(allocation->checkRetained(seq_id_)))
+      return;
+    if (likely(current_ref_tracker_ && current_ref_tracker_->track(allocation)))
+      return;
+    retainAllocationSlow(allocation);
+  }
+  void retainAllocationSlow(Allocation *allocation);
 
   void setResidencySet(ResidencySetTracker *residency_set);
 
@@ -720,10 +783,34 @@ public:
   }
 
   template <typename cmd_struct>
+  static constexpr bool is_render_draw_command = std::disjunction_v<
+      std::is_same<cmd_struct, wmtcmd_render_draw>,
+      std::is_same<cmd_struct, wmtcmd_render_draw_indirect>,
+      std::is_same<cmd_struct, wmtcmd_render_draw_indexed>,
+      std::is_same<cmd_struct, wmtcmd_render_draw_indexed_indirect>,
+      std::is_same<cmd_struct, wmtcmd_render_draw_meshthreadgroups>,
+      std::is_same<cmd_struct, wmtcmd_render_draw_meshthreadgroups_indirect>,
+      std::is_same<cmd_struct, wmtcmd_render_dxmt_geometry_draw>,
+      std::is_same<cmd_struct, wmtcmd_render_dxmt_geometry_draw_indexed>,
+      std::is_same<cmd_struct, wmtcmd_render_dxmt_geometry_draw_indirect>,
+      std::is_same<cmd_struct, wmtcmd_render_dxmt_geometry_draw_indexed_indirect>,
+      std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw>,
+      std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw_indexed>,
+      std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw_indirect>,
+      std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect>>;
+
+  template <typename cmd_struct>
   cmd_struct &
   encodeRenderCommand() {
     assert(encoder_current->type == EncoderType::Render);
     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
+    if constexpr (is_render_draw_command<cmd_struct>) {
+      if (encoder->pipeline_invalid) {
+        auto scratch = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
+        scratch->next.set(nullptr);
+        return *scratch;
+      }
+    }
     auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
     encoder->cmd_tail->next.set(storage);
     encoder->cmd_tail = (wmtcmd_base *)storage;
@@ -738,6 +825,8 @@ public:
   ) {
     assert(encoder_current->type == EncoderType::Render);
     auto data = static_cast<RenderEncoderData *>(encoder_current);
+    if (data->pipeline_invalid)
+      return;
     data->gs_arg_marshal_tasks.push_back(
         {draw_args, draw_args_resource_id + draw_args_offset, max_object_threadgroups, dispatch_args,
          dispatch_args_resource_id + write_offset, vertex_count_per_warp}
@@ -752,6 +841,8 @@ public:
   ) {
     assert(encoder_current->type == EncoderType::Render);
     auto data = static_cast<RenderEncoderData *>(encoder_current);
+    if (data->pipeline_invalid)
+      return;
     data->ts_arg_marshal_tasks.push_back(
         {draw_args, draw_args_resource_id + draw_args_offset, max_object_threadgroups, dispatch_args,
          dispatch_args_resource_id + write_offset, control_point_count, patch_per_group}
@@ -787,10 +878,10 @@ public:
     return *storage;
   }
 
-  template <typename T>
+  template <typename T, typename... Args>
   T *
-  allocate() {
-    return (new (allocate_cpu_heap(sizeof(T), alignof(T))) T());
+  allocate(Args &&...args) {
+    return (new (allocate_cpu_heap(sizeof(T), alignof(T))) T(std::forward<Args>(args)...));
   };
 
   void present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata);
@@ -913,7 +1004,7 @@ public:
   CommandQueue& queue() { return queue_;}
 
   void
-  $$setEncodingContext(uint64_t seq_id, uint64_t frame_id);
+  $$setEncodingContext(uint64_t seq_id, uint64_t frame_id, AllocationRefTracking *ref_tracker = nullptr);
 
   void bumpVisibilityResultOffset();
   void beginVisibilityResultQuery(Rc<VisibilityResultQuery> &&query);
@@ -944,6 +1035,15 @@ public:
   void resolveComputePassBarrier();
 
   void resolveRenderPassBarrier();
+
+  void
+  invalidateRenderArgbufBindings() noexcept {
+    if (encoder_current && encoder_current->type == EncoderType::Render) {
+      auto *render = static_cast<RenderEncoderData *>(encoder_current);
+      render->argbuf_cb_valid_mask = 0;
+      render->argbuf_srv_valid_mask = 0;
+    }
+  }
 
   FrameStatistics&
   currentFrameStatistics();
@@ -1114,6 +1214,7 @@ private:
   uint64_t intrapass_barrier_control_bits_ = 0;
 
   CommandQueue& queue_;
+  AllocationRefTracking *current_ref_tracker_ = nullptr;
 
   ResidencySetTracker *residency_set_ = nullptr;
 
@@ -1129,24 +1230,28 @@ template <>
 inline void
 ArgumentEncodingContext::bindOutputBuffer<PipelineStage::Compute>(
     unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice
-) {
+) noexcept {
   auto &entry = cs_uav_[slot];
-  entry.texture = {};
+  if (unlikely(entry.texture.ptr() != nullptr))
+    entry.texture = {};
   entry.buffer = std::move(buffer);
   entry.viewId = viewId;
-  entry.counter = std::move(counter);
+  if (counter.ptr() || entry.counter.ptr())
+    entry.counter = std::move(counter);
   entry.slice = slice;
 }
 template <>
 inline void
 ArgumentEncodingContext::bindOutputBuffer<PipelineStage::Pixel>(
     unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice
-) {
+) noexcept {
   auto &entry = om_uav_[slot];
-  entry.texture = {};
+  if (unlikely(entry.texture.ptr() != nullptr))
+    entry.texture = {};
   entry.buffer = std::move(buffer);
   entry.viewId = viewId;
-  entry.counter = std::move(counter);
+  if (counter.ptr() || entry.counter.ptr())
+    entry.counter = std::move(counter);
   entry.slice = slice;
 }
 
@@ -1154,9 +1259,10 @@ template <>
 inline void
 ArgumentEncodingContext::bindOutputTexture<PipelineStage::Compute>(
     unsigned slot, Rc<Texture> &&texture, uint64_t viewId
-) {
+) noexcept {
   auto &entry = cs_uav_[slot];
-  entry.buffer = {};
+  if (unlikely(entry.buffer.ptr() != nullptr))
+    entry.buffer = {};
   entry.texture = std::move(texture);
   entry.viewId = viewId;
 }
@@ -1164,9 +1270,10 @@ template <>
 inline void
 ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
     unsigned slot, Rc<Texture> &&texture, uint64_t viewId
-) {
+) noexcept {
   auto &entry = om_uav_[slot];
-  entry.buffer = {};
+  if (unlikely(entry.buffer.ptr() != nullptr))
+    entry.buffer = {};
   entry.texture = std::move(texture);
   entry.viewId = viewId;
 }

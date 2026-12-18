@@ -192,8 +192,28 @@ private:
 class AllocationRefTracking {
 public:
   AllocationRefTracking();
+  AllocationRefTracking(AllocationRefTracking &&other) noexcept {
+    moveFrom(std::move(other));
+  }
+  AllocationRefTracking &operator=(AllocationRefTracking &&other) noexcept {
+    if (this != &other) {
+      clear();
+      moveFrom(std::move(other));
+    }
+    return *this;
+  }
+  AllocationRefTracking(const AllocationRefTracking &) = delete;
+  AllocationRefTracking &operator=(const AllocationRefTracking &) = delete;
 
-  bool track(Allocation *allocation);
+  inline bool
+  track(Allocation *allocation) noexcept {
+    if (unlikely(chunk_last->capacity <= chunk_last->size))
+      return false;
+    dxmt::Allocation **list = std::launder(chunk_last->allocations);
+    allocation->incRef();
+    list[chunk_last->size++] = allocation;
+    return true;
+  }
 
   void addStorage(void *ptr, size_t length);
 
@@ -206,6 +226,23 @@ private:
     size_t size;
     Allocation *allocations[Size];
   };
+
+  void
+  moveFrom(AllocationRefTracking &&other) noexcept {
+    chunk_placed.next_chunk = other.chunk_placed.next_chunk;
+    chunk_placed.capacity = other.chunk_placed.capacity;
+    chunk_placed.size = other.chunk_placed.size;
+    for (size_t i = 0; i < chunk_placed.size; i++) {
+      chunk_placed.allocations[i] = other.chunk_placed.allocations[i];
+    }
+    chunk_last = (other.chunk_last == reinterpret_cast<RefAddChunk<> *>(&other.chunk_placed))
+                     ? reinterpret_cast<RefAddChunk<> *>(&chunk_placed)
+                     : other.chunk_last;
+    other.chunk_placed.next_chunk = nullptr;
+    other.chunk_placed.size = 0;
+    other.chunk_last = reinterpret_cast<RefAddChunk<> *>(&other.chunk_placed);
+  }
+
   RefAddChunk<29> chunk_placed;
   RefAddChunk<> *chunk_last = nullptr;
 };

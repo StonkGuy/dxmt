@@ -45,16 +45,6 @@ AllocationRefTracking::AllocationRefTracking() {
   chunk_last = reinterpret_cast<RefAddChunk<> *>(&chunk_placed);
 }
 
-bool
-AllocationRefTracking::track(Allocation *allocation) {
-  if (unlikely(chunk_last->capacity <= chunk_last->size))
-    return false;
-  dxmt::Allocation **list = std::launder(chunk_last->allocations);
-  allocation->incRef();
-  list[chunk_last->size++] = allocation;
-  return true;
-};
-
 void
 AllocationRefTracking::addStorage(void *ptr, size_t length) {
   RefAddChunk<> *new_chunk = std::launder(reinterpret_cast<RefAddChunk<> *>(ptr));

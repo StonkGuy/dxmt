@@ -130,12 +130,14 @@ public:
 class MTLCompiledGeometryPipeline : public ThreadpoolWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline) = 0;
+  virtual bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline) = 0;
   virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
 };
 
 class MTLCompiledTessellationMeshPipeline : public ThreadpoolWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
+  virtual bool TryGetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
   virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
 };
 
@@ -145,6 +147,25 @@ public:
   WMT::Reference<WMT::BinaryArchive> lookup_archive;
   WMT::Reference<WMT::BinaryArchive> serialize_archive;
   virtual void notifyCompiled() noexcept = 0;
+  virtual void notifyCompileBegin() noexcept {}
+  virtual void notifyCompileEnd() noexcept {}
+};
+
+class ScopedArchiveCompileActivity {
+public:
+  explicit ScopedArchiveCompileActivity(PipelineBinaryArchiveSink *sink) noexcept : sink_(sink) {
+    if (sink_)
+      sink_->notifyCompileBegin();
+  }
+  ~ScopedArchiveCompileActivity() {
+    if (sink_)
+      sink_->notifyCompileEnd();
+  }
+  ScopedArchiveCompileActivity(const ScopedArchiveCompileActivity &) = delete;
+  ScopedArchiveCompileActivity &operator=(const ScopedArchiveCompileActivity &) = delete;
+
+private:
+  PipelineBinaryArchiveSink *sink_;
 };
 
 template <typename PipelineInfo>

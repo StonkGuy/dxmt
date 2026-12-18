@@ -63,7 +63,7 @@ public:
   void submit_low_priority(Task task);
   void promote(Task task);
 
-  /* thread_limit: most compile workers; 0 = twice the CPUs the process sees (upstream's choice) */
+  /* thread_limit: most compile workers; 0 = clamp(hw / 2, 2, 6) for hw <= 12, else hw * 2 */
 
   explicit task_scheduler(uint64_t thread_limit = 0, uint64_t max_low_priority_inflight = kMaxPrewarmInFlight);
 
@@ -113,7 +113,7 @@ private:
 template <typename Task>
 task_scheduler<Task>::task_scheduler(uint64_t thread_limit, uint64_t max_low_priority_inflight) {
   const uint64_t hw = std::max<uint64_t>(dxmt::thread::hardware_concurrency(), 1u);
-  max_threads = thread_limit ? thread_limit : hw * 2;
+  max_threads = thread_limit ? thread_limit : (hw <= 12 ? std::clamp<uint64_t>(hw / 2, 2u, 6u) : hw * 2);
   max_low_priority_inflight_ =
       std::min<uint64_t>(max_low_priority_inflight ? max_low_priority_inflight : max_threads, max_threads);
   workers_.reserve(max_threads);

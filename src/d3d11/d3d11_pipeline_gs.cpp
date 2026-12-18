@@ -84,6 +84,13 @@ public:
     *pPipeline = {state_mesh_};
   }
 
+  bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+    if (!ready_.load(std::memory_order_acquire))
+      return false;
+    *pPipeline = {state_mesh_};
+    return true;
+  }
+
   ThreadpoolWork *RunThreadpoolWork() {
 
     WMT::Reference<WMT::Error> err;
@@ -153,7 +160,10 @@ public:
     obj_handle_t lookup_archive = 0;
     AttachBinaryArchives(info, archive_sink_, lookup_archive);
 
-    state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    {
+      ScopedArchiveCompileActivity compile_activity(archive_sink_);
+      state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    }
 
     if (state_mesh_ == nullptr) {
       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());

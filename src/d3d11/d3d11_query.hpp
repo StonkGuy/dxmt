@@ -115,7 +115,7 @@ enum class EventState {
   Invalid,
 };
 
-constexpr size_t kEventStallThreshold = 64;
+constexpr size_t kEventStallThreshold = 8;
 
 struct MTLD3D11EventQuery : public ID3D11Query1 {
   virtual void Issue(uint64_t current_seq_id) = 0;

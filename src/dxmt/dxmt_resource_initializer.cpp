@@ -20,6 +20,7 @@
 #include "dxmt_resource_initializer.hpp"
 #include "dxmt_format.hpp"
 #include "util_math.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 
@@ -44,12 +45,17 @@ namespace dxmt {
   size_t buffer##_offset = 0;                                                                                          \
   void *buffer##_mapped = nullptr;                                                                                     \
   if (!(buffer = allocateGpuHeap(size, buffer##_offset, buffer##_mapped))) {                                           \
-    uint64_t wait_seq = !idle() ? flushInternal() : (current_seq_id_ - 1);                                             \
-    if (wait_seq) {                                                                                                    \
+    if (!idle()) {                                                                                                     \
+      uint64_t wait_seq = flushInternal();                                                                             \
       upload_queue_event_.waitUntilSignaledValue(wait_seq, -1);                                                        \
-      cached_coherent_seq_id = std::max(cached_coherent_seq_id, upload_queue_event_.signaledValue());                  \
-      gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);                                                  \
+    } else if (last_upload_seq_id_ > cached_upload_coherent_seq_id_) {                                                 \
+      upload_queue_event_.waitUntilSignaledValue(last_upload_seq_id_, -1);                                             \
+    } else if (!inflight_encode_seqs_.empty()) {                                                                       \
+      batch_cv_.wait(lock, [&]() { return inflight_encode_seqs_.empty(); });                                           \
     }                                                                                                                  \
+    uint64_t coherent = effectiveCoherentSeqLocked();                                                                  \
+    cached_coherent_seq_id.store(coherent, std::memory_order_release);                                                 \
+    gpu_command_heap_allocator.free_blocks(coherent);                                                                  \
     continue;                                                                                                          \
   }
 
@@ -58,11 +64,14 @@ namespace dxmt {
   if (!(buffer = allocateZeroBuffer(size))) {                                                                          \
     if (!idle()) {                                                                                                     \
       flushInternal();                                                                                                 \
-    } else if (current_seq_id_ > 1) {                                                                                  \
-      upload_queue_event_.waitUntilSignaledValue(current_seq_id_ - 1, -1);                                             \
-      cached_coherent_seq_id = std::max(cached_coherent_seq_id, upload_queue_event_.signaledValue());                  \
-      gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);                                                  \
+    } else if (last_upload_seq_id_ > cached_upload_coherent_seq_id_) {                                                 \
+      upload_queue_event_.waitUntilSignaledValue(last_upload_seq_id_, -1);                                             \
+    } else if (!inflight_encode_seqs_.empty()) {                                                                       \
+      batch_cv_.wait(lock, [&]() { return inflight_encode_seqs_.empty(); });                                           \
     }                                                                                                                  \
+    uint64_t coherent = effectiveCoherentSeqLocked();                                                                  \
+    cached_coherent_seq_id.store(coherent, std::memory_order_release);                                                 \
+    gpu_command_heap_allocator.free_blocks(coherent);                                                                  \
     continue;                                                                                                          \
   }
 
@@ -87,6 +96,8 @@ ResourceInitializer::ResourceInitializer(WMT::Device device) :
 
 ResourceInitializer::~ResourceInitializer() {
   free(cpu_command_heap);
+  for (void *heap : free_cpu_heaps_)
+    free(heap);
 }
 
 uint64_t
@@ -227,7 +238,7 @@ ResourceInitializer::initWithZero(
   size_t bytes_per_image_needed = bytes_per_row_needed * align(height_sub, block_size) / block_size;
   size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
 
-  std::lock_guard<dxmt::mutex> lock(mutex_);
+  std::unique_lock<dxmt::mutex> lock(mutex_);
 
   bool succeeded = false;
   for (int attempt = 0; attempt < 3; ++attempt) {
@@ -301,7 +312,7 @@ ResourceInitializer::initWithData(
   size_t bytes_per_image_valid = is_3d_tex ? std::min(depth_pitch, bytes_per_image_needed) : bytes_per_image_needed;
   size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
 
-  std::lock_guard<dxmt::mutex> lock(mutex_);
+  std::unique_lock<dxmt::mutex> lock(mutex_);
   bool succeeded = false;
   for (int attempt = 0; attempt < 3; ++attempt) {
     RETAIN(allocation);
@@ -349,7 +360,7 @@ ResourceInitializer::initDepthStencilWithData(
   size_t depth_bytes_per_image = depth_bytes_per_row * height_sub;
   size_t stencil_bytes_per_image = stencil_bytes_per_row * height_sub;
 
-  std::lock_guard<dxmt::mutex> lock(mutex_);
+  std::unique_lock<dxmt::mutex> lock(mutex_);
   bool succeeded = false;
   size_t depth_staging_size = align(depth_bytes_per_image, kResourceInitializerGpuUploadHeapAlignment);
   for (int attempt = 0; attempt < 3; ++attempt) {
@@ -451,6 +462,85 @@ ResourceInitializer::initDepthStencilWithData(
   return current_seq_id_;
 }
 
+void
+ResourceInitializer::PendingBatch::moveFrom(PendingBatch &&other) noexcept {
+  cpu_command_heap = other.cpu_command_heap;
+  blit_cmd_head = other.blit_cmd_head;
+  blit_cmd_tail = (other.blit_cmd_head.next.ptr != nullptr)
+                      ? other.blit_cmd_tail
+                      : reinterpret_cast<wmtcmd_base *>(&blit_cmd_head);
+  clear_render_pass_head = other.clear_render_pass_head;
+  clear_render_pass_tail = (other.clear_render_pass_head.next != nullptr)
+                               ? other.clear_render_pass_tail
+                               : &clear_render_pass_head;
+  ref_tracker = std::move(other.ref_tracker);
+  zero_buffer_ref = std::move(other.zero_buffer_ref);
+  seq_id = other.seq_id;
+  wait_upload_seq_id = other.wait_upload_seq_id;
+
+  other.cpu_command_heap = nullptr;
+  other.blit_cmd_head.type = WMTBlitCommandNop;
+  other.blit_cmd_head.next.set(nullptr);
+  other.blit_cmd_tail = reinterpret_cast<wmtcmd_base *>(&other.blit_cmd_head);
+  other.clear_render_pass_head.next = nullptr;
+  other.clear_render_pass_tail = &other.clear_render_pass_head;
+  other.seq_id = 0;
+  other.wait_upload_seq_id = 0;
+}
+
+void
+ResourceInitializer::PendingBatch::reset() noexcept {
+  ref_tracker.clear();
+  zero_buffer_ref = nullptr;
+  blit_cmd_head.type = WMTBlitCommandNop;
+  blit_cmd_head.next.set(nullptr);
+  blit_cmd_tail = reinterpret_cast<wmtcmd_base *>(&blit_cmd_head);
+  clear_render_pass_head.next = nullptr;
+  clear_render_pass_tail = &clear_render_pass_head;
+  if (cpu_command_heap) {
+    free(cpu_command_heap);
+    cpu_command_heap = nullptr;
+  }
+  seq_id = 0;
+  wait_upload_seq_id = 0;
+}
+
+void
+ResourceInitializer::PendingBatch::encode(WMT::CommandBuffer cmdbuf) {
+  auto clear_pass = clear_render_pass_head.next;
+  while (clear_pass) {
+    auto r = cmdbuf.renderCommandEncoder(clear_pass->info);
+    wmtcmd_render_nop end{};
+    end.type = WMTRenderCommandEndEncoding;
+    end.next.set(nullptr);
+    r.encodeCommands(&end);
+    clear_pass = clear_pass->next;
+  }
+
+  if (blit_cmd_head.next.ptr) {
+    auto b = cmdbuf.blitCommandEncoder();
+    wmtcmd_blit_nop end{};
+    end.type = WMTBlitCommandEndEncoding;
+    end.next.set(nullptr);
+    blit_cmd_tail->next.set(&end);
+    b.encodeCommands(&blit_cmd_head);
+    blit_cmd_tail->next.set(nullptr);
+  }
+}
+
+uint64_t
+ResourceInitializer::effectiveCoherentSeqLocked() {
+  if (cached_upload_coherent_seq_id_ < last_upload_seq_id_) {
+    cached_upload_coherent_seq_id_ =
+        std::max(cached_upload_coherent_seq_id_, upload_queue_event_.signaledValue());
+  }
+  const uint64_t upload_coherent =
+      (last_upload_seq_id_ > cached_upload_coherent_seq_id_) ? cached_upload_coherent_seq_id_ : (current_seq_id_ - 1);
+  const uint64_t encode_coherent =
+      inflight_encode_seqs_.empty() ? (current_seq_id_ - 1) : (inflight_encode_seqs_.front() - 1);
+  return std::min(upload_coherent, encode_coherent);
+}
+
 std::uint64_t
 ResourceInitializer::flushInternal() {
   auto pool = WMT::MakeAutoreleasePool();
@@ -458,34 +548,40 @@ ResourceInitializer::flushInternal() {
   idle_flush_ticks_ = 0;
   auto seq_id = current_seq_id_++;
   auto cmdbuf = upload_queue_.commandBuffer();
+  if (last_upload_seq_id_ > cached_upload_coherent_seq_id_)
+    cmdbuf.encodeWaitForEvent(upload_queue_event_, last_upload_seq_id_);
   encode(cmdbuf);
   cmdbuf.encodeSignalEvent(upload_queue_event_, seq_id);
   cmdbuf.commit();
   reset();
-  cached_coherent_seq_id = upload_queue_event_.signaledValue();
+  last_upload_seq_id_ = seq_id;
+  last_pending_upload_seq_id_ = seq_id;
+  uint64_t coherent = effectiveCoherentSeqLocked();
+  cached_coherent_seq_id.store(coherent, std::memory_order_release);
   constexpr uint64_t kZeroBufferIdleSeqs = 60;
   if (zero_buffer_size_ == 0 ||
-      (zero_buffer_ && cached_coherent_seq_id >= zero_buffer_last_used_seq_id_ &&
-       (cached_coherent_seq_id - zero_buffer_last_used_seq_id_) > kZeroBufferIdleSeqs)) {
+      (zero_buffer_ && coherent >= zero_buffer_last_used_seq_id_ &&
+       (coherent - zero_buffer_last_used_seq_id_) > kZeroBufferIdleSeqs)) {
     zero_buffer_ = nullptr;
     zero_buffer_size_ = 0;
   }
-  gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+  gpu_command_heap_allocator.free_blocks(coherent);
   return seq_id;
 }
 
 uint64_t
 ResourceInitializer::flushToWait() {
-  std::lock_guard<dxmt::mutex> lock(mutex_);
+  std::unique_lock<dxmt::mutex> lock(mutex_);
+  if (!inflight_encode_seqs_.empty()) {
+    batch_cv_.wait(lock, [&]() { return inflight_encode_seqs_.empty(); });
+  }
 
   if (idle()) {
     constexpr uint64_t kIdleTrimTicks = 60;
-    gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
-    if (cached_coherent_seq_id != current_seq_id_ - 1) {
-      cached_coherent_seq_id = upload_queue_event_.signaledValue();
-      gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
-    }
-    if (cached_coherent_seq_id == current_seq_id_ - 1) {
+    uint64_t coherent = effectiveCoherentSeqLocked();
+    cached_coherent_seq_id.store(coherent, std::memory_order_release);
+    gpu_command_heap_allocator.free_blocks(coherent);
+    if (last_upload_seq_id_ <= cached_upload_coherent_seq_id_) {
       if (++idle_flush_ticks_ > kIdleTrimTicks) {
         if (zero_buffer_) {
           zero_buffer_ = nullptr;
@@ -497,10 +593,118 @@ ResourceInitializer::flushToWait() {
       return 0;
     }
     idle_flush_ticks_ = 0;
-    return current_seq_id_ - 1;
+    return last_upload_seq_id_;
   }
 
   return flushInternal();
+}
+
+ResourceInitializer::PendingBatch
+ResourceInitializer::takePendingBatch() {
+  std::lock_guard<dxmt::mutex> lock(mutex_);
+  PendingBatch batch;
+  if (idle()) {
+    constexpr uint64_t kIdleTrimTicks = 60;
+    uint64_t coherent = effectiveCoherentSeqLocked();
+    cached_coherent_seq_id.store(coherent, std::memory_order_release);
+    gpu_command_heap_allocator.free_blocks(coherent);
+    if (coherent == current_seq_id_ - 1) {
+      if (++idle_flush_ticks_ > kIdleTrimTicks) {
+        if (zero_buffer_) {
+          zero_buffer_ = nullptr;
+          zero_buffer_size_ = 0;
+        }
+        gpu_command_heap_allocator.free_blocks(coherent);
+        idle_flush_ticks_ = 0;
+      }
+    } else {
+      idle_flush_ticks_ = 0;
+    }
+    if (last_pending_upload_seq_id_ > cached_upload_coherent_seq_id_) {
+      batch.wait_upload_seq_id = last_pending_upload_seq_id_;
+    }
+    last_pending_upload_seq_id_ = 0;
+    return batch;
+  }
+
+  idle_flush_ticks_ = 0;
+  uint64_t seq_id = current_seq_id_++;
+  inflight_encode_seqs_.push_back(seq_id);
+
+  batch.seq_id = seq_id;
+  if (last_pending_upload_seq_id_ > cached_upload_coherent_seq_id_) {
+    batch.wait_upload_seq_id = last_pending_upload_seq_id_;
+  }
+  last_pending_upload_seq_id_ = 0;
+
+  batch.cpu_command_heap = cpu_command_heap;
+  batch.blit_cmd_head = blit_cmd_head;
+  batch.blit_cmd_tail = (blit_cmd_head.next.ptr != nullptr)
+                            ? blit_cmd_tail
+                            : reinterpret_cast<wmtcmd_base *>(&batch.blit_cmd_head);
+  batch.clear_render_pass_head = clear_render_pass_head;
+  batch.clear_render_pass_tail = (clear_render_pass_head.next != nullptr)
+                                     ? clear_render_pass_tail
+                                     : &batch.clear_render_pass_head;
+  batch.ref_tracker = std::move(ref_tracker);
+  batch.zero_buffer_ref = zero_buffer_;
+
+  if (!free_cpu_heaps_.empty()) {
+    cpu_command_heap = free_cpu_heaps_.back();
+    free_cpu_heaps_.pop_back();
+  } else {
+    cpu_command_heap = malloc(cpu_command_heap_size);
+  }
+  reset();
+
+  uint64_t coherent = effectiveCoherentSeqLocked();
+  cached_coherent_seq_id.store(coherent, std::memory_order_release);
+  constexpr uint64_t kZeroBufferIdleSeqs = 60;
+  if (zero_buffer_size_ == 0 ||
+      (zero_buffer_ && coherent >= zero_buffer_last_used_seq_id_ &&
+       (coherent - zero_buffer_last_used_seq_id_) > kZeroBufferIdleSeqs)) {
+    zero_buffer_ = nullptr;
+    zero_buffer_size_ = 0;
+  }
+  gpu_command_heap_allocator.free_blocks(coherent);
+  return batch;
+}
+
+void
+ResourceInitializer::recycleBatch(PendingBatch &&batch) {
+  void *heap_to_recycle = batch.cpu_command_heap;
+  uint64_t finished_seq = batch.seq_id;
+  batch.ref_tracker.clear();
+  batch.zero_buffer_ref = nullptr;
+  batch.blit_cmd_head.type = WMTBlitCommandNop;
+  batch.blit_cmd_head.next.set(nullptr);
+  batch.blit_cmd_tail = reinterpret_cast<wmtcmd_base *>(&batch.blit_cmd_head);
+  batch.clear_render_pass_head.next = nullptr;
+  batch.clear_render_pass_tail = &batch.clear_render_pass_head;
+  batch.cpu_command_heap = nullptr;
+  batch.seq_id = 0;
+  batch.wait_upload_seq_id = 0;
+
+  if (!heap_to_recycle && finished_seq == 0)
+    return;
+
+  std::lock_guard<dxmt::mutex> lock(mutex_);
+  if (heap_to_recycle) {
+    if (free_cpu_heaps_.size() < kResourceInitializerChunks + 4) {
+      free_cpu_heaps_.push_back(heap_to_recycle);
+    } else {
+      free(heap_to_recycle);
+    }
+  }
+  if (finished_seq != 0) {
+    auto it = std::find(inflight_encode_seqs_.begin(), inflight_encode_seqs_.end(), finished_seq);
+    if (it != inflight_encode_seqs_.end())
+      inflight_encode_seqs_.erase(it);
+    uint64_t coherent = effectiveCoherentSeqLocked();
+    cached_coherent_seq_id.store(coherent, std::memory_order_release);
+    gpu_command_heap_allocator.free_blocks(coherent);
+    batch_cv_.notify_all();
+  }
 }
 
 void
@@ -544,7 +748,8 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
 WMT::Buffer
 ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset, void *&mapped) {
   auto [block, offset_] = gpu_command_heap_allocator.allocate(
-      current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment
+      current_seq_id_, cached_coherent_seq_id.load(std::memory_order_relaxed), size,
+      kResourceInitializerGpuUploadHeapAlignment
   );
   offset = offset_;
   mapped = block.mapped_address ? ptr_add(block.mapped_address, offset_) : nullptr;
@@ -566,22 +771,16 @@ ResourceInitializer::retainAllocation(Allocation *allocation) {
 WMT::Buffer
 ResourceInitializer::allocateZeroBuffer(size_t size) {
   if (zero_buffer_size_ < size) {
+    if (!idle()) {
+      // Flush pending blits (including any referencing an old zero_buffer_ or
+      // staging allocations tagged with current_seq_id_) before advancing
+      // current_seq_id_++ for the zero_buffer_ FillBuffer commit.
+      zero_buffer_size_ = 0;
+      return {};
+    }
     if (zero_buffer_size_) {
-      if (!idle()) {
-        // Defer releasing old zero_buffer_ until ALLOC_ZERO's single flushInternal()
-        // commits pending blits referencing it.
-        zero_buffer_size_ = 0;
-        return {};
-      }
       zero_buffer_ = nullptr;
       zero_buffer_size_ = 0;
-    }
-
-    size_t saved_cpu_offset = cpu_command_heap_offset;
-    wmtcmd_base *saved_blit_tail = blit_cmd_tail;
-    wmtcmd_blit_fillbuffer *fill = nullptr;
-    if (!allocateBlit(&fill)) {
-      return {};
     }
 
     WMTBufferInfo buffer_info{};
@@ -591,17 +790,36 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     buffer_info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
     auto new_buf = device_.newBuffer(buffer_info);
     if (!new_buf) {
-      rollbackBlit(saved_blit_tail, saved_cpu_offset);
       return {};
     }
     zero_buffer_ = std::move(new_buf);
     zero_buffer_size_ = size;
 
-    fill->type = WMTBlitCommandFillBuffer;
-    fill->buffer = zero_buffer_;
-    fill->length = size;
-    fill->offset = 0;
-    fill->value = 0;
+    auto pool = WMT::MakeAutoreleasePool();
+    uint64_t prev_upload_seq_id = last_upload_seq_id_;
+    uint64_t fill_seq = current_seq_id_++;
+    auto cmdbuf = upload_queue_.commandBuffer();
+    if (prev_upload_seq_id > cached_upload_coherent_seq_id_)
+      cmdbuf.encodeWaitForEvent(upload_queue_event_, prev_upload_seq_id);
+    auto b = cmdbuf.blitCommandEncoder();
+    wmtcmd_blit_nop head{};
+    head.type = WMTBlitCommandNop;
+    wmtcmd_blit_fillbuffer fill{};
+    fill.type = WMTBlitCommandFillBuffer;
+    fill.buffer = zero_buffer_;
+    fill.length = size;
+    fill.offset = 0;
+    fill.value = 0;
+    wmtcmd_blit_nop end{};
+    end.type = WMTBlitCommandEndEncoding;
+    end.next.set(nullptr);
+    fill.next.set(&end);
+    head.next.set(&fill);
+    b.encodeCommands(&head);
+    cmdbuf.encodeSignalEvent(upload_queue_event_, fill_seq);
+    cmdbuf.commit();
+    last_upload_seq_id_ = fill_seq;
+    last_pending_upload_seq_id_ = fill_seq;
   }
   zero_buffer_last_used_seq_id_ = current_seq_id_;
   idle_flush_ticks_ = 0;

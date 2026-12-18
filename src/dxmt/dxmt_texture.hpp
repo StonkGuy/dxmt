@@ -356,8 +356,22 @@ public:
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset = 0);
   Rc<TextureAllocation> import(mach_port_t mach_port);
 
-  TextureView &view(TextureViewKey key);
-  TextureView &view(TextureViewKey key, TextureAllocation *allocation);
+  inline TextureView &
+  view(TextureViewKey key) {
+    return view(key, current_.ptr());
+  }
+
+  inline TextureView &
+  view(TextureViewKey key, TextureAllocation *allocation) {
+    if (unlikely(allocation->version_ != version_.load(std::memory_order_acquire))) {
+      prepareAllocationViews(allocation);
+    }
+    auto &v = *allocation->cached_view_[key.index];
+    if (unlikely(!v.texture)) {
+      reportNullViewSlow(allocation);
+    }
+    return v;
+  }
 
   inline TextureViewKey
   checkViewUseArray(TextureViewKey key, bool isArray) {
@@ -411,13 +425,14 @@ public:
 
 private:
   void prepareAllocationViews(TextureAllocation* allocation);
+  void reportNullViewSlow(TextureAllocation *allocation);
 
   WMTTextureInfo info_;
   unsigned bytes_per_image_ = 0;
   unsigned bytes_per_row_ = 0;
 
   Rc<TextureAllocation> current_;
-  uint32_t version_ = 0;
+  std::atomic<uint32_t> version_{0};
   std::atomic<uint32_t> refcount_ = {0u};
 
   static constexpr uint8_t kPixelFormatViewNone = 0;
@@ -426,6 +441,7 @@ private:
   bool defer_pixel_format_view_ = false;
   std::atomic<uint8_t> pixel_format_view_state_ = {kPixelFormatViewNone};
 
+  TextureViewDescriptor fullViewDescriptor_{};
   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
   dxmt::shared_mutex mutex_;
   WMT::Device device_;

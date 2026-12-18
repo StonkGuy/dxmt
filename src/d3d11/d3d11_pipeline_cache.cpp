@@ -259,7 +259,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   class BinaryArchiveManager final : public PipelineBinaryArchiveSink {
   public:
-    BinaryArchiveManager(WMT::Device mtl_device, WMTMetalVersion metal_version) {
+    BinaryArchiveManager(WMT::Device mtl_device, WMTMetalVersion metal_version) :
+        idle_flush_seconds_(
+            std::max(0, Config::getInstance().getOption<int>("d3d11.binaryArchiveFlushIdleSeconds", 60))
+        ) {
       if (env::getEnvVar("DXMT_SHADER_CACHE") == "0" ||
           env::getEnvVar("DXMT_BINARY_ARCHIVE") == "0" ||
           !Config::getInstance().getOption<bool>("d3d11.binaryArchive", true))
@@ -297,18 +300,27 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     }
 
     void notifyCompiled() noexcept override {
-      uint32_t pending = pending_count_.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (!serialize_archive)
+      pending_count_.fetch_add(1, std::memory_order_relaxed);
+      if (!serialize_archive || idle_flush_seconds_ <= 0)
         return;
       std::lock_guard<dxmt::mutex> lock(mutex_);
       last_notify_time_ = std::chrono::steady_clock::now();
-      bool urgent = pending >= kFlushBatch;
-      if (urgent)
-        flush_immediate_ = true;
-      if (!armed_ || urgent) {
+      if (!armed_) {
         armed_ = true;
         flush_requested_ = true;
         cv_.notify_one();
+      }
+    }
+
+    void notifyCompileBegin() noexcept override {
+      active_compiles_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void notifyCompileEnd() noexcept override {
+      if (active_compiles_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        std::lock_guard<dxmt::mutex> lock(mutex_);
+        if (armed_)
+          cv_.notify_one();
       }
     }
 
@@ -319,7 +331,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       {
         std::lock_guard<dxmt::mutex> lock(mutex_);
         stop_ = true;
-        flush_immediate_ = true;
         flush_requested_ = true;
       }
       cv_.notify_one();
@@ -329,9 +340,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     }
 
   private:
-    static constexpr uint32_t kFlushBatch = 128;
-    static constexpr auto kFlushIdleDelay = std::chrono::seconds(5);
-
     void flushNow() {
       if (!serialize_archive || path_.empty())
         return;
@@ -350,14 +358,19 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
           cv_.wait(lock, [this]() { return stop_ || flush_requested_; });
           if (stop_)
             break;
-          while (!stop_ && !flush_immediate_) {
-            auto deadline = last_notify_time_ + kFlushIdleDelay;
-            if (std::chrono::steady_clock::now() >= deadline)
-              break;
-            cv_.wait_until(lock, deadline);
+          const auto idle_delay = std::chrono::seconds(idle_flush_seconds_);
+          while (!stop_) {
+            auto now = std::chrono::steady_clock::now();
+            auto deadline = last_notify_time_ + idle_delay;
+            if (now >= deadline) {
+              if (active_compiles_.load(std::memory_order_acquire) == 0)
+                break;
+              cv_.wait_for(lock, std::chrono::seconds(1));
+              continue;
+            }
+            cv_.wait_for(lock, deadline - now);
           }
           flush_requested_ = false;
-          flush_immediate_ = false;
           armed_ = false;
           if (stop_)
             break;
@@ -366,15 +379,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       }
     }
 
+    int idle_flush_seconds_;
     std::string path_;
     std::atomic<uint32_t> pending_count_{0};
+    std::atomic<uint32_t> active_compiles_{0};
     std::atomic<bool> writer_started_{false};
     dxmt::mutex mutex_;
     dxmt::condition_variable cv_;
     dxmt::thread writer_thread_;
     std::chrono::steady_clock::time_point last_notify_time_{};
     bool flush_requested_ = false;
-    bool flush_immediate_ = false;
     bool armed_ = false;
     bool stop_ = false;
   };
@@ -1054,8 +1068,8 @@ public:
           env::getEnvVar("DXMT_SHADER_CACHE") != "0"
       ),
       archive_manager_(pDevice->GetMTLDevice(), pDevice->GetDXMTDevice().metalVersion()),
-      // A title that reports more CPUs than the machine has (Wine's WINE_CPU_TOPOLOGY) would otherwise get twice that
-      // many time-critical compile workers; d3d11.compilerThreads bounds them (0: upstream's twice the CPU count).
+      // A title that reports more CPUs than the machine has (Wine's WINE_CPU_TOPOLOGY) would otherwise get too
+      // many compile workers; d3d11.compilerThreads bounds them (0: half the CPUs clamped to [2, 6] when <= 12).
       scheduler_(std::max(0, Config::getInstance().getOption<int>("d3d11.compilerThreads", 0))),
       device(pDevice),
       blend_states(pDevice),

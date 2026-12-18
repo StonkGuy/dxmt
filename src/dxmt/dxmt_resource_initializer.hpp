@@ -22,6 +22,8 @@
 #include "dxmt_context.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
 #include "dxmt_texture.hpp"
+#include <deque>
+#include <vector>
 
 namespace dxmt {
 
@@ -50,15 +52,72 @@ public:
       size_t row_pitch, size_t depth_pitch, uint32_t format_flags
   );
 
+  struct ClearRenderPassInfo {
+    WMTRenderPassInfo info;
+    ClearRenderPassInfo *next;
+  };
+
+  struct PendingBatch {
+    PendingBatch() noexcept {
+      blit_cmd_head.type = WMTBlitCommandNop;
+      blit_cmd_head.next.set(nullptr);
+      blit_cmd_tail = reinterpret_cast<wmtcmd_base *>(&blit_cmd_head);
+      clear_render_pass_head.next = nullptr;
+      clear_render_pass_tail = &clear_render_pass_head;
+    }
+    PendingBatch(PendingBatch &&other) noexcept {
+      moveFrom(std::move(other));
+    }
+    PendingBatch &operator=(PendingBatch &&other) noexcept {
+      if (this != &other) {
+        reset();
+        moveFrom(std::move(other));
+      }
+      return *this;
+    }
+    PendingBatch(const PendingBatch &) = delete;
+    PendingBatch &operator=(const PendingBatch &) = delete;
+    ~PendingBatch() {
+      reset();
+    }
+
+    bool hasCommands() const noexcept {
+      return cpu_command_heap != nullptr &&
+             (blit_cmd_head.next.ptr != nullptr || clear_render_pass_head.next != nullptr);
+    }
+    bool empty() const noexcept {
+      return !hasCommands() && wait_upload_seq_id == 0;
+    }
+
+    void encode(WMT::CommandBuffer cmdbuf);
+    void reset() noexcept;
+
+    void *cpu_command_heap = nullptr;
+    wmtcmd_blit_nop blit_cmd_head{};
+    wmtcmd_base *blit_cmd_tail = nullptr;
+    ClearRenderPassInfo clear_render_pass_head{};
+    ClearRenderPassInfo *clear_render_pass_tail = nullptr;
+    AllocationRefTracking ref_tracker;
+    WMT::Reference<WMT::Buffer> zero_buffer_ref;
+    uint64_t seq_id = 0;
+    uint64_t wait_upload_seq_id = 0;
+
+  private:
+    void moveFrom(PendingBatch &&other) noexcept;
+  };
+
   /*
    * Flush pending works and return the event id to wait
    * 0 may be returned, meaning no work to wait
    */
   uint64_t flushToWait();
 
+  PendingBatch takePendingBatch();
+  void recycleBatch(PendingBatch &&batch);
+
   void
   wait(uint64_t seq_id, uint64_t timeout = -1) {
-    if (cached_coherent_seq_id >= seq_id)
+    if (cached_coherent_seq_id.load(std::memory_order_acquire) >= seq_id)
       return;
     upload_queue_event_.waitUntilSignaledValue(seq_id, timeout);
   }
@@ -70,16 +129,12 @@ public:
 
 private:
   uint64_t flushInternal();
+  uint64_t effectiveCoherentSeqLocked();
 
   uint64_t initDepthStencilWithData(
       const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
       size_t row_pitch, bool is_d24s8
   );
-
-  struct ClearRenderPassInfo {
-    WMTRenderPassInfo info;
-    ClearRenderPassInfo *next;
-  };
 
   bool
   idle() {
@@ -149,7 +204,12 @@ private:
   bool retainAllocation(Allocation *allocation);
 
   uint64_t current_seq_id_ = 1;
-  uint64_t cached_coherent_seq_id = 0;
+  std::atomic<uint64_t> cached_coherent_seq_id{0};
+  uint64_t cached_upload_coherent_seq_id_ = 0;
+  uint64_t last_upload_seq_id_ = 0;
+  uint64_t last_pending_upload_seq_id_ = 0;
+  std::deque<uint64_t> inflight_encode_seqs_;
+  std::vector<void *> free_cpu_heaps_;
   WMT::Device device_;
   WMT::Reference<WMT::CommandQueue> upload_queue_;
   WMT::Reference<WMT::SharedEvent> upload_queue_event_;
@@ -158,6 +218,7 @@ private:
   uint64_t zero_buffer_last_used_seq_id_ = 0;
   uint64_t idle_flush_ticks_ = 0;
   dxmt::mutex mutex_;
+  dxmt::condition_variable batch_cv_;
 
   void *cpu_command_heap;
   size_t cpu_command_heap_size;

@@ -320,6 +320,9 @@ MTLCommandBuffer_encodeSignalEvent(obj_handle_t, obj_handle_t event, uint64_t va
 }
 
 extern "C" void
+MTLCommandBuffer_encodeWaitForEvent(obj_handle_t, obj_handle_t, uint64_t) {}
+
+extern "C" void
 MTLCommandBuffer_commit(obj_handle_t) {}
 
 extern "C" void

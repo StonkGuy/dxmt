@@ -408,8 +408,6 @@ public:
       if (ctx_state.has_dirty_op_since_last_event) {
         auto event_id = cmd_queue.GetCurrentChunkEventId();
         static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
-        promote_flush = true;
-        ctx_state.has_dirty_op_since_last_event = false;
       } else {
         static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
       }
@@ -708,7 +706,7 @@ public:
     std::lock_guard<d3d11_device_mutex> lock(mutex);
     auto fence = static_cast<MTLD3D11Fence *>(pFence);
 
-    InvalidateCurrentPass();
+    InvalidateCurrentPass(true);
     EmitOP([event = fence->event, Value](ArgumentEncodingContext &enc) mutable {
       enc.signalEvent(std::move(event), Value);
     });

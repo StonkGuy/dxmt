@@ -112,7 +112,6 @@ public:
       }
     } else {
       flags.set(BufferAllocationFlag::SuballocateFromOnePage);
-      flags.set(BufferAllocationFlag::TransientUpload);
 #ifdef __i386__
       flags.set(BufferAllocationFlag::CpuPlaced);
 #endif

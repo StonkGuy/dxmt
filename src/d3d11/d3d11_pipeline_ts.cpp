@@ -113,6 +113,14 @@ public:
                   hull_reflection.ThreadsPerPatch};
   }
 
+  bool TryGetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
+    if (!ready_.load(std::memory_order_acquire))
+      return false;
+    *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
+                  hull_reflection.ThreadsPerPatch};
+    return true;
+  }
+
   ThreadpoolWork *RunThreadpoolWork() {
 
     WMT::Reference<WMT::Error> err;
@@ -194,6 +202,7 @@ public:
     AttachBinaryArchives(info, archive_sink_, lookup_archive);
 
     {
+      ScopedArchiveCompileActivity compile_activity(archive_sink_);
       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
       state_rasterization_ =
           device_->GetMTLDevice().newRenderPipelineState(info, err);

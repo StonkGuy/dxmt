@@ -186,7 +186,9 @@ struct RenderEncoderStencilAttachmentData {
 };
 
 struct RenderEncoderData : EncoderData {
-  std::array<RenderEncoderColorAttachmentData, 8> colors;
+  union {
+    RenderEncoderColorAttachmentData colors[8];
+  };
   RenderEncoderDepthAttachmentData depth;
   RenderEncoderStencilAttachmentData stencil;
   uint8_t default_raster_sample_count;
@@ -212,6 +214,7 @@ struct RenderEncoderData : EncoderData {
   bool use_geometry = 0;
   bool use_emulated_so = 0;
   bool clobbers_argbuf_bindings = false;
+  bool samples_dsv_as_srv = false;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   /* Set when a pipeline finalize yielded no PipelineState (Metal
@@ -229,8 +232,36 @@ struct RenderEncoderData : EncoderData {
   bool stencil_store_read = false;
   bool dead_depth_store = false;
   bool dead_stencil_store = false;
-  uint64_t dead_color_requires_resolve_id[8] = {};
-  uint64_t folded_resolve_id[8] = {};
+  uint8_t valid_cb_cache_mask = 0;
+  uint8_t valid_res_cache_mask = 0;
+  uint16_t valid_bound_offset_mask = 0;
+  uint64_t dead_color_requires_resolve_id[8];
+  uint64_t folded_resolve_id[8];
+
+  struct StageArgbufCache {
+    const void *reflection;
+    uint64_t epoch;
+    uint64_t final_offset;
+    uint8_t kind;
+  };
+  StageArgbufCache cb_cache[5];
+  StageArgbufCache res_cache[5];
+  uint64_t bound_argbuf_offset[10];
+
+  explicit RenderEncoderData(uint8_t rt_count) noexcept : render_target_count(rt_count) {
+    assert(rt_count <= 8);
+    for (uint8_t i = 0; i < rt_count; ++i) {
+      new (&colors[i]) RenderEncoderColorAttachmentData{};
+      dead_color_requires_resolve_id[i] = 0;
+      folded_resolve_id[i] = 0;
+    }
+  }
+
+  ~RenderEncoderData() noexcept {
+    for (uint8_t i = 0; i < render_target_count; ++i) {
+      colors[i].~RenderEncoderColorAttachmentData();
+    }
+  }
 };
 
 struct ComputeEncoderData : EncoderData {
@@ -490,54 +521,61 @@ public:
 
   template <PipelineStage stage>
   void
-  bindConstantBuffer(unsigned slot, unsigned offset, Rc<Buffer> &&buffer) {
+  bindConstantBuffer(unsigned slot, unsigned offset, Rc<Buffer> &&buffer) noexcept {
     unsigned idx = slot + 14 * unsigned(stage);
     auto &entry = cbuf_[idx];
     entry.offset = offset;
     entry.buffer = std::move(buffer);
+    cbuf_epoch_[unsigned(stage)]++;
   }
 
   template <PipelineStage stage>
   void
-  bindConstantBufferOffset(unsigned slot, unsigned offset) {
+  bindConstantBufferOffset(unsigned slot, unsigned offset) noexcept {
     unsigned idx = slot + 14 * unsigned(stage);
     auto &entry = cbuf_[idx];
     entry.offset = offset;
+    cbuf_epoch_[unsigned(stage)]++;
   }
 
   template <PipelineStage stage>
   void
-  bindSampler(unsigned slot, Rc<Sampler> sampler) {
+  bindSampler(unsigned slot, Rc<Sampler> sampler) noexcept {
     unsigned idx = slot + 16 * unsigned(stage);
     auto &entry = sampler_[idx];
-    entry.sampler = sampler;
+    entry.sampler = std::move(sampler);
+    res_epoch_[unsigned(stage)]++;
   }
 
   template <PipelineStage stage>
   void
-  bindBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, BufferSlice slice) {
+  bindBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, BufferSlice slice) noexcept {
     unsigned idx = slot + kSRVBindings * unsigned(stage);
     auto &entry = resview_[idx];
-    entry.texture = {};
+    if (unlikely(entry.texture.ptr() != nullptr))
+      entry.texture = nullptr;
     entry.buffer = std::move(buffer);
     entry.viewId = viewId;
     entry.slice = slice;
+    res_epoch_[unsigned(stage)]++;
   }
 
   template <PipelineStage stage>
   void
-  bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) {
+  bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) noexcept {
     unsigned idx = slot + kSRVBindings * unsigned(stage);
     auto &entry = resview_[idx];
-    entry.buffer = {};
+    if (unlikely(entry.buffer.ptr() != nullptr))
+      entry.buffer = nullptr;
     entry.texture = std::move(texture);
     entry.viewId = viewId;
+    res_epoch_[unsigned(stage)]++;
   }
 
   template <PipelineStage stage>
-  void bindOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice);
+  void bindOutputBuffer(unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice) noexcept;
 
-  template <PipelineStage stage> void bindOutputTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId);
+  template <PipelineStage stage> void bindOutputTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) noexcept;
 
   void bindStreamOutputBuffer(unsigned slot, unsigned offset, Rc<Buffer> &&buffer, Rc<Buffer> &&counter) {
     auto &entry = so_[slot];
@@ -592,11 +630,20 @@ public:
     cs_uav_ = {{}};
     so_ = {{}};
     so_vertices_per_instance_ = 0;
+    invalidateRenderArgbufBindings();
     if (release_queries) {
       pending_queries_.clear();
       active_visibility_query_count_ = 0;
       deferred_visibility_query_stack_.clear();
       pending_discards_.clear();
+    }
+  }
+
+  void
+  invalidateRenderArgbufBindings() noexcept {
+    for (unsigned s = 0; s < kStages; ++s) {
+      cbuf_epoch_[s]++;
+      res_epoch_[s]++;
     }
   }
 
@@ -620,7 +667,14 @@ public:
   );
   template <PipelineKind kind> void encodeStreamOutputBuffers(uint64_t offset);
 
-  void retainAllocation(Allocation* allocation);
+  void retainAllocationSlow(Allocation *allocation);
+
+  inline void
+  retainAllocation(Allocation *allocation) {
+    if (likely(allocation->checkRetained(seq_id_)))
+      return;
+    retainAllocationSlow(allocation);
+  }
 
   void setResidencySet(ResidencySetTracker *residency_set);
 
@@ -821,10 +875,10 @@ public:
     return *storage;
   }
 
-  template <typename T>
+  template <typename T, typename... Args>
   T *
-  allocate() {
-    return (new (allocate_cpu_heap(sizeof(T), alignof(T))) T());
+  allocate(Args &&...args) {
+    return (new (allocate_cpu_heap(sizeof(T), alignof(T))) T(std::forward<Args>(args)...));
   };
 
   void present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata);
@@ -1061,6 +1115,8 @@ private:
 
   std::array<StreamOutputBinding, kStreamOutputSlots> so_;
   uint32_t so_vertices_per_instance_ = 0;
+  std::array<uint64_t, kStages> cbuf_epoch_{};
+  std::array<uint64_t, kStages> res_epoch_{};
 
   struct DummySRVTexture {
     WMT::Reference<WMT::Texture> texture;
@@ -1163,46 +1219,60 @@ template <>
 inline void
 ArgumentEncodingContext::bindOutputBuffer<PipelineStage::Compute>(
     unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice
-) {
+) noexcept {
   auto &entry = cs_uav_[slot];
-  entry.texture = {};
+  if (unlikely(entry.texture.ptr() != nullptr))
+    entry.texture = nullptr;
   entry.buffer = std::move(buffer);
   entry.viewId = viewId;
   entry.counter = std::move(counter);
   entry.slice = slice;
+  res_epoch_[unsigned(PipelineStage::Compute)]++;
 }
 template <>
 inline void
 ArgumentEncodingContext::bindOutputBuffer<PipelineStage::Pixel>(
     unsigned slot, Rc<Buffer> &&buffer, uint64_t viewId, Rc<Counter> &&counter, BufferSlice slice
-) {
+) noexcept {
   auto &entry = om_uav_[slot];
-  entry.texture = {};
+  if (unlikely(entry.texture.ptr() != nullptr))
+    entry.texture = nullptr;
   entry.buffer = std::move(buffer);
   entry.viewId = viewId;
   entry.counter = std::move(counter);
   entry.slice = slice;
+  for (unsigned s = 0; s < unsigned(PipelineStage::Compute); ++s)
+    res_epoch_[s]++;
 }
 
 template <>
 inline void
 ArgumentEncodingContext::bindOutputTexture<PipelineStage::Compute>(
     unsigned slot, Rc<Texture> &&texture, uint64_t viewId
-) {
+) noexcept {
   auto &entry = cs_uav_[slot];
-  entry.buffer = {};
+  if (unlikely(entry.buffer.ptr() != nullptr))
+    entry.buffer = nullptr;
+  if (unlikely(entry.counter.ptr() != nullptr))
+    entry.counter = nullptr;
   entry.texture = std::move(texture);
   entry.viewId = viewId;
+  res_epoch_[unsigned(PipelineStage::Compute)]++;
 }
 template <>
 inline void
 ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
     unsigned slot, Rc<Texture> &&texture, uint64_t viewId
-) {
+) noexcept {
   auto &entry = om_uav_[slot];
-  entry.buffer = {};
+  if (unlikely(entry.buffer.ptr() != nullptr))
+    entry.buffer = nullptr;
+  if (unlikely(entry.counter.ptr() != nullptr))
+    entry.counter = nullptr;
   entry.texture = std::move(texture);
   entry.viewId = viewId;
+  for (unsigned s = 0; s < unsigned(PipelineStage::Compute); ++s)
+    res_epoch_[s]++;
 }
 
 template <PipelineStage stage>

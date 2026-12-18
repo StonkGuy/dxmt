@@ -287,6 +287,12 @@ TextureAllocation::free(){
   delete this;
 };
 
+static bool
+matchesViewDescriptor(const TextureViewDescriptor &a, const TextureViewDescriptor &b) {
+  return a.format == b.format && a.type == b.type && a.firstMiplevel == b.firstMiplevel &&
+         a.miplevelCount == b.miplevelCount && a.firstArraySlice == b.firstArraySlice && a.arraySize == b.arraySize;
+}
+
 void
 Texture::prepareAllocationViews(TextureAllocation *allocation) {
   if (allocation->version_ < 1) {
@@ -294,33 +300,34 @@ Texture::prepareAllocationViews(TextureAllocation *allocation) {
     allocation->version_ = 1;
   }
   std::shared_lock<dxmt::shared_mutex> lock(mutex_);
-  for (unsigned version = allocation->version_; version < version_; version++) {
+  const uint32_t target_version = version_.load(std::memory_order_acquire);
+  for (unsigned version = allocation->version_; version < target_version; version++) {
     allocation->cached_view_.push_back(new TextureView(allocation, version, viewDescriptors_[version]));
   }
-  allocation->version_ = version_;
+  allocation->version_ = target_version;
 }
 
 TextureViewKey
 Texture::createView(TextureViewDescriptor const &descriptor) {
+  if (likely(matchesViewDescriptor(full_view_desc_, descriptor)))
+    return fullView;
+  {
+    std::shared_lock<dxmt::shared_mutex> lock(mutex_);
+    const uint32_t count = version_.load(std::memory_order_acquire);
+    for (unsigned i = 1; i < count; i++) {
+      if (matchesViewDescriptor(viewDescriptors_[i], descriptor))
+        return TextureViewKey(descriptor, i, info_.mipmap_level_count);
+    }
+  }
   std::unique_lock<dxmt::shared_mutex> lock(mutex_);
-  unsigned i = 0;
-  for (; i < version_; i++) {
-    if (viewDescriptors_[i].format != descriptor.format)
-      continue;
-    if (viewDescriptors_[i].type != descriptor.type)
-      continue;
-    if (viewDescriptors_[i].firstMiplevel != descriptor.firstMiplevel)
-      continue;
-    if (viewDescriptors_[i].miplevelCount != descriptor.miplevelCount)
-      continue;
-    if (viewDescriptors_[i].firstArraySlice != descriptor.firstArraySlice)
-      continue;
-    if (viewDescriptors_[i].arraySize != descriptor.arraySize)
-      continue;
-    return TextureViewKey(descriptor, i, info_.mipmap_level_count);
+  const uint32_t count = version_.load(std::memory_order_relaxed);
+  unsigned i = 1;
+  for (; i < count; i++) {
+    if (matchesViewDescriptor(viewDescriptors_[i], descriptor))
+      return TextureViewKey(descriptor, i, info_.mipmap_level_count);
   }
   viewDescriptors_.push_back(descriptor);
-  version_ = version_ + 1;
+  version_.store(count + 1, std::memory_order_release);
   if (unlikely(defer_pixel_format_view_))
     requirePixelFormatView(descriptor.format);
   return TextureViewKey(descriptor, i, info_.mipmap_level_count);
@@ -340,16 +347,17 @@ Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device) :
     info_(descriptor),
     device_(device) {
 
-  viewDescriptors_.push_back({
+  full_view_desc_ = {
       .format = ORIGINAL_FORMAT(info_.pixel_format),
       .type = info_.type,
       .firstMiplevel = 0,
       .miplevelCount = info_.mipmap_level_count,
       .firstArraySlice = 0,
       .arraySize = arrayLength(),
-  });
-  version_ = 1;
-  fullView = TextureViewKey(viewDescriptors_[0], 0, info_.mipmap_level_count);
+  };
+  viewDescriptors_.push_back(full_view_desc_);
+  version_.store(1, std::memory_order_release);
+  fullView = TextureViewKey(full_view_desc_, 0, info_.mipmap_level_count);
 }
 
 Texture::Texture(
@@ -364,16 +372,17 @@ Texture::Texture(
   assert(info_.mipmap_level_count == 1);
   assert(info_.array_length == 1);
 
-  viewDescriptors_.push_back({
+  full_view_desc_ = {
       .format = ORIGINAL_FORMAT(info_.pixel_format),
       .type = info_.type,
       .firstMiplevel = 0,
       .miplevelCount = 1,
       .firstArraySlice = 0,
       .arraySize = 1,
-  });
-  version_ = 1;
-  fullView = TextureViewKey(viewDescriptors_[0], 0, info_.mipmap_level_count);
+  };
+  viewDescriptors_.push_back(full_view_desc_);
+  version_.store(1, std::memory_order_release);
+  fullView = TextureViewKey(full_view_desc_, 0, info_.mipmap_level_count);
 }
 
 Rc<TextureAllocation>
@@ -515,22 +524,20 @@ Texture::import(mach_port_t mach_port) {
 }
 
 TextureView &
-Texture::view(TextureViewKey key) {
-  return view(key, current_.ptr());
-}
-
-TextureView &
-Texture::view(TextureViewKey key, TextureAllocation* allocation) {
-  if (unlikely(allocation->version_ != version_)) {
-    prepareAllocationViews(allocation);
-  }
+Texture::viewSlow(TextureViewKey key, TextureAllocation *allocation) {
+  prepareAllocationViews(allocation);
   auto &v = *allocation->cached_view_[key.index];
   if (unlikely(!v.texture && defer_pixel_format_view_ && !(allocation->usage() & WMTTextureUsagePixelFormatView))) {
-    static std::atomic<bool> reported = false;
-    if (!reported.exchange(true))
-      ERR("Texture::view: format-reinterpreting view used before pixel-format-view promotion");
+    reportUnpromotedPixelFormatView();
   }
   return v;
+}
+
+void
+Texture::reportUnpromotedPixelFormatView() {
+  static std::atomic<bool> reported = false;
+  if (!reported.exchange(true))
+    ERR("Texture::view: format-reinterpreting view used before pixel-format-view promotion");
 }
 
 TextureViewKey Texture::checkViewUseArraySlow(TextureViewKey key, bool isArray) {

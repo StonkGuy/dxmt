@@ -25,34 +25,12 @@
 namespace dxmt {
 
 void
-Allocation::incRef() {
-  refcount_.fetch_add(1u, std::memory_order_relaxed);
-};
-
-void
-Allocation::decRef() {
+Allocation::decRef() noexcept {
   if (refcount_.fetch_sub(1u, std::memory_order_release) == 1u) {
     // residency is set up by the encoder thread
     std::atomic_thread_fence(std::memory_order_acquire);
     this->free();
   }
-};
-
-AllocationRefTracking::AllocationRefTracking() {
-  chunk_placed.next_chunk = nullptr;
-  chunk_placed.size = 0;
-  chunk_placed.capacity = std::size(chunk_placed.allocations);
-  chunk_last = reinterpret_cast<RefAddChunk<> *>(&chunk_placed);
-}
-
-bool
-AllocationRefTracking::track(Allocation *allocation) {
-  if (unlikely(chunk_last->capacity <= chunk_last->size))
-    return false;
-  dxmt::Allocation **list = std::launder(chunk_last->allocations);
-  allocation->incRef();
-  list[chunk_last->size++] = allocation;
-  return true;
 };
 
 void
@@ -67,7 +45,7 @@ AllocationRefTracking::addStorage(void *ptr, size_t length) {
 }
 
 void
-AllocationRefTracking::clear() {
+AllocationRefTracking::clear() noexcept {
   RefAddChunk<> *chunk = reinterpret_cast<RefAddChunk<> *>(&chunk_placed);
   while (chunk) {
     dxmt::Allocation **list = std::launder(chunk->allocations);

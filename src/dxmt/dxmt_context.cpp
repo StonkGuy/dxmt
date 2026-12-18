@@ -483,11 +483,71 @@ template void ArgumentEncodingContext::encodeConstantBuffers<PipelineStage::Pixe
     uint64_t argument_buffer_offset
 );
 
+struct RenderBufferBindingTarget {
+  WMTRenderCommandType cmd_type;
+  uint8_t index;
+  uint8_t slot_id;
+};
+
+template <PipelineStage stage, PipelineKind kind, bool is_arg_table>
+constexpr RenderBufferBindingTarget
+GetRenderBufferBindingTarget() noexcept {
+  constexpr uint8_t idx =
+      (stage == PipelineStage::Vertex && kind == PipelineKind::Tessellation)
+          ? (is_arg_table ? SM50_BINDING_INDEX_ARGUMENT_TABLE2 : SM50_BINDING_INDEX_CONSTANT_BUFFER2)
+          : (is_arg_table ? SM50_BINDING_INDEX_ARGUMENT_TABLE : SM50_BINDING_INDEX_CONSTANT_BUFFER);
+  if constexpr (stage == PipelineStage::Vertex) {
+    if constexpr (kind == PipelineKind::Geometry)
+      return {WMTRenderCommandSetObjectBufferOffset, idx, uint8_t(is_arg_table ? 5 : 4)};
+    else if constexpr (kind == PipelineKind::Tessellation)
+      return {WMTRenderCommandSetObjectBufferOffset, idx, uint8_t(is_arg_table ? 7 : 6)};
+    else
+      return {WMTRenderCommandSetVertexBufferOffset, idx, uint8_t(is_arg_table ? 1 : 0)};
+  } else if constexpr (stage == PipelineStage::Pixel) {
+    return {WMTRenderCommandSetFragmentBufferOffset, idx, uint8_t(is_arg_table ? 3 : 2)};
+  } else if constexpr (stage == PipelineStage::Hull) {
+    return {WMTRenderCommandSetObjectBufferOffset, idx, uint8_t(is_arg_table ? 5 : 4)};
+  } else if constexpr (stage == PipelineStage::Domain || stage == PipelineStage::Geometry) {
+    return {WMTRenderCommandSetMeshBufferOffset, idx, uint8_t(is_arg_table ? 9 : 8)};
+  }
+  DXMT_UNREACHABLE;
+}
+
+template <PipelineStage stage, PipelineKind kind, bool is_arg_table>
+static inline void
+emitRenderArgbufOffset(ArgumentEncodingContext &ctx, RenderEncoderData *encoder, uint64_t final_offset) {
+  constexpr auto target = GetRenderBufferBindingTarget<stage, kind, is_arg_table>();
+  const uint16_t bit = uint16_t(1u) << target.slot_id;
+  if ((encoder->valid_bound_offset_mask & bit) && encoder->bound_argbuf_offset[target.slot_id] == final_offset)
+    return;
+  encoder->valid_bound_offset_mask |= bit;
+  encoder->bound_argbuf_offset[target.slot_id] = final_offset;
+  auto &cmd = ctx.encodeRenderCommand<wmtcmd_render_setbufferoffset>();
+  cmd.type = target.cmd_type;
+  cmd.index = target.index;
+  cmd.offset = final_offset;
+}
+
 template <PipelineStage stage, PipelineKind kind>
 void
 ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT * constant_buffers, uint64_t offset) {
   if (!reflection)
     return;
+
+  if constexpr (stage != PipelineStage::Compute) {
+    auto *encoder = currentRenderEncoder();
+    const unsigned stage_idx = unsigned(stage);
+    const uint8_t stage_bit = uint8_t(1u) << stage_idx;
+    const uint64_t epoch = cbuf_epoch_[stage_idx];
+    if ((encoder->valid_cb_cache_mask & stage_bit) &&
+        encoder->cb_cache[stage_idx].reflection == reflection &&
+        encoder->cb_cache[stage_idx].epoch == epoch &&
+        encoder->cb_cache[stage_idx].kind == uint8_t(kind)) {
+      emitRenderArgbufOffset<stage, kind, false>(*this, encoder, encoder->cb_cache[stage_idx].final_offset);
+      return;
+    }
+  }
+
   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
   if (unlikely(!encoded_buffer))
     return;
@@ -519,28 +579,13 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
     cmd.offset = getFinalArgumentBufferOffset<true>(offset);
     cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
   } else {
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
-    cmd.offset = getFinalArgumentBufferOffset(offset);
-    cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
-    if constexpr (stage == PipelineStage::Vertex) {
-      if constexpr (kind == PipelineKind::Geometry)
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-      else if constexpr (kind == PipelineKind::Tessellation) {
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-        cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER2;
-      } else
-        cmd.type = WMTRenderCommandSetVertexBufferOffset;
-    } else if constexpr (stage == PipelineStage::Pixel) {
-      cmd.type = WMTRenderCommandSetFragmentBufferOffset;
-    } else if constexpr (stage == PipelineStage::Hull) {
-      cmd.type = WMTRenderCommandSetObjectBufferOffset;
-    } else if constexpr (stage == PipelineStage::Domain) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-    } else if constexpr (stage == PipelineStage::Geometry) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-    } else {
-      assert(0 && "Not implemented or unreachable");
-    }
+    auto *encoder = currentRenderEncoder();
+    const unsigned stage_idx = unsigned(stage);
+    const uint8_t stage_bit = uint8_t(1u) << stage_idx;
+    const uint64_t final_offset = getFinalArgumentBufferOffset(offset);
+    encoder->valid_cb_cache_mask |= stage_bit;
+    encoder->cb_cache[stage_idx] = {reflection, cbuf_epoch_[stage_idx], final_offset, uint8_t(kind)};
+    emitRenderArgbufOffset<stage, kind, false>(*this, encoder, final_offset);
   }
 };
 
@@ -622,6 +667,16 @@ processShaderUAVArgument(
       assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
       auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
       auto &view = ctx.access<stage>(uav.texture, viewIdChecked, access_flags);
+      if constexpr (stage != PipelineStage::Compute) {
+        auto *cur = ctx.currentEncoder();
+        if (cur && cur->type == EncoderType::Render) {
+          auto *re = static_cast<RenderEncoderData *>(cur);
+          if ((re->depth.attachment && re->depth.attachment->allocation == view.allocation) ||
+              (re->stencil.attachment && re->stencil.attachment->allocation == view.allocation)) {
+            re->samples_dsv_as_srv = true;
+          }
+        }
+      }
       if constexpr (encode) {
         bool read = (arg.Flags >> 10) & 1, write = (arg.Flags >> 10) & 2;
         encoded_buffer[arg.StructurePtrOffset] = view.gpuResourceID;
@@ -660,6 +715,22 @@ void
 ArgumentEncodingContext::encodeShaderResources(
     const MTL_SHADER_REFLECTION *reflection, const MTL_SM50_SHADER_ARGUMENT *arguments, uint64_t offset
 ) {
+  if constexpr (stage != PipelineStage::Compute) {
+    auto *encoder = currentRenderEncoder();
+    const unsigned stage_idx = unsigned(stage);
+    const uint8_t stage_bit = uint8_t(1u) << stage_idx;
+    const uint64_t epoch = res_epoch_[stage_idx];
+    if ((encoder->valid_res_cache_mask & stage_bit) &&
+        encoder->res_cache[stage_idx].reflection == reflection &&
+        encoder->res_cache[stage_idx].epoch == epoch &&
+        encoder->res_cache[stage_idx].kind == uint8_t(kind)) {
+      if (reflection->UAVSlotMask)
+        trackShaderUAVs<stage>(reflection, arguments);
+      emitRenderArgbufOffset<stage, kind, true>(*this, encoder, encoder->res_cache[stage_idx].final_offset);
+      return;
+    }
+  }
+
   auto BindingCount = reflection->NumArguments;
   uint64_t *encoded_buffer = getMappedArgumentBuffer<uint64_t, stage == PipelineStage::Compute>(offset);
   if (unlikely(!encoded_buffer))
@@ -712,8 +783,17 @@ ArgumentEncodingContext::encodeShaderResources(
         } else if (srv.texture.ptr()) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
           auto viewIdChecked = srv.texture->checkViewUseArray(srv.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
-          encoded_buffer[arg.StructurePtrOffset] =
-              access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read).gpuResourceID;
+          auto &view = access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read);
+          if constexpr (stage != PipelineStage::Compute) {
+            if (encoder_current && encoder_current->type == EncoderType::Render) {
+              auto *re = static_cast<RenderEncoderData *>(encoder_current);
+              if ((re->depth.attachment && re->depth.attachment->allocation == view.allocation) ||
+                  (re->stencil.attachment && re->stencil.attachment->allocation == view.allocation)) {
+                re->samples_dsv_as_srv = true;
+              }
+            }
+          }
+          encoded_buffer[arg.StructurePtrOffset] = view.gpuResourceID;
           encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(srv.texture->arrayLength(viewIdChecked), 0);
           makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
         } else {
@@ -743,28 +823,13 @@ ArgumentEncodingContext::encodeShaderResources(
     cmd.offset = getFinalArgumentBufferOffset<true>(offset);
     cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
   } else {
-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
-    cmd.offset = getFinalArgumentBufferOffset(offset);
-    cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
-    if constexpr (stage == PipelineStage::Vertex) {
-      if constexpr (kind == PipelineKind::Geometry)
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-      else if constexpr (kind == PipelineKind::Tessellation) {
-        cmd.type = WMTRenderCommandSetObjectBufferOffset;
-        cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE2;
-      } else
-        cmd.type = WMTRenderCommandSetVertexBufferOffset;
-    } else if constexpr (stage == PipelineStage::Pixel) {
-      cmd.type = WMTRenderCommandSetFragmentBufferOffset;
-    } else if constexpr (stage == PipelineStage::Hull) {
-      cmd.type = WMTRenderCommandSetObjectBufferOffset;
-    } else if constexpr (stage == PipelineStage::Domain) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-    } else if constexpr (stage == PipelineStage::Geometry) {
-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
-    } else {
-      assert(0 && "Not implemented or unreachable");
-    }
+    auto *encoder = currentRenderEncoder();
+    const unsigned stage_idx = unsigned(stage);
+    const uint8_t stage_bit = uint8_t(1u) << stage_idx;
+    const uint64_t final_offset = getFinalArgumentBufferOffset(offset);
+    encoder->valid_res_cache_mask |= stage_bit;
+    encoder->res_cache[stage_idx] = {reflection, res_epoch_[stage_idx], final_offset, uint8_t(kind)};
+    emitRenderArgbufOffset<stage, kind, true>(*this, encoder, final_offset);
   }
 }
 
@@ -811,9 +876,7 @@ ArgumentEncodingContext::getCounterAllocation(Rc<Counter> const &counter) {
 }
 
 void
-ArgumentEncodingContext::retainAllocation(Allocation* allocation) {
-  if (allocation->checkRetained(seq_id_))
-    return;
+ArgumentEncodingContext::retainAllocationSlow(Allocation* allocation) {
   queue_.Retain(seq_id_, allocation);
 }
 
@@ -915,6 +978,7 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip
         new_allocation->fenceTrackers[i].markDiscarded(planes);
     }
     texture->rename(std::move(new_allocation));
+    invalidateRenderArgbufBindings();
     texture->markPixelFormatViewPromoted();
     return;
   }
@@ -938,6 +1002,7 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip
   cmd.src = old_allocation->texture().handle;
   cmd.dst = new_allocation->texture().handle;
   texture->rename(std::move(new_allocation));
+  invalidateRenderArgbufBindings();
   auto allocation = texture->current();
   retainAllocation(allocation);
   for (auto &tracker : allocation->fenceTrackers)
@@ -1154,7 +1219,7 @@ ArgumentEncodingContext::startRenderPass(
     uint8_t dsv_planar_flags, uint8_t dsv_readonly_flags, uint8_t render_target_count, uint64_t encoder_argbuf_size
 ) {
   assert(!encoder_current);
-  auto encoder_info = allocate<RenderEncoderData>();
+  auto encoder_info = allocate<RenderEncoderData>(render_target_count);
   encoder_info->type = EncoderType::Render;
   encoder_info->encoder_id_vertex = nextEncoderId();
   encoder_info->fence_wait_vertex = {};
@@ -1883,7 +1948,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       WMTRenderPassInfo render_pass_info;
       WMT::InitializeRenderPassInfo(render_pass_info);
       {
-        for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
+        for (unsigned i = 0; i < data->render_target_count; i++) {
           auto &color_data = data->colors[i];
           if (!color_data.attachment)
             continue;
@@ -2405,7 +2470,7 @@ ArgumentEncodingContext::checkEncoderRelation(
       auto resolve = reinterpret_cast<ResolveEncoderData *>(latter);
       auto result = isResolveSignatureMatched(render, resolve);
       if (result.src) {
-        size_t att_idx = static_cast<size_t>(result.src - render->colors.data());
+        size_t att_idx = static_cast<size_t>(result.src - render->colors);
         result.src->store_action = WMTStoreActionStoreAndMultisampleResolve;
         result.src->resolve_attachment = result.dst;
         render->folded_resolve_id[att_idx] = resolve->id;
@@ -2439,16 +2504,24 @@ ArgumentEncodingContext::checkEncoderRelation(
 
       r1->depth.load_action = r0->depth.load_action;
       r1->depth.clear_depth = r0->depth.clear_depth;
-      if (r0->depth_written && !r1->depth_written && !(r1->dsv_readonly_flags & 1)) {
+      if (!(r0->dsv_readonly_flags & 1) &&
+          ((r1->dsv_readonly_flags & 1) || (r0->depth_written && !r1->depth_written))) {
         r1->depth.store_action = r0->depth.store_action;
-        r1->depth_written = true;
       }
+      r1->depth_written = r0->depth_written || r1->depth_written;
+      r1->dead_depth_store = r0->dead_depth_store || r1->dead_depth_store;
+      r1->depth_store_read = r0->depth_store_read || r1->depth_store_read;
       r1->stencil.load_action = r0->stencil.load_action;
       r1->stencil.clear_stencil = r0->stencil.clear_stencil;
-      if (r0->stencil_written && !r1->stencil_written && !(r1->dsv_readonly_flags & 2)) {
+      if (!(r0->dsv_readonly_flags & 2) &&
+          ((r1->dsv_readonly_flags & 2) || (r0->stencil_written && !r1->stencil_written))) {
         r1->stencil.store_action = r0->stencil.store_action;
-        r1->stencil_written = true;
       }
+      r1->stencil_written = r0->stencil_written || r1->stencil_written;
+      r1->dead_stencil_store = r0->dead_stencil_store || r1->dead_stencil_store;
+      r1->stencil_store_read = r0->stencil_store_read || r1->stencil_store_read;
+      r1->dsv_readonly_flags = r0->dsv_readonly_flags;
+      r1->samples_dsv_as_srv = r0->samples_dsv_as_srv || r1->samples_dsv_as_srv;
 
       bool r0_has_cmds = r0->cmd_head.next.get() != nullptr;
       bool r1_has_cmds = r1->cmd_head.next.get() != nullptr;
@@ -2565,7 +2638,9 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     return false;
   if (r0->dsv_planar_flags != r1->dsv_planar_flags)
     return false;
-  if (r0->dsv_readonly_flags != r1->dsv_readonly_flags)
+  if ((r0->dsv_readonly_flags & ~r1->dsv_readonly_flags) != 0)
+    return false;
+  if (r0->dsv_readonly_flags != r1->dsv_readonly_flags && r1->samples_dsv_as_srv)
     return false;
   if (r0->render_target_array_length != r1->render_target_array_length)
     return false;
@@ -2573,8 +2648,15 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   if (r0->dsv_planar_flags & 1) {
     if (r0->depth.attachment != r1->depth.attachment)
       return false;
-    if (r0->dsv_readonly_flags & 1) {
+    if ((r0->dsv_readonly_flags & 1) && (r1->dsv_readonly_flags & 1)) {
       if (r1->depth.load_action == WMTLoadActionClear)
+        return false;
+    } else if (!(r0->dsv_readonly_flags & 1) && (r1->dsv_readonly_flags & 1)) {
+      if (r0->depth.store_action != WMTStoreActionStore && r0->depth_written)
+        return false;
+      if (r1->depth.load_action != WMTLoadActionLoad)
+        return false;
+      if (r1->depth_written)
         return false;
     } else {
       if (r0->depth.store_action != WMTStoreActionStore && r0->depth_written)
@@ -2586,8 +2668,15 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   if (r0->dsv_planar_flags & 2) {
     if (r0->stencil.attachment != r1->stencil.attachment)
       return false;
-    if (r0->dsv_readonly_flags & 2) {
+    if ((r0->dsv_readonly_flags & 2) && (r1->dsv_readonly_flags & 2)) {
       if (r1->stencil.load_action == WMTLoadActionClear)
+        return false;
+    } else if (!(r0->dsv_readonly_flags & 2) && (r1->dsv_readonly_flags & 2)) {
+      if (r0->stencil.store_action != WMTStoreActionStore && r0->stencil_written)
+        return false;
+      if (r1->stencil.load_action != WMTLoadActionLoad)
+        return false;
+      if (r1->stencil_written)
         return false;
     } else {
       if (r0->stencil.store_action != WMTStoreActionStore && r0->stencil_written)
@@ -2791,12 +2880,18 @@ SimpleCommandContext<ArgumentEncodingContext>::setColorAttachment(
     uint32_t index, const Rc<Texture> &texture, uint64_t viewId, uint32_t depth_plane
 ) {
   auto encoder = static_cast<RenderEncoderData *>(ctx.encoder_current);
+  assert(index < 8);
 
+  while (encoder->render_target_count <= index) {
+    uint8_t slot = encoder->render_target_count++;
+    new (&encoder->colors[slot]) RenderEncoderColorAttachmentData{};
+    encoder->dead_color_requires_resolve_id[slot] = 0;
+    encoder->folded_resolve_id[slot] = 0;
+  }
   encoder->colors[index].attachment = ctx.access<PipelineStage::Pixel>(texture, viewId, ResourceAccess::Write);
   encoder->colors[index].depth_plane = depth_plane;
   encoder->colors[index].load_action = WMTLoadActionLoad;
   encoder->colors[index].store_action = WMTStoreActionStore;
-  encoder->render_target_count = std::max<uint32_t>(encoder->render_target_count, index + 1);
   encoder->render_target_width = std::min<uint32_t>(encoder->render_target_width, texture->width(viewId));
   encoder->render_target_height = std::min<uint32_t>(encoder->render_target_height, texture->height(viewId));
   encoder->render_target_array_length = texture->textureType() == WMTTextureType3D

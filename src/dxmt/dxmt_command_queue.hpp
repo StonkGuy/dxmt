@@ -142,7 +142,7 @@ public:
   uint64_t frame_;
   uint64_t signal_frame_latency_fence_;
   QueryReadbacks readback;
-  uint64_t resource_initializer_event_id;
+  ResourceInitializer::PendingBatch init_batch;
 
 private:
   CommandQueue *queue;
@@ -162,6 +162,7 @@ public:
   reset() noexcept {
     signal_frame_latency_fence_ = ~0ull;
     readback = {};
+    init_batch.reset();
     list_enc.reset();
     ref_tracker.clear();
     attached_cmdbuf = nullptr;
@@ -363,7 +364,14 @@ public:
     return visibility_pool_;
   }
 
-  void Retain(uint64_t seq, Allocation *allocation);
+  void RetainSlow(uint64_t seq, Allocation *allocation);
+
+  inline void
+  Retain(uint64_t seq, Allocation *allocation) {
+    if (likely(chunks[seq % kCommandChunkCount].ref_tracker.track(allocation)))
+      return;
+    RetainSlow(seq, allocation);
+  }
 };
 
 } // namespace dxmt

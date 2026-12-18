@@ -164,12 +164,14 @@ public:
 class MTLCompiledGeometryPipeline : public ThreadpoolWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline) = 0;
+  virtual bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline) = 0;
   virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
 };
 
 class MTLCompiledTessellationMeshPipeline : public ThreadpoolWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
+  virtual bool TryGetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
   virtual void CollectDependencies(std::vector<ThreadpoolWork *> &out) {}
 };
 

@@ -25,6 +25,7 @@
 #include "rc/util_rc_ptr.hpp"
 #include "thread.hpp"
 #include "util_flags.hpp"
+#include "util_likely.hpp"
 #include "util_svector.hpp"
 
 namespace dxmt {
@@ -376,8 +377,22 @@ public:
       uint32_t import_mach_port, uint32_t &out_iosurface_id, uint64_t &out_stride, uint64_t &out_alloc_size
   );
 
-  TextureView &view(TextureViewKey key);
-  TextureView &view(TextureViewKey key, TextureAllocation *allocation);
+  inline TextureView &
+  view(TextureViewKey key) {
+    return view(key, current_.ptr());
+  }
+
+  inline TextureView &
+  view(TextureViewKey key, TextureAllocation *allocation) {
+    if (unlikely(allocation->version_ != version_.load(std::memory_order_acquire))) {
+      return viewSlow(key, allocation);
+    }
+    TextureView *v = allocation->cached_view_[key.index].ptr();
+    if (unlikely(!v->texture && defer_pixel_format_view_ && !(allocation->usage() & WMTTextureUsagePixelFormatView))) {
+      reportUnpromotedPixelFormatView();
+    }
+    return *v;
+  }
 
   TextureViewKey checkViewUseArraySlow(TextureViewKey key, bool isArray);
 
@@ -432,13 +447,16 @@ public:
 
 private:
   void prepareAllocationViews(TextureAllocation* allocation);
+  TextureView &viewSlow(TextureViewKey key, TextureAllocation *allocation);
+  void reportUnpromotedPixelFormatView();
 
   WMTTextureInfo info_;
   unsigned bytes_per_image_ = 0;
   unsigned bytes_per_row_ = 0;
 
   Rc<TextureAllocation> current_;
-  uint32_t version_ = 0;
+  std::atomic<uint32_t> version_ = {0u};
+  TextureViewDescriptor full_view_desc_{};
   std::atomic<uint32_t> refcount_ = {0u};
 
   static constexpr uint8_t kPixelFormatViewNone = 0;

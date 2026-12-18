@@ -84,6 +84,7 @@ ImmediateContextBase::DiscardDynamicBuffer(Rc<DynamicBuffer> &dynamic, ID3D11Res
   if (auto next_sub = dynamic->nextSuballocation()) {
     EmitST([allocation = dynamic->immediateName(), next_sub](ArgumentEncodingContext &enc) mutable {
       allocation->useSuballocation(next_sub);
+      enc.invalidateRenderArgbufBindings();
     });
   } else {
     auto current_seq_id = ctx_state.cmd_queue.CurrentSeqId();
@@ -93,6 +94,7 @@ ImmediateContextBase::DiscardDynamicBuffer(Rc<DynamicBuffer> &dynamic, ID3D11Res
             buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
       allocation->useSuballocation(0);
       auto _ = buffer->rename(forward_rc(allocation));
+      enc.invalidateRenderArgbufBindings();
     });
   }
 }
@@ -164,6 +166,7 @@ public:
     if (auto next_sub = dynamic->nextSuballocation()) {
       EmitST([allocation = dynamic->immediateName(), next_sub](ArgumentEncodingContext &enc) mutable {
         allocation->useSuballocation(next_sub);
+        enc.invalidateRenderArgbufBindings();
       });
     } else {
       dynamic->updateImmediateName(current_seq_id, dynamic->allocate(coherent_seq_id), 0, false);
@@ -171,6 +174,7 @@ public:
               buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
         allocation->useSuballocation(0);
         auto _ = buffer->rename(forward_rc(allocation));
+        enc.invalidateRenderArgbufBindings();
       });
     }
 
@@ -259,6 +263,7 @@ public:
         EmitST([allocation = dynamic->immediateName(),
               texture = Rc(dynamic->texture)](ArgumentEncodingContext &enc) mutable {
           auto _ = texture->rename(forward_rc(allocation));
+          enc.invalidateRenderArgbufBindings();
         });
 
         pMappedResource->pData = dynamic->mappedMemory();
@@ -297,6 +302,7 @@ public:
           staging->updateImmediateName(current_seq_id, next_name);
           EmitST([staging, next_name](ArgumentEncodingContext &enc) mutable { 
             auto _ = staging->buffer()->rename(staging->allocation(next_name));
+            enc.invalidateRenderArgbufBindings();
           });
           result = StagingMapResult::Mappable;
         }
@@ -344,7 +350,7 @@ public:
       staging->unmap();
     };
     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
-      BlitObject texture(device, pResource);
+      BlitObject texture(mtl_device_, pResource);
       UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
                     dynamic->buffer, row_pitch, depth_pitch);
     }
@@ -402,8 +408,6 @@ public:
       if (ctx_state.has_dirty_op_since_last_event) {
         auto event_id = cmd_queue.GetCurrentChunkEventId();
         static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
-        promote_flush = true;
-        ctx_state.has_dirty_op_since_last_event = false;
       } else {
         static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
       }
@@ -672,7 +676,7 @@ public:
     std::lock_guard<d3d11_device_mutex> lock(mutex);
     auto fence = static_cast<MTLD3D11Fence *>(pFence);
 
-    InvalidateCurrentPass();
+    InvalidateCurrentPass(true);
     EmitOP([event = fence->event, Value](ArgumentEncodingContext &enc) mutable {
       enc.signalEvent(std::move(event), Value);
     });
@@ -802,6 +806,7 @@ public:
     EmitST([allocation = std::move(allocation), buffer = Rc(buffer)](ArgumentEncodingContext &enc) mutable {
       allocation->useSuballocation(0);
       auto old = buffer->rename(std::move(allocation));
+      enc.invalidateRenderArgbufBindings();
       if (old)
         enc.retainAllocation(old.ptr());
     });

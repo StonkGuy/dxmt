@@ -20,6 +20,9 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <chrono>
+#include <thread>
+
 #include "Metal.hpp"
 #include "config/config.hpp"
 #include "d3d11_annotation.hpp"
@@ -285,7 +288,10 @@ public:
     D3D11_BUFFER_DESC BufferDesc;
   };
 
-  BlitObject(MTLD3D11Device *pDevice, ID3D11Resource *pResource) : pResource(pResource) {
+  BlitObject(MTLD3D11Device *pDevice, ID3D11Resource *pResource) :
+      BlitObject(pDevice->GetMTLDevice(), pResource) {}
+
+  BlitObject(WMT::Device mtl_device, ID3D11Resource *pResource) : pResource(pResource) {
     pResource->GetType(&Dimension);
     switch (Dimension) {
     case D3D11_RESOURCE_DIMENSION_UNKNOWN:
@@ -295,15 +301,15 @@ public:
       break;
     case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
       static_cast<ID3D11Texture1D *>(pResource)->GetDesc(&Texture1DDesc);
-      MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Texture1DDesc.Format, FormatDescription);
+      MTLQueryDXGIFormat(mtl_device, Texture1DDesc.Format, FormatDescription);
       break;
     case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
       static_cast<ID3D11Texture2D1 *>(pResource)->GetDesc1(&Texture2DDesc);
-      MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Texture2DDesc.Format, FormatDescription);
+      MTLQueryDXGIFormat(mtl_device, Texture2DDesc.Format, FormatDescription);
       break;
     case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
       static_cast<ID3D11Texture3D1 *>(pResource)->GetDesc1(&Texture3DDesc);
-      MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Texture3DDesc.Format, FormatDescription);
+      MTLQueryDXGIFormat(mtl_device, Texture3DDesc.Format, FormatDescription);
       break;
     }
   };
@@ -1002,7 +1008,7 @@ public:
     if (pDstResource == pSrcResource && DstSubresource == SrcSubresource)
       return;
 
-    BlitObject Dst(device, pDstResource);
+    BlitObject Dst(mtl_device_, pDstResource);
     if (Dst.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
       return;
     if (Dst.Texture2DDesc.SampleDesc.Count != 1)
@@ -1010,7 +1016,7 @@ public:
     if (DstSubresource >= Dst.Texture2DDesc.MipLevels * Dst.Texture2DDesc.ArraySize)
       return;
 
-    BlitObject Src(device, pSrcResource);
+    BlitObject Src(mtl_device_, pSrcResource);
     if (Src.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
       return;
     if (SrcSubresource >= Src.Texture2DDesc.MipLevels * Src.Texture2DDesc.ArraySize)
@@ -1021,7 +1027,7 @@ public:
 
 
     MTL_DXGI_FORMAT_DESC format_desc;
-    if (FAILED(MTLQueryDXGIFormat(device->GetMTLDevice(), Format, format_desc))) {
+    if (FAILED(MTLQueryDXGIFormat(mtl_device_, Format, format_desc))) {
       ERR("ResolveSubresource: invalid format ", Format);
       return;
     }
@@ -1066,38 +1072,68 @@ public:
     if (!pDstResource || !pSrcResource || (pDstResource == pSrcResource))
       return;
 
-    BlitObject Dst(device, pDstResource);
-    BlitObject Src(device, pSrcResource);
+    if (auto src_tex = GetTexture(pSrcResource)) {
+      if (auto dst_tex = GetTexture(pDstResource)) {
+        D3D11_RESOURCE_DIMENSION src_dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        D3D11_RESOURCE_DIMENSION dst_dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        pSrcResource->GetType(&src_dim);
+        pDstResource->GetType(&dst_dim);
+        if (src_dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D && dst_dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D &&
+            src_tex->textureType() == WMTTextureType2D && dst_tex->textureType() == WMTTextureType2D &&
+            src_tex->miplevelCount() == 1 && dst_tex->miplevelCount() == 1 &&
+            src_tex->arrayLength() == 1 && dst_tex->arrayLength() == 1 &&
+            src_tex->width() == dst_tex->width() && src_tex->height() == dst_tex->height() &&
+            src_tex->sampleCount() == dst_tex->sampleCount() &&
+            src_tex->pixelFormat() != WMTPixelFormatInvalid &&
+            Forget_sRGB(src_tex->pixelFormat()) == Forget_sRGB(dst_tex->pixelFormat())) {
+          WMTSize size{src_tex->width(), src_tex->height(), 1};
+          SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+          EmitOP([dst_ = std::move(dst_tex), src_ = std::move(src_tex), size](ArgumentEncodingContext &enc) {
+            auto src = enc.access(src_, 0, 0, ResourceAccess::Read);
+            auto dst = enc.access(dst_, 0, 0, ResourceAccess::Write);
+            auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
+            cmd_cptex.type = WMTBlitCommandCopyFromTextureToTexture;
+            cmd_cptex.src = src;
+            cmd_cptex.src_slice = 0;
+            cmd_cptex.src_level = 0;
+            cmd_cptex.src_origin = {0, 0, 0};
+            cmd_cptex.src_size = size;
+            cmd_cptex.dst = dst;
+            cmd_cptex.dst_slice = 0;
+            cmd_cptex.dst_level = 0;
+            cmd_cptex.dst_origin = {0, 0, 0};
+          });
+          return;
+        }
+      }
+    }
+
+    BlitObject Dst(mtl_device_, pDstResource);
+    BlitObject Src(mtl_device_, pSrcResource);
+    if (Src.Dimension != Dst.Dimension)
+      return;
 
     switch (Dst.Dimension) {
     case D3D11_RESOURCE_DIMENSION_UNKNOWN:
       break;
     case D3D11_RESOURCE_DIMENSION_BUFFER: {
-      if (Src.Dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
-        return;
       CopyBuffer((ID3D11Buffer *)pDstResource, 0, 0, 0, 0, (ID3D11Buffer *)pSrcResource, 0, nullptr);
       break;
     }
     case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
-      D3D11_TEXTURE1D_DESC desc;
-      ((ID3D11Texture1D *)pSrcResource)->GetDesc(&desc);
-      for (auto sub : EnumerateSubresources(desc)) {
+      for (auto sub : EnumerateSubresources(Src.Texture1DDesc)) {
         CopyTexture(TextureCopyCommand(Dst, sub.SubresourceId, 0, 0, 0, Src, sub.SubresourceId, nullptr));
       }
       break;
     }
     case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
-      D3D11_TEXTURE2D_DESC1 desc;
-      ((ID3D11Texture2D1 *)pSrcResource)->GetDesc1(&desc);
-      for (auto sub : EnumerateSubresources(desc)) {
+      for (auto sub : EnumerateSubresources(Src.Texture2DDesc)) {
         CopyTexture(TextureCopyCommand(Dst, sub.SubresourceId, 0, 0, 0, Src, sub.SubresourceId, nullptr));
       }
       break;
     }
     case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
-      D3D11_TEXTURE3D_DESC1 desc;
-      ((ID3D11Texture3D1 *)pSrcResource)->GetDesc1(&desc);
-      for (auto sub : EnumerateSubresources(desc)) {
+      for (auto sub : EnumerateSubresources(Src.Texture3DDesc)) {
         CopyTexture(TextureCopyCommand(Dst, sub.SubresourceId, 0, 0, 0, Src, sub.SubresourceId, nullptr));
       }
       break;
@@ -1127,8 +1163,8 @@ public:
     if (!pSrcResource)
       return;
 
-    BlitObject Dst(device, pDstResource);
-    BlitObject Src(device, pSrcResource);
+    BlitObject Dst(mtl_device_, pDstResource);
+    BlitObject Src(mtl_device_, pSrcResource);
 
     switch (Dst.Dimension) {
     case D3D11_RESOURCE_DIMENSION_UNKNOWN:
@@ -1291,7 +1327,7 @@ public:
       return;
     }
 
-    BlitObject Dst(device, pDstResource);
+    BlitObject Dst(mtl_device_, pDstResource);
     UpdateTexture(TextureUpdateCommand(Dst, DstSubresource, pDstBox), pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
   }
 
@@ -1574,6 +1610,8 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=](ArgumentEncodingContext &enc) {
+      if (unlikely(enc.currentRenderEncoder()->pipeline_invalid || !enc.tess_threads_per_patch))
+        return;
       DXMT_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
       if (unlikely(!draw_argument))
         return;
@@ -1616,6 +1654,8 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=](ArgumentEncodingContext &enc) {
+      if (unlikely(enc.currentRenderEncoder()->pipeline_invalid || !enc.tess_threads_per_patch))
+        return;
       DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
       if (unlikely(!draw_argument))
         return;
@@ -1661,6 +1701,8 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
+      if (unlikely(enc.currentRenderEncoder()->pipeline_invalid))
+        return;
       DXMT_DRAW_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_ARGUMENTS>(draw_arguments_offset);
       if (unlikely(!draw_argument))
         return;
@@ -1697,6 +1739,8 @@ public:
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=, topo = state_.InputAssembler.Topology](ArgumentEncodingContext &enc) {
+      if (unlikely(enc.currentRenderEncoder()->pipeline_invalid))
+        return;
       DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
       if (unlikely(!draw_argument))
         return;
@@ -1811,6 +1855,8 @@ public:
     auto max_object_threadgroups = max_object_threadgroups_;
     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
       EmitOP([=, topo = state_.InputAssembler.Topology, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+        if (unlikely(enc.currentRenderEncoder()->pipeline_invalid))
+          return;
         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
             ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_ARGUMENTS), ResourceAccess::Read
         );
@@ -1845,6 +1891,8 @@ public:
 
     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
       EmitOP([=, topo = state_.InputAssembler.Topology, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+        if (unlikely(enc.currentRenderEncoder()->pipeline_invalid))
+          return;
         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
             ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), ResourceAccess::Read
         );
@@ -1880,6 +1928,8 @@ public:
     auto max_object_threadgroups = max_object_threadgroups_;
     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
       EmitOP([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+        if (unlikely(enc.currentRenderEncoder()->pipeline_invalid || !enc.tess_threads_per_patch))
+          return;
         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
             ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_ARGUMENTS), ResourceAccess::Read
         );
@@ -1917,6 +1967,8 @@ public:
 
     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
       EmitOP([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+        if (unlikely(enc.currentRenderEncoder()->pipeline_invalid || !enc.tess_threads_per_patch))
+          return;
         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
             ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), ResourceAccess::Read
         );
@@ -3259,6 +3311,7 @@ public:
         memcmp(state_.Rasterizer.viewports, pViewports, NumViewports * sizeof(D3D11_VIEWPORT)) == 0) {
       return;
     }
+    const bool num_viewports_changed = (state_.Rasterizer.NumViewports != NumViewports);
     state_.Rasterizer.NumViewports = NumViewports;
     for (auto i = 0u; i < NumViewports; i++) {
       state_.Rasterizer.viewports[i] = pViewports[i];
@@ -3266,7 +3319,7 @@ public:
     dirty_state.set(DirtyState::Viewport);
     IMTLD3D11RasterizerState *current_rs =
         state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
-    if (!current_rs->IsScissorEnabled()) {
+    if (!current_rs->IsScissorEnabled() && (num_viewports_changed || state_.OutputMerger.RenderTargetWidth == 0)) {
       dirty_state.set(DirtyState::Scissors);
     }
   }
@@ -3725,17 +3778,22 @@ public:
       }
       return true;
     } else {
+      const UINT bind_flags = pView->bindFlags();
+
       // RTV
-      for (unsigned Slot = 0; Slot < state_.OutputMerger.NumRTVs; Slot++) {
-        if (state_.OutputMerger.RTVs[Slot] && CheckOverlap(state_.OutputMerger.RTVs[Slot].ptr(), pView))
-          return false;
+      if (bind_flags & D3D11_BIND_RENDER_TARGET) {
+        for (unsigned Slot = 0; Slot < state_.OutputMerger.NumRTVs; Slot++) {
+          if (state_.OutputMerger.RTVs[Slot] && CheckOverlap(state_.OutputMerger.RTVs[Slot].ptr(), pView))
+            return false;
+        }
       }
 
       // DSV
-      if (state_.OutputMerger.DSV && CheckOverlap(state_.OutputMerger.DSV.ptr(), pView))
+      if ((bind_flags & D3D11_BIND_DEPTH_STENCIL) && state_.OutputMerger.DSV &&
+          CheckOverlap(state_.OutputMerger.DSV.ptr(), pView))
         return false;
 
-      if (pView->bindFlags() & D3D11_BIND_UNORDERED_ACCESS) {
+      if ((bind_flags & D3D11_BIND_UNORDERED_ACCESS) && state_.OutputMerger.UAVs.any_bound()) {
         // UAV
         for (unsigned Slot = state_.OutputMerger.NumRTVs; Slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; Slot++) {
           if (state_.OutputMerger.UAVs.test_bound(Slot) &&
@@ -3743,7 +3801,8 @@ public:
             return false;
           }
         }
-      } else if (pView->bindFlags() & D3D11_BIND_STREAM_OUTPUT) {
+      }
+      if ((bind_flags & D3D11_BIND_STREAM_OUTPUT) && state_.StreamOutput.Targets.any_bound()) {
         // SO
         for (unsigned Slot = 0; Slot < 4; Slot++) {
           if (state_.StreamOutput.Targets.test_bound(Slot) &&
@@ -3765,6 +3824,8 @@ public:
     auto &ShaderStage = state_.ShaderStages[Stage];
     for (unsigned slot = StartSlot; slot < StartSlot + NumViews; slot++) {
       auto pView = static_cast<D3D11ShaderResourceView *>(ppShaderResourceViews[slot - StartSlot]);
+      if (pView && ShaderStage.SRVs.test_bound(slot) && ShaderStage.SRVs[slot].SRV == pView)
+        continue;
       if (pView && ValidateSRVHazard<Stage>(pView)) {
         bool replaced = false;
         auto &entry = ShaderStage.SRVs.bind(slot, {pView}, replaced, !pView->hazardsFree());
@@ -3905,6 +3966,7 @@ public:
       if (!counter.ptr())
         return;
       enc.queue().counter_pool.updateCounter(counter, value);
+      enc.invalidateRenderArgbufBindings();
     });
     for (const auto &[slot, bound] : state_.ComputeStageUAV.UAVs) {
       if (bound.RawPointer == uav)
@@ -4953,6 +5015,46 @@ public:
     Desc.SampleCount = state_.OutputMerger.SampleCount;
   }
 
+  template <typename PipelineT, typename CompiledPipelineT>
+  static inline void
+  acquireAndBindRenderPipeline(
+      ArgumentEncodingContext &enc, RenderEncoderData *render_encoder, PipelineT *pso,
+      CompiledPipelineT &compiled, bool async, uint32_t wait_us
+  ) {
+    if (async) {
+      if (!pso->TryGetPipeline(&compiled) && wait_us > 0) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(wait_us);
+        do {
+          std::this_thread::yield();
+          if (pso->TryGetPipeline(&compiled))
+            break;
+        } while (std::chrono::steady_clock::now() < deadline);
+      }
+    } else {
+      pso->GetPipeline(&compiled); // may block
+    }
+    /* A null pipeline (compilation failed or async compile still in flight) is encoded anyway:
+     * it tells winemetal to drop the draws queued for it rather than run them with whatever
+     * pipeline the encoder had bound before. */
+    if (!compiled.PipelineState) {
+      render_encoder->pipeline_invalid = true;
+      if (render_encoder->last_pso != nullptr) {
+        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+        cmd.type = WMTRenderCommandSetPSO;
+        cmd.pso = NULL_OBJECT_HANDLE;
+        render_encoder->last_pso.handle = NULL_OBJECT_HANDLE;
+      }
+      return;
+    }
+    render_encoder->pipeline_invalid = false;
+    if (compiled.PipelineState != render_encoder->last_pso) {
+      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+      cmd.type = WMTRenderCommandSetPSO;
+      cmd.pso = compiled.PipelineState;
+      render_encoder->last_pso = compiled.PipelineState;
+    }
+  }
+
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeTessellationRenderPipeline() {
@@ -5000,33 +5102,14 @@ public:
       return DrawCallStatus::Invalid;
     }
 
-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
+    EmitST([pso = std::move(pipeline), async = async_pipelines_enabled_ && pipelineDesc.RasterizationEnabled && !pipelineDesc.SOLayout,
+            wait_us = async_pipeline_wait_us_](ArgumentEncodingContext &enc) {
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_tessellation = 1;
       MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline); // may block
+      acquireAndBindRenderPipeline(enc, render_encoder, pso, GraphicsPipeline, async, wait_us);
       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
-      /* A null pipeline (compilation failed) is encoded anyway: it tells
-       * winemetal to drop the draws queued for it rather than run them with
-       * whatever pipeline the encoder had bound before. */
-      if (!GraphicsPipeline.PipelineState) {
-        render_encoder->pipeline_invalid = true;
-        if (render_encoder->last_pso != nullptr) {
-          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-          cmd.type = WMTRenderCommandSetPSO;
-          cmd.pso = NULL_OBJECT_HANDLE;
-          render_encoder->last_pso.handle = NULL_OBJECT_HANDLE;
-        }
-        return;
-      }
-      render_encoder->pipeline_invalid = false;
-      if (GraphicsPipeline.PipelineState != render_encoder->last_pso) {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-        cmd.type = WMTRenderCommandSetPSO;
-        cmd.pso = GraphicsPipeline.PipelineState;
-        render_encoder->last_pso = GraphicsPipeline.PipelineState;
-      }
     });
 
     cmdbuf_state = CommandBufferState::TessellationRenderPipelineReady;
@@ -5065,28 +5148,12 @@ public:
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
     device->CreateGeometryPipeline(&pipelineDesc, &pipeline);
-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+    EmitST([pso = std::move(pipeline), async = async_pipelines_enabled_ && pipelineDesc.RasterizationEnabled && !pipelineDesc.SOLayout,
+            wait_us = async_pipeline_wait_us_](ArgumentEncodingContext& enc) {
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_geometry = 1;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline); // may block
-      if (!GraphicsPipeline.PipelineState) {
-        render_encoder->pipeline_invalid = true;
-        if (render_encoder->last_pso != nullptr) {
-          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-          cmd.type = WMTRenderCommandSetPSO;
-          cmd.pso = NULL_OBJECT_HANDLE;
-          render_encoder->last_pso.handle = NULL_OBJECT_HANDLE;
-        }
-        return;
-      }
-      render_encoder->pipeline_invalid = false;
-      if (GraphicsPipeline.PipelineState != render_encoder->last_pso) {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-        cmd.type = WMTRenderCommandSetPSO;
-        cmd.pso = GraphicsPipeline.PipelineState;
-        render_encoder->last_pso = GraphicsPipeline.PipelineState;
-      }
+      acquireAndBindRenderPipeline(enc, render_encoder, pso, GraphicsPipeline, async, wait_us);
     });
 
     cmdbuf_state = CommandBufferState::GeometryRenderPipelineReady;
@@ -5149,36 +5216,16 @@ public:
     if (likely(local_entry.valid && std::equal_to<MTL_GRAPHICS_PIPELINE_DESC>{}(local_entry.key, pipelineDesc))) {
       pipeline = local_entry.pipeline;
     } else {
-      device->CreateGraphicsPipeline(&pipelineDesc, &pipeline, async_pipelines_enabled_);
+      device->CreateGraphicsPipeline(&pipelineDesc, &pipeline, false);
       local_entry.key = pipelineDesc;
       local_entry.pipeline = pipeline;
       local_entry.valid = true;
     }
-    EmitST([pso = std::move(pipeline), async = async_pipelines_enabled_](ArgumentEncodingContext& enc) {
+    EmitST([pso = std::move(pipeline), async = async_pipelines_enabled_ && pipelineDesc.RasterizationEnabled && !pipelineDesc.SOLayout,
+            wait_us = async_pipeline_wait_us_](ArgumentEncodingContext& enc) {
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      if (async) {
-        (void)pso->TryGetPipeline(&GraphicsPipeline);
-      } else {
-        pso->GetPipeline(&GraphicsPipeline); // may block
-      }
       auto encoder = enc.currentRenderEncoder();
-      if (!GraphicsPipeline.PipelineState) {
-        encoder->pipeline_invalid = true;
-        if (encoder->last_pso != nullptr) {
-          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-          cmd.type = WMTRenderCommandSetPSO;
-          cmd.pso = NULL_OBJECT_HANDLE;
-          encoder->last_pso.handle = NULL_OBJECT_HANDLE;
-        }
-        return;
-      }
-      encoder->pipeline_invalid = false;
-      if (GraphicsPipeline.PipelineState != encoder->last_pso) {
-        auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
-        cmd.type = WMTRenderCommandSetPSO;
-        cmd.pso = GraphicsPipeline.PipelineState;
-        encoder->last_pso = GraphicsPipeline.PipelineState;
-      }
+      acquireAndBindRenderPipeline(enc, encoder, pso, GraphicsPipeline, async, wait_us);
     });
 
     cmdbuf_state = CommandBufferState::RenderPipelineReady;
@@ -5255,19 +5302,30 @@ public:
         });
       }
       if (dirty_state.any(DirtyState::Viewport)) {
-        auto viewports = AllocateCommandData<WMTViewport>(state_.Rasterizer.NumViewports);
-        if (likely(viewports.data() || state_.Rasterizer.NumViewports == 0)) {
-          for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
-            auto &d3dViewport = state_.Rasterizer.viewports[i];
-            viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
-                            d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
-          }
-          EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
-            auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
-            cmd.type = WMTRenderCommandSetViewports;
-            cmd.viewports.set(viewports.data());
-            cmd.viewport_count = viewports.size();
+        if (likely(state_.Rasterizer.NumViewports == 1)) {
+          auto &d3dViewport = state_.Rasterizer.viewports[0];
+          WMTViewport viewport = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
+                                  d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
+          EmitST([viewport](ArgumentEncodingContext& enc) {
+            auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewport>();
+            cmd.type = WMTRenderCommandSetViewport;
+            cmd.viewport = viewport;
           });
+        } else {
+          auto viewports = AllocateCommandData<WMTViewport>(state_.Rasterizer.NumViewports);
+          if (likely(viewports.data() || state_.Rasterizer.NumViewports == 0)) {
+            for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+              auto &d3dViewport = state_.Rasterizer.viewports[i];
+              viewports[i] = {d3dViewport.TopLeftX, d3dViewport.TopLeftY, d3dViewport.Width,
+                              d3dViewport.Height,   d3dViewport.MinDepth, d3dViewport.MaxDepth};
+            }
+            EmitST([viewports = std::move(viewports)](ArgumentEncodingContext& enc) {
+              auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setviewports>();
+              cmd.type = WMTRenderCommandSetViewports;
+              cmd.viewports.set(viewports.data());
+              cmd.viewport_count = viewports.size();
+            });
+          }
         }
       }
       if (dirty_state.any(DirtyState::Scissors)) {
@@ -5280,30 +5338,40 @@ public:
         auto render_target_height = state_.OutputMerger.RenderTargetHeight == 0
                                         ? (UINT)state_.Rasterizer.viewports[0].Height
                                         : state_.OutputMerger.RenderTargetHeight;
-        auto scissors = AllocateCommandData<WMTScissorRect>(state_.Rasterizer.NumViewports);
-        if (likely(scissors.data() || state_.Rasterizer.NumViewports == 0)) {
-          for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
-            if (allow_scissor) {
-              if (i < state_.Rasterizer.NumScissorRects) {
-                auto &d3d_rect = state_.Rasterizer.scissor_rects[i];
-                LONG left = std::clamp(d3d_rect.left, (LONG)0, (LONG)render_target_width);
-                LONG top = std::clamp(d3d_rect.top, (LONG)0, (LONG)render_target_height);
-                LONG right = std::clamp(d3d_rect.right, left, (LONG)render_target_width);
-                LONG bottom = std::clamp(d3d_rect.bottom, top, (LONG)render_target_height);
-                scissors[i] = {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
-              } else {
-                scissors[i] = {0, 0, 0, 0};
-              }
-            } else {
-              scissors[i] = {0, 0, render_target_width, render_target_height};
-            }
+        auto computeScissorRect = [&](unsigned i) -> WMTScissorRect {
+          if (!allow_scissor) {
+            return {0, 0, render_target_width, render_target_height};
           }
-          EmitST([scissors = std::move(scissors)](ArgumentEncodingContext& enc) {
-            auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setscissorrects>();
-            cmd.type = WMTRenderCommandSetScissorRects;
-            cmd.scissor_rects.set(scissors.data());
-            cmd.rect_count = scissors.size();
+          if (i < state_.Rasterizer.NumScissorRects) {
+            auto &d3d_rect = state_.Rasterizer.scissor_rects[i];
+            LONG left = std::clamp(d3d_rect.left, (LONG)0, (LONG)render_target_width);
+            LONG top = std::clamp(d3d_rect.top, (LONG)0, (LONG)render_target_height);
+            LONG right = std::clamp(d3d_rect.right, left, (LONG)render_target_width);
+            LONG bottom = std::clamp(d3d_rect.bottom, top, (LONG)render_target_height);
+            return {uint32_t(left), uint32_t(top), uint32_t(right - left), uint32_t(bottom - top)};
+          }
+          return {0, 0, 0, 0};
+        };
+        if (likely(state_.Rasterizer.NumViewports == 1)) {
+          WMTScissorRect rect = computeScissorRect(0);
+          EmitST([rect](ArgumentEncodingContext& enc) {
+            auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setscissorrect>();
+            cmd.type = WMTRenderCommandSetScissorRect;
+            cmd.scissor_rect = rect;
           });
+        } else {
+          auto scissors = AllocateCommandData<WMTScissorRect>(state_.Rasterizer.NumViewports);
+          if (likely(scissors.data() || state_.Rasterizer.NumViewports == 0)) {
+            for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+              scissors[i] = computeScissorRect(i);
+            }
+            EmitST([scissors = std::move(scissors)](ArgumentEncodingContext& enc) {
+              auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setscissorrects>();
+              cmd.type = WMTRenderCommandSetScissorRects;
+              cmd.scissor_rects.set(scissors.data());
+              cmd.rect_count = scissors.size();
+            });
+          }
         }
       }
       dirty_state.clrAll();
@@ -5599,6 +5667,7 @@ public:
 
 protected:
   MTLD3D11Device *device;
+  WMT::Device mtl_device_;
   CommandBufferState cmdbuf_state = CommandBufferState::Idle;
   CommandBufferState previous_render_pipeline_state = CommandBufferState::Idle;
   ContextInternalState &ctx_state;
@@ -5636,12 +5705,14 @@ protected:
   bool optimize_state_updates_;
   bool skip_copy_on_clear_deferred_pfv_;
   bool async_pipelines_enabled_ = false;
+  uint32_t async_pipeline_wait_us_ = 0;
   std::array<uint64_t, 5> non_pixel_uav_dirty_mask_ = {};
 
 public:
   MTLD3D11DeviceContextImplBase(MTLD3D11Device *pDevice, ContextInternalState &ctx_state, ContextInternalState::device_mutex_t &mutex) :
       MTLD3D11DeviceChild(pDevice),
       device(pDevice),
+      mtl_device_(pDevice->GetMTLDevice()),
       ctx_state(ctx_state),
       mutex(mutex),
       state_(),
@@ -5660,7 +5731,17 @@ public:
     max_object_threadgroups_ = m_parent->GetDXMTDevice().maxObjectThreadgroups();
     optimize_state_updates_ = Config::getInstance().getOption<bool>("d3d11.optimizeStateUpdates", true);
     skip_copy_on_clear_deferred_pfv_ = Config::getInstance().getOption<bool>("d3d11.skipCopyOnClearDeferredPFV", true);
-    async_pipelines_enabled_ = env::getEnvVar("DXMT_ASYNC_PIPELINES") == "1";
+    auto async_env = env::getEnvVar("DXMT_ASYNC_PIPELINES");
+    if (async_env == "1") {
+      async_pipelines_enabled_ = true;
+    } else if (async_env == "0") {
+      async_pipelines_enabled_ = false;
+    } else {
+      async_pipelines_enabled_ = Config::getInstance().getOption<bool>("d3d11.asyncPipelines", false);
+    }
+    async_pipeline_wait_us_ = static_cast<uint32_t>(
+        std::max(0, Config::getInstance().getOption<int>("d3d11.asyncPipelineWaitUs", 0))
+    );
   }
 };
 

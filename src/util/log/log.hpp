@@ -14,6 +14,7 @@
 #include <string>
 
 #include "../thread.hpp"
+#include "../util_likely.hpp"
 #include "../util_string.hpp"
 
 namespace dxmt {
@@ -72,16 +73,35 @@ private:
 } // namespace dxmt
 
 
-#define TRACE(...) Logger::trace(str::format(__VA_ARGS__))
+#define TRACE(...)                                                             \
+  do {                                                                         \
+    if (unlikely(dxmt::Logger::logLevel() <= dxmt::LogLevel::Trace))           \
+      dxmt::Logger::trace(dxmt::str::format(__VA_ARGS__));                     \
+  } while (0)
 
-#define DEBUG(...) Logger::debug(str::format(__VA_ARGS__))
+#define DEBUG(...)                                                             \
+  do {                                                                         \
+    if (unlikely(dxmt::Logger::logLevel() <= dxmt::LogLevel::Debug))           \
+      dxmt::Logger::debug(dxmt::str::format(__VA_ARGS__));                     \
+  } while (0)
 
-#define WARN(...) Logger::warn(str::format(__VA_ARGS__))
+#define WARN(...)                                                              \
+  do {                                                                         \
+    if (dxmt::Logger::logLevel() <= dxmt::LogLevel::Warn)                      \
+      dxmt::Logger::warn(dxmt::str::format(__VA_ARGS__));                      \
+  } while (0)
 
-#define ERR(...) Logger::err(str::format(__VA_ARGS__))
+#define ERR(...)                                                               \
+  do {                                                                         \
+    if (dxmt::Logger::logLevel() <= dxmt::LogLevel::Error)                     \
+      dxmt::Logger::err(dxmt::str::format(__VA_ARGS__));                       \
+  } while (0)
 
 #define ERR_ONCE(...)                                                          \
-  static bool s_errorShown = false;                                            \
-  if (!std::exchange(s_errorShown, true)) {                                    \
-    Logger::err(str::format(__VA_ARGS__));                                     \
-  }
+  do {                                                                         \
+    static bool s_errorShown = false;                                          \
+    if (!std::exchange(s_errorShown, true) &&                                  \
+        dxmt::Logger::logLevel() <= dxmt::LogLevel::Error) {                   \
+      dxmt::Logger::err(dxmt::str::format(__VA_ARGS__));                       \
+    }                                                                          \
+  } while (0)

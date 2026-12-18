@@ -163,6 +163,11 @@ public:
     return laneMask() == 0;
   }
 
+  constexpr LaneStorage
+  word(int parity) const {
+    return storage_[parity];
+  }
+
   template <typename Fn>
   void
   forEach(Fn &&fn) {

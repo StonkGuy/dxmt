@@ -26,64 +26,64 @@ template <typename T> class Rc {
   template <typename Tx> friend class Rc;
 
 public:
-  Rc() {}
-  Rc(std::nullptr_t) {}
+  Rc() noexcept {}
+  Rc(std::nullptr_t) noexcept {}
 
-  Rc(T *object) : m_object(object) {
+  Rc(T *object) noexcept : m_object(object) {
     this->incRef();
   }
 
-  Rc(const Rc &other) : m_object(other.m_object) {
+  Rc(const Rc &other) noexcept : m_object(other.m_object) {
     this->incRef();
   }
 
-  template <std::derived_from<T> Tx> Rc(const Rc<Tx> &other) : m_object(other.m_object) {
+  template <std::derived_from<T> Tx> Rc(const Rc<Tx> &other) noexcept : m_object(other.m_object) {
     this->incRef();
   }
 
-  Rc(Rc &&other) : m_object(other.m_object) {
+  Rc(Rc &&other) noexcept : m_object(other.m_object) {
     other.m_object = nullptr;
   }
 
-  template <std::derived_from<T> Tx> Rc(Rc<Tx> &&other) : m_object(other.m_object) {
+  template <std::derived_from<T> Tx> Rc(Rc<Tx> &&other) noexcept : m_object(other.m_object) {
     other.m_object = nullptr;
   }
 
-  Rc &operator=(std::nullptr_t) {
+  Rc &operator=(std::nullptr_t) noexcept {
     this->decRef();
     m_object = nullptr;
     return *this;
   }
 
-  Rc &operator=(const Rc &other) {
+  Rc &operator=(const Rc &other) noexcept {
     other.incRef();
     this->decRef();
     m_object = other.m_object;
     return *this;
   }
 
-  template <std::derived_from<T> Tx> Rc &operator=(const Rc<Tx> &other) {
+  template <std::derived_from<T> Tx> Rc &operator=(const Rc<Tx> &other) noexcept {
     other.incRef();
     this->decRef();
     m_object = other.m_object;
     return *this;
   }
 
-  Rc &operator=(Rc &&other) {
+  Rc &operator=(Rc &&other) noexcept {
     this->decRef();
     this->m_object = other.m_object;
     other.m_object = nullptr;
     return *this;
   }
 
-  template <std::derived_from<T> Tx> Rc &operator=(Rc<Tx> &&other) {
+  template <std::derived_from<T> Tx> Rc &operator=(Rc<Tx> &&other) noexcept {
     this->decRef();
     this->m_object = other.m_object;
     other.m_object = nullptr;
     return *this;
   }
 
-  ~Rc() {
+  ~Rc() noexcept {
     this->decRef();
   }
 
@@ -102,12 +102,12 @@ public:
 private:
   T *m_object = nullptr;
 
-  force_inline void incRef() const {
+  force_inline void incRef() const noexcept {
     if (m_object != nullptr)
       m_object->incRef();
   }
 
-  force_inline void decRef() const {
+  force_inline void decRef() const noexcept {
     if (m_object != nullptr) {
       m_object->decRef();
     }

@@ -26,6 +26,37 @@ typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
 #define STATUS_UNSUCCESSFUL 0xC0000001
 
+static atomic_int g_live_pso_compiles_in_flight = 0;
+static pthread_mutex_t g_live_pso_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_live_pso_cond = PTHREAD_COND_INITIALIZER;
+
+static inline void
+wmt_live_pso_begin(bool low_priority) {
+  if (!low_priority)
+    atomic_fetch_add_explicit(&g_live_pso_compiles_in_flight, 1, memory_order_acq_rel);
+}
+
+static inline void
+wmt_live_pso_end(bool low_priority) {
+  if (!low_priority) {
+    if (atomic_fetch_sub_explicit(&g_live_pso_compiles_in_flight, 1, memory_order_acq_rel) == 1) {
+      pthread_mutex_lock(&g_live_pso_mutex);
+      pthread_cond_broadcast(&g_live_pso_cond);
+      pthread_mutex_unlock(&g_live_pso_mutex);
+    }
+  }
+}
+
+static void
+wmt_live_pso_wait_idle(void) {
+  if (atomic_load_explicit(&g_live_pso_compiles_in_flight, memory_order_acquire) <= 0)
+    return;
+  pthread_mutex_lock(&g_live_pso_mutex);
+  while (atomic_load_explicit(&g_live_pso_compiles_in_flight, memory_order_acquire) > 0)
+    pthread_cond_wait(&g_live_pso_cond, &g_live_pso_mutex);
+  pthread_mutex_unlock(&g_live_pso_mutex);
+}
+
 static dispatch_queue_t
 wmt_binary_archive_queue(void) {
   static dispatch_queue_t queue = NULL;
@@ -552,6 +583,7 @@ _MTLDevice_newComputePipelineState(void *obj) {
     if (has_lookup_archives)
       descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
                                                       count:info->num_binary_archives_for_lookup];
+    wmt_live_pso_begin(low_priority);
     if (has_lookup_archives && !info->fail_on_binary_archive_miss) {
       id<MTLComputePipelineState> hit_pso = nil;
       @autoreleasepool {
@@ -562,6 +594,7 @@ _MTLDevice_newComputePipelineState(void *obj) {
                                                           error:&probe_err];
       }
       if (hit_pso) {
+        wmt_live_pso_end(low_priority);
         params->ret_pso = (obj_handle_t)hit_pso;
         params->ret_cache_hit = 1;
         params->ret_error = 0;
@@ -575,6 +608,7 @@ _MTLDevice_newComputePipelineState(void *obj) {
         info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
     params->ret_pso =
         (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+    wmt_live_pso_end(low_priority);
     params->ret_error = (obj_handle_t)[err retain];
     if (has_lookup_archives && info->fail_on_binary_archive_miss && params->ret_pso && !err) {
       archive_hit = true;
@@ -585,6 +619,7 @@ _MTLDevice_newComputePipelineState(void *obj) {
       id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
       dispatch_async(wmt_binary_archive_queue(), ^{
         @autoreleasepool {
+          wmt_live_pso_wait_idle();
           NSError *archive_err = nil;
           if ([archive addComputePipelineFunctionsWithDescriptor:desc_copy error:&archive_err]) {
             wmt_mark_binary_archive_dirty(archive);
@@ -887,6 +922,7 @@ _MTLDevice_newRenderPipelineState(void *obj) {
     if (has_lookup_archives)
       descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
                                                       count:info->num_binary_archives_for_lookup];
+    wmt_live_pso_begin(low_priority);
     if (has_lookup_archives && !info->fail_on_binary_archive_miss) {
       id<MTLRenderPipelineState> hit_pso = nil;
       @autoreleasepool {
@@ -898,6 +934,7 @@ _MTLDevice_newRenderPipelineState(void *obj) {
                                            error:&probe_err];
       }
       if (hit_pso) {
+        wmt_live_pso_end(low_priority);
         params->ret_pso = (obj_handle_t)hit_pso;
         params->ret_cache_hit = 1;
         params->ret_error = 0;
@@ -914,6 +951,7 @@ _MTLDevice_newRenderPipelineState(void *obj) {
                                                                                                 options:options
                                                                                              reflection:nil
                                                                                                   error:&err];
+    wmt_live_pso_end(low_priority);
     params->ret_error = (obj_handle_t)[err retain];
     if (has_lookup_archives && info->fail_on_binary_archive_miss && params->ret_pso && !err) {
       archive_hit = true;
@@ -924,6 +962,7 @@ _MTLDevice_newRenderPipelineState(void *obj) {
       id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
       dispatch_async(wmt_binary_archive_queue(), ^{
         @autoreleasepool {
+          wmt_live_pso_wait_idle();
           NSError *archive_err = nil;
           if ([archive addRenderPipelineFunctionsWithDescriptor:desc_copy error:&archive_err]) {
             wmt_mark_binary_archive_dirty(archive);
@@ -995,6 +1034,7 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
     MTLPipelineOption options = MTLPipelineOptionNone;
     bool has_lookup_archives = false;
     bool archive_hit = false;
+    wmt_live_pso_begin(low_priority);
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15, *)) {
       has_lookup_archives = info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr;
@@ -1012,6 +1052,7 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
                                                  error:&probe_err];
         }
         if (hit_pso) {
+          wmt_live_pso_end(low_priority);
           params->ret_pso = (obj_handle_t)hit_pso;
           params->ret_cache_hit = 1;
           params->ret_error = 0;
@@ -1029,6 +1070,7 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
                                                                                                     options:options
                                                                                                  reflection:nil
                                                                                                       error:&err];
+    wmt_live_pso_end(low_priority);
     params->ret_error = (obj_handle_t)[err retain];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15, *)) {
@@ -1041,6 +1083,7 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
         id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
         dispatch_async(wmt_binary_archive_queue(), ^{
           @autoreleasepool {
+            wmt_live_pso_wait_idle();
             NSError *archive_err = nil;
             if ([archive addMeshRenderPipelineFunctionsWithDescriptor:desc_copy error:&archive_err]) {
               wmt_mark_binary_archive_dirty(archive);
@@ -1305,6 +1348,76 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   return STATUS_SUCCESS;
 }
 
+struct wmt_render_buf_slot {
+  obj_handle_t buffer;
+  uint64_t offset;
+  bool valid;
+};
+
+struct wmt_render_encoder_state {
+  uint8_t fill_mode;
+  uint8_t cull_mode;
+  uint8_t depth_clip_mode;
+  uint8_t winding;
+  float depth_bias;
+  float slope_scale;
+  float depth_bias_clamp;
+  uint32_t stencil_ref;
+  float blend_r;
+  float blend_g;
+  float blend_b;
+  float blend_a;
+  obj_handle_t pso;
+  obj_handle_t dsso;
+  bool has_dsso;
+  bool has_viewport;
+  bool has_scissor;
+  MTLViewport viewport;
+  MTLScissorRect scissor;
+  struct wmt_render_buf_slot vbuf[31];
+  struct wmt_render_buf_slot fbuf[31];
+  struct wmt_render_buf_slot mbuf[31];
+  struct wmt_render_buf_slot obuf[31];
+};
+
+#define WMT_RENDER_SET_BUFFER(enc, slots, setMethod, offMethod, buf_h, off_val, idx_val) \
+  do { \
+    uint32_t _idx = (idx_val); \
+    obj_handle_t _buf = (buf_h); \
+    uint64_t _off = (off_val); \
+    if (_idx < 31) { \
+      struct wmt_render_buf_slot *_s = &(slots)[_idx]; \
+      if (_s->valid && _s->buffer == _buf) { \
+        if (_s->offset != _off) { \
+          [(enc) offMethod:_off atIndex:_idx]; \
+          _s->offset = _off; \
+        } \
+      } else { \
+        [(enc) setMethod:(id<MTLBuffer>)_buf offset:_off atIndex:_idx]; \
+        _s->buffer = _buf; \
+        _s->offset = _off; \
+        _s->valid = (_buf != 0); \
+      } \
+    } else { \
+      [(enc) setMethod:(id<MTLBuffer>)_buf offset:_off atIndex:_idx]; \
+    } \
+  } while (0)
+
+#define WMT_RENDER_SET_BUFFER_OFFSET(enc, slots, offMethod, off_val, idx_val) \
+  do { \
+    uint32_t _idx = (idx_val); \
+    uint64_t _off = (off_val); \
+    if (_idx < 31) { \
+      struct wmt_render_buf_slot *_s = &(slots)[_idx]; \
+      if (_s->valid && _s->offset == _off) \
+        break; \
+      [(enc) offMethod:_off atIndex:_idx]; \
+      _s->offset = _off; \
+    } else { \
+      [(enc) offMethod:_off atIndex:_idx]; \
+    } \
+  } while (0)
+
 static NTSTATUS
 _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
@@ -1313,6 +1426,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   if (!encoder || !next)
     return STATUS_SUCCESS;
   bool pso_valid = true;
+  struct wmt_render_encoder_state state;
+  memset(&state, 0, sizeof(state));
   while (next) {
     switch ((enum WMTRenderCommandType)next->type) {
     default:
@@ -1329,46 +1444,48 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetVertexBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      [encoder setVertexBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
+      WMT_RENDER_SET_BUFFER(encoder, state.vbuf, setVertexBuffer, setVertexBufferOffset, body->buffer, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetVertexBufferOffset: {
       struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      [encoder setVertexBufferOffset:body->offset atIndex:body->index];
+      WMT_RENDER_SET_BUFFER_OFFSET(encoder, state.vbuf, setVertexBufferOffset, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetFragmentBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      [encoder setFragmentBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
+      WMT_RENDER_SET_BUFFER(encoder, state.fbuf, setFragmentBuffer, setFragmentBufferOffset, body->buffer, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetFragmentBufferOffset: {
       struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      [encoder setFragmentBufferOffset:body->offset atIndex:body->index];
+      WMT_RENDER_SET_BUFFER_OFFSET(encoder, state.fbuf, setFragmentBufferOffset, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetMeshBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      [encoder setMeshBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
+      WMT_RENDER_SET_BUFFER(encoder, state.mbuf, setMeshBuffer, setMeshBufferOffset, body->buffer, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetMeshBufferOffset: {
       struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      [encoder setMeshBufferOffset:body->offset atIndex:body->index];
+      WMT_RENDER_SET_BUFFER_OFFSET(encoder, state.mbuf, setMeshBufferOffset, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetObjectBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->buffer, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetObjectBufferOffset: {
       struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
-      [encoder setObjectBufferOffset:body->offset atIndex:body->index];
+      WMT_RENDER_SET_BUFFER_OFFSET(encoder, state.obuf, setObjectBufferOffset, body->offset, body->index);
       break;
     }
     case WMTRenderCommandSetFragmentBytes: {
       struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
+      if (body->index < 31)
+        state.fbuf[body->index].valid = false;
       [encoder setFragmentBytes:body->bytes.ptr length:body->length atIndex:body->index];
       break;
     }
@@ -1379,21 +1496,65 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetRasterizerState: {
       struct wmtcmd_render_setrasterizerstate *body = (struct wmtcmd_render_setrasterizerstate *)next;
-      [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
-      [encoder setCullMode:(MTLCullMode)body->cull_mode];
-      [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
-      [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
-      [encoder setFrontFacingWinding:(MTLWinding)body->winding];
+      if (body->fill_mode != state.fill_mode) {
+        [encoder setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
+        state.fill_mode = body->fill_mode;
+      }
+      if (body->cull_mode != state.cull_mode) {
+        [encoder setCullMode:(MTLCullMode)body->cull_mode];
+        state.cull_mode = body->cull_mode;
+      }
+      if (body->depth_clip_mode != state.depth_clip_mode) {
+        [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
+        state.depth_clip_mode = body->depth_clip_mode;
+      }
+      if (body->depth_bias != state.depth_bias || body->scole_scale != state.slope_scale ||
+          body->depth_bias_clamp != state.depth_bias_clamp) {
+        [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
+        state.depth_bias = body->depth_bias;
+        state.slope_scale = body->scole_scale;
+        state.depth_bias_clamp = body->depth_bias_clamp;
+      }
+      if (body->winding != state.winding) {
+        [encoder setFrontFacingWinding:(MTLWinding)body->winding];
+        state.winding = body->winding;
+      }
       break;
     }
     case WMTRenderCommandSetViewports: {
       struct wmtcmd_render_setviewports *body = (struct wmtcmd_render_setviewports *)next;
-      [encoder setViewports:(const MTLViewport *)body->viewports.ptr count:body->viewport_count];
+      if (body->viewport_count == 1 && body->viewports.ptr) {
+        union {
+          struct WMTViewport src;
+          MTLViewport dst;
+        } u = {.src = ((const struct WMTViewport *)body->viewports.ptr)[0]};
+        if (state.has_viewport && memcmp(&state.viewport, &u.dst, sizeof(MTLViewport)) == 0)
+          break;
+        [encoder setViewport:u.dst];
+        state.viewport = u.dst;
+        state.has_viewport = true;
+      } else {
+        [encoder setViewports:(const MTLViewport *)body->viewports.ptr count:body->viewport_count];
+        state.has_viewport = false;
+      }
       break;
     }
     case WMTRenderCommandSetScissorRects: {
       struct wmtcmd_render_setscissorrects *body = (struct wmtcmd_render_setscissorrects *)next;
-      [encoder setScissorRects:(const MTLScissorRect *)body->scissor_rects.ptr count:body->rect_count];
+      if (body->rect_count == 1 && body->scissor_rects.ptr) {
+        union {
+          struct WMTScissorRect src;
+          MTLScissorRect dst;
+        } u = {.src = ((const struct WMTScissorRect *)body->scissor_rects.ptr)[0]};
+        if (state.has_scissor && memcmp(&state.scissor, &u.dst, sizeof(MTLScissorRect)) == 0)
+          break;
+        [encoder setScissorRect:u.dst];
+        state.scissor = u.dst;
+        state.has_scissor = true;
+      } else {
+        [encoder setScissorRects:(const MTLScissorRect *)body->scissor_rects.ptr count:body->rect_count];
+        state.has_scissor = false;
+      }
       break;
     }
     case WMTRenderCommandSetPSO: {
@@ -1401,34 +1562,68 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       pso_valid = body->pso != 0;
       if (!pso_valid)
         break;
-      [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+      if (body->pso != state.pso) {
+        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+        state.pso = body->pso;
+      }
       break;
     }
     case WMTRenderCommandSetDSSO: {
       struct wmtcmd_render_setdsso *body = (struct wmtcmd_render_setdsso *)next;
-      [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
-      [encoder setStencilReferenceValue:body->stencil_ref];
+      if (!state.has_dsso || body->dsso != state.dsso) {
+        [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
+        state.dsso = body->dsso;
+        state.has_dsso = true;
+      }
+      if (body->stencil_ref != state.stencil_ref) {
+        [encoder setStencilReferenceValue:body->stencil_ref];
+        state.stencil_ref = body->stencil_ref;
+      }
       break;
     }
     case WMTRenderCommandSetDepthStencilState: {
       struct wmtcmd_render_setdepthstencilstate *body = (struct wmtcmd_render_setdepthstencilstate *)next;
-      [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
+      if (!state.has_dsso || body->depth_stencil_state != state.dsso) {
+        [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
+        state.dsso = body->depth_stencil_state;
+        state.has_dsso = true;
+      }
       break;
     }
     case WMTRenderCommandSetBlendFactorAndStencilRef: {
       struct wmtcmd_render_setblendcolor *body = (struct wmtcmd_render_setblendcolor *)next;
-      [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
-      [encoder setStencilReferenceValue:body->stencil_ref];
+      if (body->red != state.blend_r || body->green != state.blend_g ||
+          body->blue != state.blend_b || body->alpha != state.blend_a) {
+        [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
+        state.blend_r = body->red;
+        state.blend_g = body->green;
+        state.blend_b = body->blue;
+        state.blend_a = body->alpha;
+      }
+      if (body->stencil_ref != state.stencil_ref) {
+        [encoder setStencilReferenceValue:body->stencil_ref];
+        state.stencil_ref = body->stencil_ref;
+      }
       break;
     }
     case WMTRenderCommandSetBlendFactor: {
       struct wmtcmd_render_setblendcolor *body = (struct wmtcmd_render_setblendcolor *)next;
-      [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
+      if (body->red != state.blend_r || body->green != state.blend_g ||
+          body->blue != state.blend_b || body->alpha != state.blend_a) {
+        [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
+        state.blend_r = body->red;
+        state.blend_g = body->green;
+        state.blend_b = body->blue;
+        state.blend_a = body->alpha;
+      }
       break;
     }
     case WMTRenderCommandSetStencilRef: {
       struct wmtcmd_render_setstencilref *body = (struct wmtcmd_render_setstencilref *)next;
-      [encoder setStencilReferenceValue:body->stencil_ref];
+      if (body->stencil_ref != state.stencil_ref) {
+        [encoder setStencilReferenceValue:body->stencil_ref];
+        state.stencil_ref = body->stencil_ref;
+      }
       break;
     }
     case WMTRenderCommandSetVisibilityMode: {
@@ -1530,7 +1725,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       if (!pso_valid)
         break;
       struct wmtcmd_render_dxmt_geometry_draw *body = (struct wmtcmd_render_dxmt_geometry_draw *)next;
-      [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER_OFFSET(encoder, state.obuf, setObjectBufferOffset, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       [encoder drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
             threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
@@ -1540,10 +1735,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       if (!pso_valid)
         break;
       struct wmtcmd_render_dxmt_geometry_draw_indexed *body = (struct wmtcmd_render_dxmt_geometry_draw_indexed *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
-                        offset:body->index_buffer_offset
-                       atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
-      [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->index_buffer, body->index_buffer_offset, SM50_BINDING_INDEX_INDEX_BUFFER);
+      WMT_RENDER_SET_BUFFER_OFFSET(encoder, state.obuf, setObjectBufferOffset, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       [encoder drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
             threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
@@ -1553,16 +1746,12 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       if (!pso_valid)
         break;
       struct wmtcmd_render_dxmt_geometry_draw_indirect *body = (struct wmtcmd_render_dxmt_geometry_draw_indirect *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-                        offset:body->indirect_args_offset
-                       atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->indirect_args_buffer, body->indirect_args_offset, SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
                                  indirectBufferOffset:body->dispatch_args_offset
                           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
                             threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->imm_draw_arguments
-                        offset:0
-                       atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       break;
     }
     case WMTRenderCommandDXMTGeometryDrawIndexedIndirect: {
@@ -1570,26 +1759,20 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
         break;
       struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *body =
           (struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
-                        offset:body->index_buffer_offset
-                       atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-                        offset:body->indirect_args_offset
-                       atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->index_buffer, body->index_buffer_offset, SM50_BINDING_INDEX_INDEX_BUFFER);
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->indirect_args_buffer, body->indirect_args_offset, SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
                                  indirectBufferOffset:body->dispatch_args_offset
                           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
                             threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->imm_draw_arguments
-                        offset:0
-                       atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       break;
     }
     case WMTRenderCommandDXMTTessellationMeshDraw: {
       if (!pso_valid)
         break;
       struct wmtcmd_render_dxmt_tessellation_mesh_draw *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw *)next;
-      [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER_OFFSET(encoder, state.obuf, setObjectBufferOffset, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, 1)
           threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
             threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -1600,10 +1783,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
         break;
       struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed *body =
           (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
-                        offset:body->index_buffer_offset
-                       atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
-      [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->index_buffer, body->index_buffer_offset, SM50_BINDING_INDEX_INDEX_BUFFER);
+      WMT_RENDER_SET_BUFFER_OFFSET(encoder, state.obuf, setObjectBufferOffset, body->draw_arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, 1)
           threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
             threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -1614,16 +1795,12 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       if (!pso_valid)
         break;
       struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-                        offset:body->indirect_args_offset
-                       atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->indirect_args_buffer, body->indirect_args_offset, SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
                                  indirectBufferOffset:body->dispatch_args_offset
                           threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
                             threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->imm_draw_arguments
-                        offset:0
-                       atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       break;
     }
     case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect: {
@@ -1631,19 +1808,13 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
         break;
       struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect *body =
           (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect *)next;
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
-                        offset:body->index_buffer_offset
-                       atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
-                        offset:body->indirect_args_offset
-                       atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->index_buffer, body->index_buffer_offset, SM50_BINDING_INDEX_INDEX_BUFFER);
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->indirect_args_buffer, body->indirect_args_offset, SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
                                  indirectBufferOffset:body->dispatch_args_offset
                           threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
                             threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
-      [encoder setObjectBuffer:(id<MTLBuffer>)body->imm_draw_arguments
-                        offset:0
-                       atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      WMT_RENDER_SET_BUFFER(encoder, state.obuf, setObjectBuffer, setObjectBufferOffset, body->imm_draw_arguments, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
       break;
     }
     case WMTRenderCommandUpdateFence: {
@@ -1662,7 +1833,11 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
         struct WMTViewport src;
         MTLViewport dst;
       } u = {.src = body->viewport};
+      if (state.has_viewport && memcmp(&state.viewport, &u.dst, sizeof(MTLViewport)) == 0)
+        break;
       [encoder setViewport:u.dst];
+      state.viewport = u.dst;
+      state.has_viewport = true;
       break;
     }
     case WMTRenderCommandSetScissorRect: {
@@ -1671,7 +1846,11 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
         struct WMTScissorRect src;
         MTLScissorRect dst;
       } u = {.src = body->scissor_rect};
+      if (state.has_scissor && memcmp(&state.scissor, &u.dst, sizeof(MTLScissorRect)) == 0)
+        break;
       [encoder setScissorRect:u.dst];
+      state.scissor = u.dst;
+      state.has_scissor = true;
       break;
     }
     case WMTRenderCommandDispatchThreadsPerTile: {
@@ -1683,6 +1862,16 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       struct wmtcmd_render_executecommands *body = (struct wmtcmd_render_executecommands *)next;
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                              withRange:NSMakeRange(body->location, body->length)];
+      state.pso = 0;
+      state.has_dsso = false;
+      state.has_viewport = false;
+      state.has_scissor = false;
+      for (unsigned i = 0; i < 31; i++) {
+        state.vbuf[i].valid = false;
+        state.fbuf[i].valid = false;
+        state.mbuf[i].valid = false;
+        state.obuf[i].valid = false;
+      }
       break;
     }
     case WMTRenderCommandEndEncoding: {
@@ -1694,6 +1883,9 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   }
   return STATUS_SUCCESS;
 }
+
+#undef WMT_RENDER_SET_BUFFER
+#undef WMT_RENDER_SET_BUFFER_OFFSET
 
 static NTSTATUS
 _MTLTexture_pixelFormat(void *obj) {
@@ -3622,10 +3814,12 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
 
     params->ret_cache_hit = 0;
     params->ret_error = 0;
-    struct wmt_qos_scope qos = wmt_qos_enter_low_priority(g_wmt_low_priority_compile != 0);
+    bool low_priority = g_wmt_low_priority_compile != 0;
+    struct wmt_qos_scope qos = wmt_qos_enter_low_priority(low_priority);
     MTLPipelineOption options = MTLPipelineOptionNone;
     bool has_lookup_archives = false;
     bool archive_hit = false;
+    wmt_live_pso_begin(low_priority);
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15, *)) {
       has_lookup_archives = info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr;
@@ -3643,6 +3837,7 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
                                                  error:&probe_err];
         }
         if (hit_pso) {
+          wmt_live_pso_end(low_priority);
           params->ret_pso = (obj_handle_t)hit_pso;
           params->ret_cache_hit = 1;
           params->ret_error = 0;
@@ -3660,6 +3855,7 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
                                                                                                     options:options
                                                                                                  reflection:nil
                                                                                                       error:&err];
+    wmt_live_pso_end(low_priority);
     params->ret_error = (obj_handle_t)[err retain];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15, *)) {
@@ -3672,6 +3868,7 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
         id<MTLBinaryArchive> archive = [(id<MTLBinaryArchive>)info->binary_archive_for_serialization retain];
         dispatch_async(wmt_binary_archive_queue(), ^{
           @autoreleasepool {
+            wmt_live_pso_wait_idle();
             NSError *archive_err = nil;
             if ([archive addTileRenderPipelineFunctionsWithDescriptor:desc_copy error:&archive_err]) {
               wmt_mark_binary_archive_dirty(archive);

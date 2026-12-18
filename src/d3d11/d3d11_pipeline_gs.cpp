@@ -84,6 +84,13 @@ public:
     *pPipeline = {state_mesh_};
   }
 
+  bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+    if (!ready_.load(std::memory_order_acquire))
+      return false;
+    *pPipeline = {state_mesh_};
+    return true;
+  }
+
   ThreadpoolWork *RunThreadpoolWork() {
 
     WMT::Reference<WMT::Error> err;
@@ -153,12 +160,14 @@ public:
     obj_handle_t lookup_archive = 0;
     AttachBinaryArchives(info, archive_sink_, lookup_archive);
 
-    state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    bool cache_hit = false;
+    state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
 
     if (state_mesh_ == nullptr) {
       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
       if (DropIntegerColorWrites(info, num_rtvs, 0, 0, true)) {
-        state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+        cache_hit = false;
+        state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
         if (state_mesh_ != nullptr)
           WARN("Created mesh PSO with writes to integer color attachment(s) dropped");
         else
@@ -167,7 +176,7 @@ public:
       if (state_mesh_ == nullptr)
         return this;
     }
-    if (archive_sink_)
+    if (!cache_hit && archive_sink_)
       archive_sink_->notifyCompiled();
     return this;
   }
@@ -175,7 +184,7 @@ public:
   bool GetIsDone() { return ready_; }
 
   void SetIsDone(bool state) {
-    ready_.store(state);
+    ready_.store(state, std::memory_order_release);
     ready_.notify_all();
   }
 

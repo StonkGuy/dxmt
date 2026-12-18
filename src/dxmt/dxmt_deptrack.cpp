@@ -270,19 +270,42 @@ FenceLocalityCheck::collectAndSimplifyWaits(FenceSet strong_fences, EncoderId id
   FenceSet minimal_fences;
   FenceSet accessible_fences;
 
-  constexpr auto start_offset = kParityLane == 1 ? 0 : 1;
+  static_assert(kParity == 4 && kLane == 64);
+  if (!full_fences.empty()) {
+    FenceSet work(full_fences);
+    const unsigned id_mod = static_cast<unsigned>(id % kParityLane);
+    const unsigned p = id_mod >> kLog2Lane;
+    const unsigned l = id_mod & kLaneMask;
 
-  for (auto offset = start_offset; offset < kParityLane; offset++) {
-    EncoderId prev_encoder_id = id - offset;
+    const uint64_t low_mask = l ? ((1ull << l) - 1ull) : 0ull;
+    const uint64_t high_mask = l < 63 ? (~0ull << (l + 1)) : 0ull;
 
-    if (full_fences.test(prev_encoder_id) && !accessible_fences.testAndSet(prev_encoder_id))
-      minimal_fences.set(prev_encoder_id);
-    if (accessible_fences.test(prev_encoder_id))
-      accessible_fences.merge(summary_[prev_encoder_id % kParityLane]);
-    if (accessible_fences.contains(full_fences))
-      break;
+    const unsigned seg_words[5] = {p, (p + 3u) & 3u, (p + 2u) & 3u, (p + 1u) & 3u, p};
+    const uint64_t seg_masks[5] = {low_mask, ~0ull, ~0ull, ~0ull, high_mask};
+
+    for (unsigned s = 0; s < 5; ++s) {
+      const unsigned w = seg_words[s];
+      uint64_t seg_mask = seg_masks[s];
+      uint64_t pending = work.word(w) & seg_mask;
+      while (pending) {
+        const unsigned lane = 63u - static_cast<unsigned>(__builtin_clzll(pending));
+        const EncoderId prev_encoder_id = w * kLane + lane;
+        seg_mask &= (1ull << lane) - 1ull;
+
+        if (full_fences.test(prev_encoder_id) && !accessible_fences.testAndSet(prev_encoder_id))
+          minimal_fences.set(prev_encoder_id);
+
+        const FenceSet &summary = summary_[prev_encoder_id];
+        accessible_fences.merge(summary);
+        if (accessible_fences.contains(full_fences))
+          goto done;
+        work.merge(summary);
+        pending = work.word(w) & seg_mask;
+      }
+    }
   }
 
+done:
   summary_[id % kParityLane] = full_fences;
 
   if (implicit_pre_raster_wait)

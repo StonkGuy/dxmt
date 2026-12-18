@@ -116,12 +116,14 @@ public:
     obj_handle_t lookup_archive = 0;
     AttachBinaryArchives(info, archive_sink_, lookup_archive);
 
-    state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    bool cache_hit = false;
+    state_ = device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
 
     if (state_ == nullptr) {
       ERR("Failed to create PSO: ", err.description().getUTF8String());
       if (DropIntegerColorWrites(info, num_rtvs, 0, 0, true)) {
-        state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+        cache_hit = false;
+        state_ = device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
         if (state_ != nullptr)
           WARN("Created PSO with writes to integer color attachment(s) dropped");
         else
@@ -130,7 +132,7 @@ public:
       if (state_ == nullptr)
         return this;
     }
-    if (archive_sink_)
+    if (!cache_hit && archive_sink_)
       archive_sink_->notifyCompiled();
 
     TRACE("Compiled 1 PSO");
@@ -148,7 +150,7 @@ public:
   bool GetIsDone() { return ready_; }
 
   void SetIsDone(bool state) {
-    ready_.store(state);
+    ready_.store(state, std::memory_order_release);
     ready_.notify_all();
   }
 
@@ -220,13 +222,14 @@ public:
     obj_handle_t lookup_archive = 0;
     AttachBinaryArchives(info, archive_sink_, lookup_archive);
 
-    state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+    bool cache_hit = false;
+    state_ = device_->GetMTLDevice().newComputePipelineState(info, err, &cache_hit);
 
     if (!state_) {
       ERR("Failed to create compute PSO: ", err.description().getUTF8String());
       return this;
     }
-    if (archive_sink_)
+    if (!cache_hit && archive_sink_)
       archive_sink_->notifyCompiled();
 
     TRACE("Compiled 1 PSO");
@@ -242,7 +245,7 @@ public:
   bool GetIsDone() { return ready_; }
 
   void SetIsDone(bool state) {
-    ready_.store(state);
+    ready_.store(state, std::memory_order_release);
     ready_.notify_all();
   }
 

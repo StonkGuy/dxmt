@@ -113,6 +113,14 @@ public:
                   hull_reflection.ThreadsPerPatch};
   }
 
+  bool TryGetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
+    if (!ready_.load(std::memory_order_acquire))
+      return false;
+    *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
+                  hull_reflection.ThreadsPerPatch};
+    return true;
+  }
+
   ThreadpoolWork *RunThreadpoolWork() {
 
     WMT::Reference<WMT::Error> err;
@@ -193,25 +201,27 @@ public:
     obj_handle_t lookup_archive = 0;
     AttachBinaryArchives(info, archive_sink_, lookup_archive);
 
+    bool cache_hit = false;
     {
       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
       state_rasterization_ =
-          device_->GetMTLDevice().newRenderPipelineState(info, err);
+          device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
     }
     if (state_rasterization_ == nullptr) {
       ERR("Failed to create tessellation raster PSO: ",
           err.description().getUTF8String());
       if (DropIntegerColorWrites(info, num_rtvs, 0, 0, true)) {
+        cache_hit = false;
         std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
         state_rasterization_ =
-            device_->GetMTLDevice().newRenderPipelineState(info, err);
+            device_->GetMTLDevice().newRenderPipelineState(info, err, &cache_hit);
         if (state_rasterization_ != nullptr)
           WARN("Created tessellation raster PSO with writes to integer color attachment(s) dropped");
         else
           ERR("Tessellation PSO retry without integer color writes also failed: ", err.description().getUTF8String());
       }
     }
-    if (state_rasterization_ != nullptr && archive_sink_) {
+    if (state_rasterization_ != nullptr && !cache_hit && archive_sink_) {
       archive_sink_->notifyCompiled();
     }
 
@@ -221,7 +231,7 @@ public:
   bool GetIsDone() { return ready_; }
 
   void SetIsDone(bool state) {
-    ready_.store(state);
+    ready_.store(state, std::memory_order_release);
     ready_.notify_all();
   }
 

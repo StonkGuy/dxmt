@@ -4,6 +4,10 @@
 
 #include <windows.h>
 
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
+
 #include "log/log.hpp"
 
 #define THREAD_PRIORITY_TIME_CRITICAL 15
@@ -17,8 +21,12 @@ inline HANDLE GetCurrentProcess() {
 }
 
 inline HANDLE GetCurrentThread() {
+#ifdef __APPLE__
+  return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(-2));
+#else
   dxmt::Logger::warn("GetCurrentThread not implemented.");
   return nullptr;
+#endif
 }
 
 inline DWORD GetCurrentProcessId() {
@@ -33,8 +41,31 @@ inline BOOL ProcessIdToSessionId(DWORD pid, DWORD *id) {
 }
 
 inline BOOL SetThreadPriority(HANDLE hThread, int nPriority) {
+#ifdef __APPLE__
+  if (hThread != GetCurrentThread())
+    return FALSE;
+  qos_class_t qos = QOS_CLASS_DEFAULT;
+  switch (nPriority) {
+  case THREAD_PRIORITY_TIME_CRITICAL:
+    qos = QOS_CLASS_USER_INTERACTIVE;
+    break;
+  case THREAD_PRIORITY_ABOVE_NORMAL:
+    qos = QOS_CLASS_USER_INITIATED;
+    break;
+  case THREAD_PRIORITY_NORMAL:
+    qos = QOS_CLASS_DEFAULT;
+    break;
+  case THREAD_PRIORITY_BELOW_NORMAL:
+    qos = QOS_CLASS_UTILITY;
+    break;
+  default:
+    return FALSE;
+  }
+  return pthread_set_qos_class_self_np(qos, 0) == 0 ? TRUE : FALSE;
+#else
   dxmt::Logger::warn("SetThreadPriority not implemented.");
   return FALSE;
+#endif
 }
 
 inline HANDLE GetModuleHandle(LPCSTR lpModuleName) {

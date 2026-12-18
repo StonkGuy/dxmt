@@ -92,6 +92,7 @@ DeferredContextBase::DiscardDynamicBuffer(Rc<DynamicBuffer> &dynamic, ID3D11Reso
       ctx_state.current_cmdlist->used_dynamic_buffers[allocation_id].suballocation = suballocation;
       EmitST([allocation, sub = suballocation](ArgumentEncodingContext &enc) mutable {
         allocation->useSuballocation(sub);
+        enc.invalidateRenderArgbufBindings();
       });
       return;
     }
@@ -111,6 +112,7 @@ DeferredContextBase::DiscardDynamicBuffer(Rc<DynamicBuffer> &dynamic, ID3D11Reso
   EmitST([allocation = new_allocation, buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
     allocation->useSuballocation(0);
     auto _ = buffer->rename(forward_rc(allocation));
+    enc.invalidateRenderArgbufBindings();
   });
 }
 
@@ -176,6 +178,7 @@ public:
         ctx_state.current_cmdlist->used_dynamic_buffers[allocation_id].suballocation = suballocation;
         EmitST([allocation, sub = suballocation](ArgumentEncodingContext &enc) mutable {
           allocation->useSuballocation(sub);
+          enc.invalidateRenderArgbufBindings();
         });
         return allocation->mappedMemory(suballocation);
       }
@@ -197,6 +200,7 @@ public:
     EmitST([allocation = new_allocation, buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
       allocation->useSuballocation(0);
       auto _ = buffer->rename(forward_rc(allocation));
+      enc.invalidateRenderArgbufBindings();
     });
     return new_allocation->mappedMemory(0);
   }
@@ -274,6 +278,7 @@ public:
         ctx_state.current_cmdlist->used_dynamic_lineartextures.push_back({dynamic, new_allocation, false});
         EmitST([allocation = new_allocation, texture = Rc(dynamic->texture)](ArgumentEncodingContext &enc) mutable {
           auto _ = texture->rename(forward_rc(allocation));
+          enc.invalidateRenderArgbufBindings();
         });
 
         pMappedResource->pData = new_allocation->mappedMemory;

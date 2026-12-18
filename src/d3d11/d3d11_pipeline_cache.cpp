@@ -259,7 +259,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   class BinaryArchiveManager final : public PipelineBinaryArchiveSink {
   public:
-    BinaryArchiveManager(WMT::Device mtl_device, WMTMetalVersion metal_version) {
+    BinaryArchiveManager(WMT::Device mtl_device, WMTMetalVersion metal_version) :
+        idle_delay_(std::chrono::seconds(
+            std::max(0, Config::getInstance().getOption<int>("d3d11.binaryArchiveFlushIdleSeconds", 60))
+        )) {
       if (env::getEnvVar("DXMT_SHADER_CACHE") == "0" ||
           env::getEnvVar("DXMT_BINARY_ARCHIVE") == "0" ||
           !Config::getInstance().getOption<bool>("d3d11.binaryArchive", true))
@@ -285,27 +288,28 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
         WMT::Reference<WMT::Error> empty_err;
         serialize_archive = mtl_device.newBinaryArchive(nullptr, empty_err);
       }
-      if (!serialize_archive)
-        return;
-
-      writer_thread_ = dxmt::thread([this]() { writerLoop(); });
-      writer_started_.store(true, std::memory_order_release);
     }
 
     ~BinaryArchiveManager() override {
       shutdown();
     }
 
+    void start(task_scheduler<ThreadpoolWork *> *scheduler) {
+      scheduler_ = scheduler;
+      if (!serialize_archive || idle_delay_.count() <= 0)
+        return;
+      if (!writer_started_.exchange(true, std::memory_order_acq_rel)) {
+        writer_thread_ = dxmt::thread([this]() { writerLoop(); });
+      }
+    }
+
     void notifyCompiled() noexcept override {
-      uint32_t pending = pending_count_.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (!serialize_archive)
+      pending_count_.fetch_add(1, std::memory_order_relaxed);
+      if (!serialize_archive || idle_delay_.count() <= 0)
         return;
       std::lock_guard<dxmt::mutex> lock(mutex_);
       last_notify_time_ = std::chrono::steady_clock::now();
-      bool urgent = pending >= kFlushBatch;
-      if (urgent)
-        flush_immediate_ = true;
-      if (!armed_ || urgent) {
+      if (!armed_) {
         armed_ = true;
         flush_requested_ = true;
         cv_.notify_one();
@@ -313,25 +317,20 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     }
 
     void shutdown() {
-      bool expected = true;
-      if (!writer_started_.compare_exchange_strong(expected, false))
-        return;
-      {
-        std::lock_guard<dxmt::mutex> lock(mutex_);
-        stop_ = true;
-        flush_immediate_ = true;
-        flush_requested_ = true;
+      if (writer_started_.exchange(false, std::memory_order_acq_rel)) {
+        {
+          std::lock_guard<dxmt::mutex> lock(mutex_);
+          stop_ = true;
+          flush_requested_ = true;
+        }
+        cv_.notify_one();
+        if (writer_thread_.joinable())
+          writer_thread_.join();
       }
-      cv_.notify_one();
-      if (writer_thread_.joinable())
-        writer_thread_.join();
       flushNow();
     }
 
   private:
-    static constexpr uint32_t kFlushBatch = 128;
-    static constexpr auto kFlushIdleDelay = std::chrono::seconds(5);
-
     void flushNow() {
       if (!serialize_archive || path_.empty())
         return;
@@ -350,14 +349,22 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
           cv_.wait(lock, [this]() { return stop_ || flush_requested_; });
           if (stop_)
             break;
-          while (!stop_ && !flush_immediate_) {
-            auto deadline = last_notify_time_ + kFlushIdleDelay;
-            if (std::chrono::steady_clock::now() >= deadline)
+          for (;;) {
+            if (stop_)
               break;
-            cv_.wait_until(lock, deadline);
+            auto deadline = last_notify_time_ + idle_delay_;
+            auto now = std::chrono::steady_clock::now();
+            if (now < deadline) {
+              cv_.wait_until(lock, deadline);
+              continue;
+            }
+            if (scheduler_ && scheduler_->has_active_high_priority_work()) {
+              cv_.wait_for(lock, std::chrono::seconds(5));
+              continue;
+            }
+            break;
           }
           flush_requested_ = false;
-          flush_immediate_ = false;
           armed_ = false;
           if (stop_)
             break;
@@ -367,6 +374,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     }
 
     std::string path_;
+    std::chrono::seconds idle_delay_;
+    task_scheduler<ThreadpoolWork *> *scheduler_ = nullptr;
     std::atomic<uint32_t> pending_count_{0};
     std::atomic<bool> writer_started_{false};
     dxmt::mutex mutex_;
@@ -374,7 +383,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     dxmt::thread writer_thread_;
     std::chrono::steady_clock::time_point last_notify_time_{};
     bool flush_requested_ = false;
-    bool flush_immediate_ = false;
     bool armed_ = false;
     bool stop_ = false;
   };
@@ -1054,13 +1062,14 @@ public:
           env::getEnvVar("DXMT_SHADER_CACHE") != "0"
       ),
       archive_manager_(pDevice->GetMTLDevice(), pDevice->GetDXMTDevice().metalVersion()),
-      // A title that reports more CPUs than the machine has (Wine's WINE_CPU_TOPOLOGY) would otherwise get twice that
-      // many time-critical compile workers; d3d11.compilerThreads bounds them (0: upstream's twice the CPU count).
+      // A title that reports more CPUs than the machine has (Wine's WINE_CPU_TOPOLOGY) would otherwise get too
+      // many compile workers; d3d11.compilerThreads bounds them (0: auto-capped to [2, 6] on macOS / <=12 CPUs).
       scheduler_(std::max(0, Config::getInstance().getOption<int>("d3d11.compilerThreads", 0))),
       device(pDevice),
       blend_states(pDevice),
       so_layouts(pDevice) {
     SetLowPriorityCompileHook(&WMTSetLowPriorityCompile);
+    archive_manager_.start(&scheduler_);
     if (prewarm_enabled_) {
       std::string catalog_path = resolveCatalogPath(pDevice->GetDXMTDevice().metalVersion());
       if (!catalog_path.empty()) {

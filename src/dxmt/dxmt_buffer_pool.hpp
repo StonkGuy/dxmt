@@ -63,8 +63,8 @@ template <
     typename ResidencyTracker = typename detail::DefaultBufferPoolResidencyTracker<BufferRef>::type>
 class BufferPool {
 public:
-  static constexpr size_t kMaxEntries = 32;
-  static constexpr size_t kMaxTotalBytes = 32 * 1024 * 1024;
+  static constexpr size_t kMaxEntries = 64;
+  static constexpr size_t kMaxTotalBytes = 64 * 1024 * 1024;
   static constexpr size_t kMaxEntryBytes = 16 * 1024 * 1024;
   /* MTLResourceStorageMode bits of MTLResourceOptions (WMTResourceStorageModeShared == 0) */
   static constexpr uint64_t kStorageModeMask = 0xf0;

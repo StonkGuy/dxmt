@@ -157,6 +157,7 @@ CommandQueue::~CommandQueue() {
   finishThread.join();
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
     auto &chunk = chunks[i];
+    initializer.retireBatch(chunk.init_batch);
     chunk.reset();
   };
   argument_encoding_ctx.clearState(true);
@@ -198,7 +199,7 @@ CommandQueue::CommitCurrentChunk() {
   chunk.chunk_event_id = pending_chunk_event_id_ ? pending_chunk_event_id_ : GetNextEventSeqId();
   pending_chunk_event_id_ = 0;
   chunk.frame_ = frame_count;
-  chunk.resource_initializer_event_id = initializer.flushToWait();
+  chunk.init_batch = initializer.takePendingBatch();
   statistics.command_buffer_count++;
 #if ASYNC_ENCODING
   ready_for_encode.fetch_add(1, std::memory_order_release);
@@ -251,8 +252,12 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
 
   auto cmdbuf = commandQueue.commandBuffer();
   chunk.attached_cmdbuf = cmdbuf;
-  if (chunk.resource_initializer_event_id) {
-    cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
+  if (chunk.init_batch.upload_queue_wait_seq_id) {
+    cmdbuf.encodeWaitForEvent(initializer.event(), chunk.init_batch.upload_queue_wait_seq_id);
+  }
+  if (!chunk.init_batch.empty()) {
+    initializer.encodeBatch(chunk.init_batch, cmdbuf);
+    this->argument_encoding_ctx.barrierOnQueue(cmdbuf);
   }
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
   if (residency_set.ptr()) {
@@ -310,6 +315,7 @@ CommandQueue::WaitForFinishThread() {
     if (chunk.signal_frame_latency_fence_ != ~0ull)
       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
 
+    initializer.retireBatch(chunk.init_batch);
     chunk.reset();
     cpu_coherent.signal(internal_seq);
     auto remaining = chunk_ongoing.fetch_sub(1, std::memory_order_release) - 1;
@@ -328,7 +334,8 @@ CommandQueue::WaitForFinishThread() {
   return 0;
 }
 
-void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {
+void
+CommandQueue::RetainSlow(uint64_t seq, Allocation *allocation) {
   auto &chunk = chunks[seq % kCommandChunkCount];
   auto &tracker = chunk.ref_tracker;
   constexpr size_t block_size = decltype(reftracker_storage_allocator)::block_size;
@@ -340,6 +347,6 @@ void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {
     }
     tracker.addStorage(temp_buffer.ptr, block_size);
   }
-};
+}
 
 } // namespace dxmt

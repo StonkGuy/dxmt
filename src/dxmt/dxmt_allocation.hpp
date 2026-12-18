@@ -34,8 +34,12 @@ enum class ResidencyHint : uint8_t {
 
 class Allocation {
 public:
-  void incRef();
-  void decRef();
+  void
+  incRef() noexcept {
+    refcount_.fetch_add(1u, std::memory_order_relaxed);
+  }
+
+  void decRef() noexcept;
 
   bool
   checkRetained(uint64_t seq_id) {
@@ -191,13 +195,42 @@ private:
 
 class AllocationRefTracking {
 public:
-  AllocationRefTracking();
+  AllocationRefTracking() noexcept {
+    chunk_placed.next_chunk = nullptr;
+    chunk_placed.size = 0;
+    chunk_placed.capacity = std::size(chunk_placed.allocations);
+    chunk_last = reinterpret_cast<RefAddChunk<> *>(&chunk_placed);
+  }
 
-  bool track(Allocation *allocation);
+  AllocationRefTracking(const AllocationRefTracking &) = delete;
+  AllocationRefTracking &operator=(const AllocationRefTracking &) = delete;
+
+  AllocationRefTracking(AllocationRefTracking &&other) noexcept {
+    moveFrom(other);
+  }
+
+  AllocationRefTracking &
+  operator=(AllocationRefTracking &&other) noexcept {
+    if (this != &other) {
+      clear();
+      moveFrom(other);
+    }
+    return *this;
+  }
+
+  inline bool
+  track(Allocation *allocation) noexcept {
+    if (unlikely(chunk_last->capacity <= chunk_last->size))
+      return false;
+    dxmt::Allocation **list = std::launder(chunk_last->allocations);
+    allocation->incRef();
+    list[chunk_last->size++] = allocation;
+    return true;
+  }
 
   void addStorage(void *ptr, size_t length);
 
-  void clear();
+  void clear() noexcept;
 
 private:
   template <size_t Size = 1> struct RefAddChunk {
@@ -206,6 +239,25 @@ private:
     size_t size;
     Allocation *allocations[Size];
   };
+
+  void
+  moveFrom(AllocationRefTracking &other) noexcept {
+    chunk_placed.next_chunk = other.chunk_placed.next_chunk;
+    chunk_placed.capacity = other.chunk_placed.capacity;
+    chunk_placed.size = other.chunk_placed.size;
+    for (size_t i = 0; i < other.chunk_placed.size; i++) {
+      chunk_placed.allocations[i] = other.chunk_placed.allocations[i];
+    }
+    if (other.chunk_last == reinterpret_cast<RefAddChunk<> *>(&other.chunk_placed)) {
+      chunk_last = reinterpret_cast<RefAddChunk<> *>(&chunk_placed);
+    } else {
+      chunk_last = other.chunk_last;
+    }
+    other.chunk_placed.next_chunk = nullptr;
+    other.chunk_placed.size = 0;
+    other.chunk_last = reinterpret_cast<RefAddChunk<> *>(&other.chunk_placed);
+  }
+
   RefAddChunk<29> chunk_placed;
   RefAddChunk<> *chunk_last = nullptr;
 };

@@ -47,6 +47,7 @@ dxmt_wait_status dxmt_event_wait(void* handle, uint64_t timeout_ns);
 #define DXMT_SHARED_HANDLE_VERSION_V3 3u
 #define DXMT_SHARED_FLAG_IOSURFACE    (1u << 0)
 #define DXMT_SHARED_FLAG_SHARED_EVENT (1u << 1)
+#define DXMT_SHARED_FLAG_SHARED_TEXTURE_HANDLE (1u << 2)
 
 typedef struct dxmt_shared_texture_handle {
     uint32_t magic;         /* DXMT_SHARED_TEXTURE_MAGIC */

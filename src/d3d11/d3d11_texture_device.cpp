@@ -496,14 +496,23 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
       bool force_linear =
           (finalDesc.MiscFlags & kNptMiscLinearExport) != 0 || env::getEnvVar("DXMT_NATIVE_SHARED_LINEAR") == "1";
       if (!force_linear) {
-        Rc<Texture> iosurf_texture;
-        Rc<TextureAllocation> iosurf_allocation;
+        Rc<Texture> shared_texture;
+        Rc<TextureAllocation> shared_allocation;
         shm_texture_pod_v3 pod_v3;
-        if (SUCCEEDED(AllocateIOSurfaceTexture2D(
-                pDevice, finalDesc, info, 0, iosurf_texture, iosurf_allocation, pod_v3
-            ))) {
-          texture = std::move(iosurf_texture);
-          initialize(std::move(iosurf_allocation));
+        bool allocated = false;
+        if (finalDesc.CPUAccessFlags == 0) {
+          allocated = SUCCEEDED(AllocateSharedTexture2D(
+              pDevice, finalDesc, info, 0, shared_texture, shared_allocation, pod_v3
+          ));
+        }
+        if (!allocated) {
+          allocated = SUCCEEDED(AllocateIOSurfaceTexture2D(
+              pDevice, finalDesc, info, 0, shared_texture, shared_allocation, pod_v3
+          ));
+        }
+        if (allocated) {
+          texture = std::move(shared_texture);
+          initialize(std::move(shared_allocation));
           *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
               ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pod_v3, pDevice))
           );
@@ -665,7 +674,8 @@ ImportSharedTextureInternal(
   if (hSharedKeyedMutex & 0xc0000000)
     keyed_mutex = KeyedMutex::import(pDevice->GetMTLDevice(), hSharedKeyedMutex);
 
-  Com<DeviceTexture<tag>> device_texture = (ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(keyed_mutex), pDevice)));
+  Com<DeviceTexture<tag>> device_texture =
+      new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(keyed_mutex), pDevice);
   return device_texture->QueryInterface(riid, ppTexture);
 }
 
@@ -730,14 +740,18 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
   Rc<TextureAllocation> allocation;
   if (pod_v3 && pod_v3->iosurface_mach_port != 0) {
     shm_texture_pod_v3 own_pod_v3;
-    HRESULT hr = AllocateIOSurfaceTexture2D(
-        pDevice, finalDesc, info, pod_v3->iosurface_mach_port, texture, allocation, own_pod_v3
-    );
+    HRESULT hr = (pod_v3->flags & DXMT_SHARED_FLAG_SHARED_TEXTURE_HANDLE)
+                     ? AllocateSharedTexture2D(
+                           pDevice, finalDesc, info, pod_v3->iosurface_mach_port, texture, allocation, own_pod_v3
+                       )
+                     : AllocateIOSurfaceTexture2D(
+                           pDevice, finalDesc, info, pod_v3->iosurface_mach_port, texture, allocation, own_pod_v3
+                       );
     if (FAILED(hr))
       return hr;
     texture->rename(std::move(allocation));
     Com<DeviceTexture<tag_texture_2d>> device_texture =
-        ref(new DeviceTexture<tag_texture_2d>(&finalDesc, std::move(texture), own_pod_v3, pDevice));
+        new DeviceTexture<tag_texture_2d>(&finalDesc, std::move(texture), own_pod_v3, pDevice);
     return device_texture->QueryInterface(riid, ppTexture);
   }
 
@@ -751,7 +765,7 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
   texture->rename(std::move(allocation));
 
   Com<DeviceTexture<tag_texture_2d>> device_texture =
-      ref(new DeviceTexture<tag_texture_2d>(&finalDesc, std::move(texture), own_pod, pDevice));
+      new DeviceTexture<tag_texture_2d>(&finalDesc, std::move(texture), own_pod, pDevice);
   return device_texture->QueryInterface(riid, ppTexture);
 }
 

@@ -420,48 +420,12 @@ public:
     track<stage>(tracker, flags);
   }
 
-public:
-  template<PipelineStage stage = PipelineStage::Compute>
-  std::pair<BufferAllocation *, uint64_t>
-  access(Rc<Buffer> const &buffer, unsigned offset, unsigned length, int flags) {
-    auto allocation = buffer->current();
-    trackBuffer<stage>(allocation, flags);
-    return {allocation, allocation->currentSuballocationOffset()};
-  }
-
-  template<PipelineStage stage = PipelineStage::Compute>
-  std::pair<BufferView const &, uint32_t>
-  access(Rc<Buffer> const &buffer, uint64_t viewId, int flags) {
-    auto allocation = buffer->current();
-    trackBuffer<stage>(allocation, flags);
-    auto &view = buffer->view_(viewId, allocation);
-    return {view, allocation->currentSuballocationOffset(view.suballocation_texel)};
-  }
-
-  template<PipelineStage stage = PipelineStage::Compute>
-  WMT::Texture
-  access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
-    auto allocation = texture->current();
-    retainAllocation(allocation);
-    if (unlikely(!pending_discards_.empty()) && (flags & ResourceAccess::Write))
-      cancelPendingDiscard(allocation, slice, slice + 1, level, level + 1);
-    if (unlikely(!allocation->pendingStores.empty()) && (flags & (ResourceAccess::Read | ResourceAccess::Write)))
-      invalidatePendingStoreOnAccess(allocation, slice, slice + 1, level, level + 1, 3);
-    if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
-      if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
-        track<stage>(allocation->fenceTrackers[0], flags);
-      } else {
-        auto &tracker = allocation->fenceTrackers[slice * allocation->descriptor->miplevelCount() + level];
-        track<stage>(tracker, flags);
-      }
-    }
-    return allocation->texture();
-  }
-
-  template<PipelineStage stage = PipelineStage::Compute>
+  template<PipelineStage stage>
   TextureView &
-  access(Rc<Texture> const &texture, uint64_t viewId, int flags) {
+  accessTextureView(Rc<Texture> const &texture, uint64_t viewId, int flags, bool mark_non_resolve_read) {
     assert(viewId);
+    if (mark_non_resolve_read && (flags & ResourceAccess::Read) && texture->sampleCount() > 1)
+      texture->markNonResolveRead();
     auto allocation = texture->current();
     retainAllocation(allocation);
     auto &view = texture->view(viewId, allocation);
@@ -487,6 +451,58 @@ public:
       }
     }
     return view;
+  }
+
+public:
+  template<PipelineStage stage = PipelineStage::Compute>
+  std::pair<BufferAllocation *, uint64_t>
+  access(Rc<Buffer> const &buffer, unsigned offset, unsigned length, int flags) {
+    auto allocation = buffer->current();
+    trackBuffer<stage>(allocation, flags);
+    return {allocation, allocation->currentSuballocationOffset()};
+  }
+
+  template<PipelineStage stage = PipelineStage::Compute>
+  std::pair<BufferView const &, uint32_t>
+  access(Rc<Buffer> const &buffer, uint64_t viewId, int flags) {
+    auto allocation = buffer->current();
+    trackBuffer<stage>(allocation, flags);
+    auto &view = buffer->view_(viewId, allocation);
+    return {view, allocation->currentSuballocationOffset(view.suballocation_texel)};
+  }
+
+  template<PipelineStage stage = PipelineStage::Compute>
+  WMT::Texture
+  access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
+    if ((flags & ResourceAccess::Read) && texture->sampleCount() > 1)
+      texture->markNonResolveRead();
+    auto allocation = texture->current();
+    retainAllocation(allocation);
+    if (unlikely(!pending_discards_.empty()) && (flags & ResourceAccess::Write))
+      cancelPendingDiscard(allocation, slice, slice + 1, level, level + 1);
+    if (unlikely(!allocation->pendingStores.empty()) && (flags & (ResourceAccess::Read | ResourceAccess::Write)))
+      invalidatePendingStoreOnAccess(allocation, slice, slice + 1, level, level + 1, 3);
+    if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+      if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+        track<stage>(allocation->fenceTrackers[0], flags);
+      } else {
+        auto &tracker = allocation->fenceTrackers[slice * allocation->descriptor->miplevelCount() + level];
+        track<stage>(tracker, flags);
+      }
+    }
+    return allocation->texture();
+  }
+
+  template<PipelineStage stage = PipelineStage::Compute>
+  TextureView &
+  access(Rc<Texture> const &texture, uint64_t viewId, int flags) {
+    return accessTextureView<stage>(texture, viewId, flags, true);
+  }
+
+  template<PipelineStage stage = PipelineStage::Pixel>
+  TextureView &
+  accessRenderAttachment(Rc<Texture> const &texture, uint64_t viewId, int flags) {
+    return accessTextureView<stage>(texture, viewId, flags, false);
   }
 
   bool
@@ -563,6 +579,8 @@ public:
   template <PipelineStage stage>
   void
   bindTexture(unsigned slot, Rc<Texture> &&texture, uint64_t viewId) noexcept {
+    if (texture && texture->sampleCount() > 1)
+      texture->markNonResolveRead();
     unsigned idx = slot + kSRVBindings * unsigned(stage);
     auto &entry = resview_[idx];
     if (unlikely(entry.buffer.ptr() != nullptr))
@@ -1250,6 +1268,8 @@ inline void
 ArgumentEncodingContext::bindOutputTexture<PipelineStage::Compute>(
     unsigned slot, Rc<Texture> &&texture, uint64_t viewId
 ) noexcept {
+  if (texture && texture->sampleCount() > 1)
+    texture->markNonResolveRead();
   auto &entry = cs_uav_[slot];
   if (unlikely(entry.buffer.ptr() != nullptr))
     entry.buffer = nullptr;
@@ -1264,6 +1284,8 @@ inline void
 ArgumentEncodingContext::bindOutputTexture<PipelineStage::Pixel>(
     unsigned slot, Rc<Texture> &&texture, uint64_t viewId
 ) noexcept {
+  if (texture && texture->sampleCount() > 1)
+    texture->markNonResolveRead();
   auto &entry = om_uav_[slot];
   if (unlikely(entry.buffer.ptr() != nullptr))
     entry.buffer = nullptr;

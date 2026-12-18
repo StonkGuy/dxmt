@@ -328,6 +328,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
           writer_thread_.join();
       }
       flushNow();
+      WMT::BinaryArchive::flushQueue();
     }
 
   private:

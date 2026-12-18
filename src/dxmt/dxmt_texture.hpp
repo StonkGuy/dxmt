@@ -441,6 +441,41 @@ public:
   /** marks the texture pending if a view in `format` needs pixel-format-view usage it does not have yet */
   void requirePixelFormatView(WMTPixelFormat format);
 
+  void
+  markNonResolveRead() noexcept {
+    ever_non_resolve_read_.store(true, std::memory_order_relaxed);
+    clear_resolve_streak_.store(0u, std::memory_order_relaxed);
+    last_clear_resolve_frame_.store(UINT64_MAX, std::memory_order_relaxed);
+  }
+
+  bool
+  everNonResolveRead() const noexcept {
+    return ever_non_resolve_read_.load(std::memory_order_relaxed);
+  }
+
+  uint32_t
+  clearResolveStreak() const noexcept {
+    return clear_resolve_streak_.load(std::memory_order_relaxed);
+  }
+
+  uint32_t
+  incrementClearResolveStreak(uint64_t frame_id) noexcept {
+    uint32_t cur = clear_resolve_streak_.load(std::memory_order_relaxed);
+    if (last_clear_resolve_frame_.load(std::memory_order_relaxed) == frame_id)
+      return cur;
+    last_clear_resolve_frame_.store(frame_id, std::memory_order_relaxed);
+    if (cur < UINT32_MAX)
+      ++cur;
+    clear_resolve_streak_.store(cur, std::memory_order_relaxed);
+    return cur;
+  }
+
+  void
+  resetClearResolveStreak() noexcept {
+    clear_resolve_streak_.store(0u, std::memory_order_relaxed);
+    last_clear_resolve_frame_.store(UINT64_MAX, std::memory_order_relaxed);
+  }
+
   Texture(const WMTTextureInfo &info, WMT::Device device);
 
   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
@@ -464,6 +499,9 @@ private:
   static constexpr uint8_t kPixelFormatViewPromoted = 2;
   bool defer_pixel_format_view_ = false;
   std::atomic<uint8_t> pixel_format_view_state_ = {kPixelFormatViewNone};
+  std::atomic<bool> ever_non_resolve_read_ = {false};
+  std::atomic<uint32_t> clear_resolve_streak_ = {0u};
+  std::atomic<uint64_t> last_clear_resolve_frame_ = {UINT64_MAX};
 
   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
   dxmt::shared_mutex mutex_;

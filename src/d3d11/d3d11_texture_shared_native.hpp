@@ -56,6 +56,12 @@ HRESULT AllocateIOSurfaceTexture2D(
     shm_texture_pod_v3 &out_pod
 );
 
+HRESULT AllocateSharedTexture2D(
+    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info,
+    uint32_t import_mach_port, Rc<Texture> &out_texture, Rc<TextureAllocation> &out_allocation,
+    shm_texture_pod_v3 &out_pod
+);
+
 } // namespace dxmt
 
 #endif /* !_WIN32 */

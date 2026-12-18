@@ -3,10 +3,12 @@
 #include "d3d11_texture_shared_native.hpp"
 #include "d3d11_resource.hpp"
 #include "dxmt_format.hpp"
+#include "util_env.hpp"
 
 #include <cstdint>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -304,6 +306,93 @@ AllocateIOSurfaceTexture2D(
   out_pod.iosurface_mach_port = static_cast<uint32_t>(allocation->machPort);
   out_pod.shared_event_mach_port = 0;
   out_pod.flags = DXMT_SHARED_FLAG_IOSURFACE;
+
+  out_texture = std::move(texture);
+  out_allocation = std::move(allocation);
+  return S_OK;
+}
+
+static bool
+ForceIOSurfaceSharedTextures() {
+  static const bool force = env::getEnvVar("DXMT_SHARED_FORCE_IOSURFACE") == "1";
+  return force;
+}
+
+HRESULT
+AllocateSharedTexture2D(
+    MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info,
+    uint32_t import_mach_port, Rc<Texture> &out_texture, Rc<TextureAllocation> &out_allocation,
+    shm_texture_pod_v3 &out_pod
+) {
+  if (finalDesc.MipLevels != 1 || finalDesc.ArraySize != 1 || finalDesc.SampleDesc.Count != 1 ||
+      (finalDesc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) || finalDesc.CPUAccessFlags != 0 ||
+      (finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
+    return E_FAIL;
+  }
+  MTL_DXGI_FORMAT_DESC format_desc;
+  if (FAILED(MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc)) ||
+      format_desc.PixelFormat == WMTPixelFormatInvalid ||
+      (format_desc.Flag & (MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER))) {
+    return E_FAIL;
+  }
+  if (import_mach_port == 0 && ForceIOSurfaceSharedTextures()) {
+    return E_FAIL;
+  }
+
+  WMTTextureInfo shared_info = info;
+  shared_info.mach_port = 0;
+
+  Rc<Texture> texture = new Texture(shared_info, pDevice->GetMTLDevice());
+  Rc<TextureAllocation> allocation;
+  uint32_t owned_mach_port = 0;
+
+  if (import_mach_port != 0) {
+    allocation = texture->import(static_cast<mach_port_t>(import_mach_port));
+    if (!allocation || !allocation->texture()) {
+      return E_FAIL;
+    }
+    mach_port_t port = static_cast<mach_port_t>(import_mach_port);
+    if (mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1) != KERN_SUCCESS) {
+      return E_FAIL;
+    }
+    owned_mach_port = import_mach_port;
+    allocation->machPort = static_cast<mach_port_t>(owned_mach_port);
+  } else {
+    Flags<TextureAllocationFlag> flags;
+    flags.set(TextureAllocationFlag::Shared);
+    flags.set(TextureAllocationFlag::GpuPrivate);
+    if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
+      flags.set(TextureAllocationFlag::GpuReadonly);
+    if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
+      flags.set(TextureAllocationFlag::ShaderReadonly);
+
+    allocation = texture->allocate(flags);
+    if (!allocation || !allocation->texture() || allocation->machPort == 0) {
+      return E_FAIL;
+    }
+    owned_mach_port = static_cast<uint32_t>(allocation->machPort);
+  }
+
+  out_pod = {};
+  out_pod.base.magic = DXMT_SHARED_TEXTURE_MAGIC;
+  out_pod.base.version = DXMT_SHARED_HANDLE_VERSION_V3;
+  out_pod.base.fd = -1;
+  out_pod.base.width = finalDesc.Width;
+  out_pod.base.height = finalDesc.Height;
+  out_pod.base.dxgi_format = finalDesc.Format;
+  out_pod.base.mip_levels = finalDesc.MipLevels;
+  out_pod.base.array_size = finalDesc.ArraySize;
+  out_pod.base.sample_count = finalDesc.SampleDesc.Count;
+  out_pod.base.bind_flags = finalDesc.BindFlags;
+  out_pod.base.misc_flags = finalDesc.MiscFlags;
+  out_pod.base.cpu_access = finalDesc.CPUAccessFlags;
+  out_pod.base.stride = 0;
+  out_pod.base.size = allocation->estimatedBytes();
+  out_pod.base.offset = 0;
+  out_pod.iosurface_id = 0;
+  out_pod.iosurface_mach_port = owned_mach_port;
+  out_pod.shared_event_mach_port = 0;
+  out_pod.flags = DXMT_SHARED_FLAG_SHARED_TEXTURE_HANDLE;
 
   out_texture = std::move(texture);
   out_allocation = std::move(allocation);

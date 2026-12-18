@@ -4852,7 +4852,7 @@ public:
           }
           auto &color = info.colors[rtv.RenderTargetIndex];
           bool discarded = ctx.isTextureDiscarded(rtv.Texture, rtv.viewId, 1);
-          color.attachment = ctx.access<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
+          color.attachment = ctx.accessRenderAttachment<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
           color.depth_plane = rtv.DepthPlane;
           color.load_action = discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
           color.store_action = WMTStoreActionStore;
@@ -4867,14 +4867,14 @@ public:
                                    ctx.isTextureDiscarded(dsv.Texture, dsv.viewId, 2);
           if (dsv_planar_flags & 1) {
             auto &depth = info.depth;
-            depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
+            depth.attachment = ctx.accessRenderAttachment<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
             depth.load_action = depth_discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
             depth.store_action = (dsv.ReadOnlyFlags & 1) ? WMTStoreActionDontCare : WMTStoreActionStore;
           }
 
           if (dsv_planar_flags & 2) {
             auto &stencil = info.stencil;
-            stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
+            stencil.attachment = ctx.accessRenderAttachment<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
             stencil.load_action = stencil_discarded ? WMTLoadActionDontCare : WMTLoadActionLoad;
             stencil.store_action = (dsv.ReadOnlyFlags & 2) ? WMTStoreActionDontCare : WMTStoreActionStore;
           }

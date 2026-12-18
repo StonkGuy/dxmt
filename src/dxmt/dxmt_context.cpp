@@ -48,6 +48,12 @@ ShouldEncodeLabels() {
 #endif
 }
 
+bool
+EnableMsaaDiscardAfterResolve() {
+  static const bool enabled = env::getEnvVar("DXMT_MSAA_DISCARD_AFTER_RESOLVE") == "1";
+  return enabled;
+}
+
 } // namespace
 
 ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Device device, InternalCommandLibrary &lib) :
@@ -665,6 +671,8 @@ processShaderUAVArgument(
       }
     } else if (uav.texture.ptr()) {
       assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
+      if (uav.texture->sampleCount() > 1)
+        uav.texture->markNonResolveRead();
       auto viewIdChecked = uav.texture->checkViewUseArray(uav.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
       auto &view = ctx.access<stage>(uav.texture, viewIdChecked, access_flags);
       if constexpr (stage != PipelineStage::Compute) {
@@ -782,6 +790,8 @@ ArgumentEncodingContext::encodeShaderResources(
           makeResident<stage, kind>(srv.buffer.ptr(), srv.viewId);
         } else if (srv.texture.ptr()) {
           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
+          if (srv.texture->sampleCount() > 1)
+            srv.texture->markNonResolveRead();
           auto viewIdChecked = srv.texture->checkViewUseArray(srv.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
           auto &view = access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read);
           if constexpr (stage != PipelineStage::Compute) {
@@ -992,6 +1002,12 @@ ArgumentEncodingContext::promotePixelFormatView(Rc<Texture> &&texture, bool skip
       saved_discarded[i] = planes;
     }
   }
+
+  invalidatePendingStoreOnAccess(
+      old_allocation, 0, texture->arrayLength(), 0, texture->miplevelCount(), 3
+  );
+  if (texture->sampleCount() > 1)
+    texture->markNonResolveRead();
 
   startBlitPass();
   retainAllocation(old_allocation);
@@ -1348,6 +1364,30 @@ ArgumentEncodingContext::accessForResolveSrc(Rc<Texture> const &texture, Texture
   auto allocation = texture->current();
   retainAllocation(allocation);
   auto &view = texture->view(viewId, allocation);
+  if (texture->sampleCount() > 1) {
+    bool has_active_render_store = false;
+    if (!allocation->pendingStores.empty() && texture->textureType() != WMTTextureType3D) {
+      const unsigned mip_count = texture->miplevelCount();
+      has_active_render_store = true;
+      for (unsigned s = viewId.array_start; s < viewId.array_end && has_active_render_store; ++s) {
+        for (unsigned m = viewId.mip_start; m < viewId.mip_end; ++m) {
+          size_t idx = s * mip_count + m;
+          if (idx >= allocation->pendingStores.size()) {
+            has_active_render_store = false;
+            break;
+          }
+          const auto &slot = allocation->pendingStores[idx].planes[0];
+          if (slot.generation != pending_store_generation_ || !slot.encoder || slot.kind != 0 ||
+              slot.requires_resolve_id != 0) {
+            has_active_render_store = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!has_active_render_store)
+      texture->markNonResolveRead();
+  }
   if (!allocation->pendingStores.empty())
     markPendingStoreResolved(allocation, viewId, resolve_id);
   if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
@@ -1765,6 +1805,87 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
   }
 
+  // Pass 1: conservatively mark any MSAA texture read outside a folded resolve before downgrading.
+  {
+    int next_signal_idx = -1;
+    auto encoder_accesses_allocation = [&](EncoderData *e, RenderEncoderData *src_render, TextureAllocation *alloc) {
+      switch (e->type) {
+      case EncoderType::Null:
+      case EncoderType::SignalEvent:
+      case EncoderType::WaitForEvent:
+      case EncoderType::SampleTimestamp:
+        return false;
+      case EncoderType::Clear: {
+        auto *cl = static_cast<ClearEncoderData *>(e);
+        return (cl->attachment && cl->attachment->allocation == alloc) || hasDataDependency(e, src_render);
+      }
+      case EncoderType::Resolve: {
+        auto *res = static_cast<ResolveEncoderData *>(e);
+        return (res->src && res->src->allocation == alloc) || (res->dst && res->dst->allocation == alloc) ||
+               hasDataDependency(e, src_render);
+      }
+      case EncoderType::Discard: {
+        auto *d = static_cast<DiscardEncoderData *>(e);
+        return d->attachment.allocation == alloc || hasDataDependency(e, src_render);
+      }
+      case EncoderType::Render: {
+        auto *r2 = static_cast<RenderEncoderData *>(e);
+        for (unsigned c2 = 0; c2 < r2->render_target_count; ++c2) {
+          if (r2->colors[c2].attachment && r2->colors[c2].attachment->allocation == alloc)
+            return true;
+        }
+        if ((r2->depth.attachment && r2->depth.attachment->allocation == alloc) ||
+            (r2->stencil.attachment && r2->stencil.attachment->allocation == alloc)) {
+          return true;
+        }
+        return hasDataDependency(e, src_render);
+      }
+      default:
+        return hasDataDependency(e, src_render);
+      }
+    };
+
+    for (unsigned idx = encoder_count; idx-- > 0;) {
+      if (encoders[idx]->type == EncoderType::SignalEvent) {
+        next_signal_idx = static_cast<int>(idx);
+        continue;
+      }
+      if (encoders[idx]->type == EncoderType::Resolve) {
+        auto *res = static_cast<ResolveEncoderData *>(encoders[idx]);
+        TextureAllocation *src_alloc = res->src ? res->src->allocation : nullptr;
+        Texture *src_tex = src_alloc ? src_alloc->descriptor : nullptr;
+        if (src_tex && src_tex->sampleCount() > 1)
+          src_tex->markNonResolveRead();
+        continue;
+      }
+      if (encoders[idx]->type != EncoderType::Render)
+        continue;
+      auto *r = static_cast<RenderEncoderData *>(encoders[idx]);
+      for (unsigned c = 0; c < r->render_target_count; ++c) {
+        auto &color = r->colors[c];
+        if (!color.attachment)
+          continue;
+        TextureAllocation *alloc = color.attachment->allocation;
+        Texture *tex = alloc ? alloc->descriptor : nullptr;
+        if (!tex || tex->sampleCount() <= 1 || alloc->flags().test(TextureAllocationFlag::Shared))
+          continue;
+        if (color.load_action == WMTLoadActionLoad || (r->color_store_read_mask & (1u << c)) != 0) {
+          tex->markNonResolveRead();
+          continue;
+        }
+        if (next_signal_idx >= 0) {
+          for (unsigned k = static_cast<unsigned>(next_signal_idx) + 1; k < encoder_count; ++k) {
+            if (encoder_accesses_allocation(encoders[k], r, alloc)) {
+              tex->markNonResolveRead();
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 2: perform store-action downgrades.
   for (unsigned idx = 0; idx < encoder_count; idx++) {
     if (encoders[idx]->type == EncoderType::Resolve) {
       auto *res = static_cast<ResolveEncoderData *>(encoders[idx]);
@@ -1781,6 +1902,30 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             r->folded_resolve_id[c] == r->dead_color_requires_resolve_id[c]) {
           r->colors[c].store_action = DowngradeStoreActionOnClear(r->colors[c].store_action);
         }
+      }
+      auto &color = r->colors[c];
+      if (!color.attachment)
+        continue;
+      TextureAllocation *alloc = color.attachment->allocation;
+      Texture *tex = alloc ? alloc->descriptor : nullptr;
+      if (!tex || tex->sampleCount() <= 1 || tex->arrayLength() != 1 ||
+          alloc->flags().test(TextureAllocationFlag::Shared))
+        continue;
+      if (color.load_action == WMTLoadActionLoad)
+        continue;
+      const bool same_chunk_read_after = (r->color_store_read_mask & (1u << c)) != 0;
+      if (color.store_action == WMTStoreActionStoreAndMultisampleResolve ||
+          color.store_action == WMTStoreActionMultisampleResolve) {
+        if (!same_chunk_read_after && !tex->everNonResolveRead()) {
+          uint32_t streak = tex->incrementClearResolveStreak(frame_id_);
+          if (EnableMsaaDiscardAfterResolve() &&
+              color.store_action == WMTStoreActionStoreAndMultisampleResolve &&
+              streak >= 4) {
+            color.store_action = WMTStoreActionMultisampleResolve;
+          }
+        }
+      } else if (color.store_action == WMTStoreActionStore) {
+        tex->resetClearResolveStreak();
       }
     }
     if (r->dead_depth_store && !r->depth_store_read && !(r->dsv_readonly_flags & 1))

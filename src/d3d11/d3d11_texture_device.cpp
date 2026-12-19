@@ -564,7 +564,7 @@ ImportSharedTextureInternal(
   if (hSharedKeyedMutex & 0xc0000000)
     keyed_mutex = KeyedMutex::import(pDevice->GetMTLDevice(), hSharedKeyedMutex);
 
-  Com<DeviceTexture<tag>> device_texture = (ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(keyed_mutex), pDevice)));
+  Com<DeviceTexture<tag>> device_texture = new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(keyed_mutex), pDevice);
   return device_texture->QueryInterface(riid, ppTexture);
 }
 

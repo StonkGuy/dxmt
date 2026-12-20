@@ -773,7 +773,9 @@ public:
     return resource->keyedMutex()->acquire(
         [&](uint64_t fence) {
           InvalidateCurrentPass(true);
-          EmitOP([event = resource->keyedMutex()->sharedEvent(), fence](ArgumentEncodingContext &enc) mutable {
+          // retained: the resource and its keyed mutex can go before the encoder runs this
+          EmitOP([event = WMT::Reference<WMT::Event>(resource->keyedMutex()->sharedEvent()),
+                  fence](ArgumentEncodingContext &enc) mutable {
             enc.waitEvent(std::move(event), fence);
           });
           Flush();
@@ -790,7 +792,9 @@ public:
     return resource->keyedMutex()->release(
         [&](uint64_t fence) {
           InvalidateCurrentPass(true);
-          EmitOP([event = resource->keyedMutex()->sharedEvent(), fence](ArgumentEncodingContext &enc) mutable {
+          // retained: the resource and its keyed mutex can go before the encoder runs this
+          EmitOP([event = WMT::Reference<WMT::Event>(resource->keyedMutex()->sharedEvent()),
+                  fence](ArgumentEncodingContext &enc) mutable {
             enc.signalEvent(std::move(event), fence);
           });
           Flush();

@@ -509,8 +509,8 @@ struct linear_texture_desc {
                         + pos.y * desc.bytes_per_row;
   if (width > pos.x && height > pos.y) {
     auto dst = reinterpret_cast<device packed_d32s8x24 *>(buffer + buffer_offset);
-    dst->depth = tex_depth.read(pos).x;
-    dst->stencil = tex_stencil.read(pos).x;
+    // The padding too: the buffer can hold other data there.
+    *dst = packed_d32s8x24{tex_depth.read(pos).x, uchar(tex_stencil.read(pos).x), {0, 0, 0}};
   }
 }
 

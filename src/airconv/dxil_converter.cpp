@@ -954,8 +954,10 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
   for (auto &property : entry.properties) {
     switch (property.tag) {
     case EntryPropertyTag::ShaderFlags: {
-      if (property.shader_flags & kShaderFlagForceEarlyDepthStencilTest)
+      if (property.shader_flags & kShaderFlagForceEarlyDepthStencilTest) {
         func_signature.UseEarlyFragmentTests();
+        shader->ps_early_fragment_tests = true;
+      }
       break;
     }
     case EntryPropertyTag::NumThreads: {

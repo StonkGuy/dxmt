@@ -354,7 +354,9 @@ llvm::Error convert_dxbc_pixel_shader(
   {
     SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
     sig_ctx.dual_source_blending = pso_dual_source_blending;
-    sig_ctx.disable_depth_output = pso_disable_depth_output;
+    // Tests forced in front of the shader ignore its depth (D3D11.3 16.12.1),
+    // and Metal would run them again with it
+    sig_ctx.disable_depth_output = pso_disable_depth_output || pShaderInternal->ps_early_fragment_tests;
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
     sig_ctx.pso_sample_mask = pso_sample_mask;

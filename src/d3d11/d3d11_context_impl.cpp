@@ -3088,6 +3088,30 @@ public:
     return hazard;
   }
 
+  /**
+  Resolve hazards when OM RTVs are updated while UAVs are kept: a UAV goes if the render targets take its slot, a null
+  one too, or if it shares a subresource with one of them. No DSV check as DSV^UAV = 1
+  */
+  bool
+  OMResolveUAVHazard() {
+    bool hazard = false;
+    auto &UAVs = state_.OutputMerger.UAVs;
+
+    for (const auto &[Slot, Bound] : UAVs) {
+      bool conflict = Slot < state_.OutputMerger.NumRTVs;
+      for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++)
+        conflict |= CheckOverlap(state_.OutputMerger.RTVs[i].ptr(), Bound.View.ptr());
+      if (conflict && UAVs.unbind(Slot)) {
+        EmitST([=, Slot = Slot](ArgumentEncodingContext &enc) {
+          enc.bindOutputBuffer<PipelineStage::Pixel>(Slot, {}, 0, {}, {});
+        });
+        hazard = true;
+      }
+    }
+
+    return hazard;
+  }
+
   template <PipelineStage Stage, typename TViewOrBuffer>
   bool
   ResolveSRVHazard(TViewOrBuffer *pViewOrBuffer) {
@@ -3256,6 +3280,8 @@ public:
         if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
           should_invalidate_pass |= OMResolveRTVHazard(pUAV);
       }
+    } else if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) {
+      should_invalidate_pass |= OMResolveUAVHazard();
     }
 
     if (should_invalidate_pass) {

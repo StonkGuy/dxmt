@@ -4535,6 +4535,10 @@ public:
             cmd_cptex.origin = cmd.DstOrigin;
             return;
           }
+          // Metal copies between equal formats only. A view that just adds or
+          // drops sRGB needs no usage flag
+          if (dst_format != src_format)
+            dst = dst_->view(dst_->checkViewUseFormat(dst_->fullView, src_format)).texture;
           auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
           cmd_cptex.type = WMTBlitCommandCopyFromTextureToTexture;
           cmd_cptex.src = src;

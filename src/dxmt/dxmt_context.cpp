@@ -2929,6 +2929,7 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
         return false;
     }
   }
+  bool has_attachment = r0->dsv_planar_flags;
   for (unsigned i = 0; i < r0->render_target_count; i++) {
     auto &a0 = r0->colors[i];
     auto &a1 = r1->colors[i];
@@ -2938,12 +2939,14 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
       return false;
     if (!a0.attachment)
       continue;
+    has_attachment = true;
     if (a0.store_action != WMTStoreActionStore)
       return false;
     if (a1.load_action != WMTLoadActionLoad)
       return false;
   }
-  return true;
+  // Attachments decide about the sample count, and passes with them do not all set the default one
+  return has_attachment || r0->default_raster_sample_count == r1->default_raster_sample_count;
 }
 
 RenderEncoderColorAttachmentData *

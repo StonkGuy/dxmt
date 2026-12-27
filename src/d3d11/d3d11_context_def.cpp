@@ -456,13 +456,13 @@ public:
   FinishCommandList(BOOL RestoreDeferredContextState, ID3D11CommandList **ppCommandList) override {
     ResetEncodingContextState();
 
+    // End() erases the entry
+    while (!ctx_state.building_visibility_queries.empty())
+      End(ctx_state.building_visibility_queries.begin()->second.first.ptr());
+
     ctx_state.current_cmdlist->promote_flush = promote_flush;
     promote_flush = false;
 
-    for (const auto &[_, building_query] : ctx_state.building_visibility_queries) {
-      End(building_query.first.ptr());
-    }
-    ctx_state.building_visibility_queries.clear();
     D3D11_ASSERT(
         ctx_state.current_cmdlist->visibility_query_count == ctx_state.current_cmdlist->issued_visibility_query.size()
     );

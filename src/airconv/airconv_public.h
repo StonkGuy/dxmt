@@ -9,7 +9,7 @@
 /* Codegen revisions of this fork on top of upstream's AIRCONV_VERSION (bump with each fork change to airconv's
    output). Only the shader cache version mixes it in, above upstream's range, so a cache written by this fork never
    shares a version with an upstream build: upstream keeps numbering AIRCONV_VERSION on its own. */
-#define AIRCONV_FORK_REVISION 4
+#define AIRCONV_FORK_REVISION 5
 #define AIRCONV_CACHE_VERSION (AIRCONV_VERSION | (AIRCONV_FORK_REVISION << 16))
 
 #ifdef __cplusplus

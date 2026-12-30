@@ -26,6 +26,7 @@
 #include "dxmt_command_list.hpp"
 #include "dxmt_context.hpp"
 #include "dxmt_counter.hpp"
+#include "dxmt_event_rescue.hpp"
 #include "dxmt_event_seq_mirror.hpp"
 #include "dxmt_occlusion_query.hpp"
 #include "dxmt_resource_initializer.hpp"
@@ -265,6 +266,12 @@ public:
     if (!pending_chunk_event_id_)
       pending_chunk_event_id_ = GetNextEventSeqId();
     return pending_chunk_event_id_;
+  };
+
+  /* Not thread-safe, as CommitCurrentChunk. */
+  bool
+  StalledEventNeedsCommit(uint64_t event_id) const {
+    return dxmt::StalledEventNeedsCommit(event_id, pending_chunk_event_id_);
   };
 
 

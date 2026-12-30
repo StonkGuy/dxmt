@@ -459,11 +459,16 @@ public:
     switch (desc.Query) {
     case D3D11_QUERY_EVENT:
     case D3D11_QUERY_TIMESTAMP_DISJOINT: {
-      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
+      auto query = static_cast<MTLD3D11EventQuery *>(pAsync);
+      switch (query->CheckEventState(cmd_queue.SignaledEventSeqId())) {
       case EventState::Pending:
         break;
       case EventState::Stall:
-        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
+        if (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) {
+          std::lock_guard<d3d11_device_mutex> lock(mutex);
+          if (cmd_queue.StalledEventNeedsCommit(query->EventSeqId()))
+            GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
+        }
         break;
       case EventState::Signaled:
         hr = S_OK;

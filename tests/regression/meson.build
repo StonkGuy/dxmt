@@ -18,6 +18,9 @@ test('scheduler-thread-limit', executable('scheduler-thread-limit', 'scheduler_t
      include_directories: inc, dependencies: threads), timeout: 30)
 test('event-seq-mirror', executable('event-seq-mirror', 'event_seq_mirror.cpp',
      include_directories: inc))
+test('event-query-rescue', executable('event-query-rescue', 'event_query_rescue.cpp',
+     include_directories: inc),
+     args: [meson.current_source_dir() / '../../src/d3d11/d3d11_context_imm.cpp'])
 test('linear-alignment-cache', executable('linear-alignment-cache', 'linear_alignment_cache.cpp',
      include_directories: inc))
 test('present-blit', executable('present-blit', 'present_blit.cpp', include_directories: inc),

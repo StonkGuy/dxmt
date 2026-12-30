@@ -53,6 +53,7 @@ original author and names its source commit; a follow-up commit of ours adapts i
 | 22 | d3d11, winemetal: VR eye-texture export | StonkGuy | steamac (vr-export 507834a) | steamac VR: eye textures to the Mac's VR host (WMTVRSubmit); unused without a VR runtime |
 | 23 | d3d11: bound the frame queue once frames are exported | StonkGuy | steamac (vr-export 6b9fb22) | only after the first export |
 | 24 | dxmt: wake the queue threads until they exit | steamac | fxgl/steamac host/dxmt 0028 | exit hang: a lost notify left the encode/finish threads asleep in ~CommandQueue; notify until both leave |
+| 25 | d3d11: a stalled event query commits its own chunk once | StonkGuy | problem described in Orbiters-cc/dxmt ed73857, own implementation | a poll with `DONOTFLUSH` no longer splits the frame at every look, PERF |
 
 PERF rows: kept or dropped on the measurement in "Performance" below.
 

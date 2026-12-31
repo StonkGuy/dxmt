@@ -175,6 +175,13 @@ test('dxmt-rb-perf2', executable('dxmt-rb-perf2',
        meson.current_source_dir() / '../../src/dxmt/dxmt_texture.cpp',
        meson.current_source_dir() / '../../src/dxmt/dxmt_staging.cpp',
      ], timeout: 30)
+test('deptrack-fence-window', executable('deptrack-fence-window',
+     'deptrack_fence_window.cpp',
+     '../../src/dxmt/dxmt_deptrack.cpp',
+     include_directories: [inc, include_directories('../../include')],
+     cpp_args: ['-DDXMT_PAGE_SIZE=4096']))
+test('com-self-assign', executable('com-self-assign', 'com_self_assign.cpp',
+     include_directories: inc))
 test('deptrack-clz-equiv', executable('deptrack-clz-equiv',
      'deptrack_clz_equiv.cpp',
      '../../src/dxmt/dxmt_deptrack.cpp',

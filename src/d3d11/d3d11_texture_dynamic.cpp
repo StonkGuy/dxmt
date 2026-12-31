@@ -154,18 +154,14 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
   Flags<TextureAllocationFlag> flags;
   flags.set(TextureAllocationFlag::GpuManaged);
   flags.set(TextureAllocationFlag::ShaderReadonly);
-  if (pInitialData) {
-    auto default_allocation = texture->allocate(flags);
+  auto default_allocation = texture->allocate(flags);
+  if (!default_allocation->texture())
+    return E_OUTOFMEMORY;
+  if (pInitialData)
     InitializeTextureData(pDevice, default_allocation->texture(), finalDesc, pInitialData);
-    texture->rename(std::move(default_allocation));
-    *ppTexture =
-        reinterpret_cast<typename tag::COM_IMPL *>(
-          ref(new DynamicTexture<tag>(&finalDesc, std::move(texture), pDevice, std::move(subresources))));
-  } else {
-    texture->rename(texture->allocate(flags));
-    *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+  texture->rename(std::move(default_allocation));
+  *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
       ref(new DynamicTexture<tag>(&finalDesc, std::move(texture), pDevice, std::move(subresources))));
-  }
   return S_OK;
 }
 

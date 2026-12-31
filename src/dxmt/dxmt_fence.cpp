@@ -32,13 +32,17 @@ Fence::decRef() {
     delete this;
 };
 
-Fence::Fence(WMT::Device device) : device_(device) {
-  reset();
-}
+Fence::Fence(WMT::Device device) : device_(device), event_(device.newSharedEvent()) {}
 
-void
-Fence::reset() {
-  this->event_ = device_.newSharedEvent();
+// Under mutex_: false when `value` is the one last signaled.
+bool
+Fence::advance(uint64_t value) {
+  if (value == last_signaled_)
+    return false;
+  if (value < last_signaled_)
+    event_ = device_.newSharedEvent();
+  last_signaled_ = value;
+  return true;
 }
 
 EventListener::EventListener() :

@@ -1759,6 +1759,12 @@ public:
       UINT NumControlPoint, UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
       UINT StartInstanceLocation
   ) {
+    if (!NumControlPoint)
+      return;
+    const auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
+    if (!PatchCountPerInstance)
+      return;
+
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
     EmitOP([=](ArgumentEncodingContext &enc) {
@@ -1772,12 +1778,11 @@ public:
       draw_argument->InstanceCount = InstanceCount;
       draw_argument->StartInstance = StartInstanceLocation;
 
-      auto PatchCountPerInstance = VertexCountPerInstance / NumControlPoint;
       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
       auto ThreadsPerPatch = enc.tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
 
-      if (PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
+      if (uint64_t(PatchPerObjectInstance) * InstanceCount > max_object_threadgroups) {
         WARN(
             "Omitted mesh draw (TS) because of too many object threadgroups (", PatchPerObjectInstance, "x",
             InstanceCount, ")"
@@ -1802,6 +1807,12 @@ public:
       UINT NumControlPoint, UINT IndexCountPerInstance, UINT StartIndexLocation, INT BaseVertexLocation,
       UINT InstanceCount, UINT BaseInstance
   ) {
+    if (!NumControlPoint)
+      return;
+    const auto PatchCountPerInstance = IndexCountPerInstance / NumControlPoint;
+    if (!PatchCountPerInstance)
+      return;
+
     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
     auto max_object_threadgroups = max_object_threadgroups_;
@@ -1817,12 +1828,11 @@ public:
       draw_argument->InstanceCount = InstanceCount;
       draw_argument->StartInstance = BaseInstance;
 
-      auto PatchCountPerInstance = IndexCountPerInstance / NumControlPoint;
       auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
       auto ThreadsPerPatch = enc.tess_threads_per_patch;
       auto PatchPerObjectInstance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
 
-      if (PatchPerObjectInstance * InstanceCount > max_object_threadgroups) {
+      if (uint64_t(PatchPerObjectInstance) * InstanceCount > max_object_threadgroups) {
         WARN(
             "Omitted mesh draw (TS) because of too many object threadgroups (", PatchPerObjectInstance, "x",
             InstanceCount, ")"
@@ -2069,6 +2079,8 @@ public:
   TessellationDrawIndirect(
     UINT NumControlPoint, ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
   ) {
+    if (!NumControlPoint)
+      return;
     auto max_object_threadgroups = max_object_threadgroups_;
     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
       EmitOP([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
@@ -2106,6 +2118,8 @@ public:
   TessellationDrawIndexedIndirect(
     UINT NumControlPoint, ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
   ) {
+    if (!NumControlPoint)
+      return;
     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
     auto max_object_threadgroups = max_object_threadgroups_;
 
@@ -5139,6 +5153,15 @@ public:
   };
 
   template <bool IndexedDraw>
+  SM50_INDEX_BUFFER_FORMAT
+  GetIndexBufferFormat() {
+    if constexpr (!IndexedDraw)
+      return SM50_INDEX_BUFFER_FORMAT_NONE;
+    return state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? SM50_INDEX_BUFFER_FORMAT_UINT32
+                                                                          : SM50_INDEX_BUFFER_FORMAT_UINT16;
+  }
+
+  template <bool IndexedDraw>
   void
   InitializeGraphicsPipelineDesc(MTL_GRAPHICS_PIPELINE_DESC &Desc) {
     // TODO: reduce branching
@@ -5189,20 +5212,17 @@ public:
     } else {
       Desc.GSStripTopology = false;
     }
-    if constexpr (IndexedDraw) {
-      Desc.IndexBufferFormat = state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT
-                                   ? SM50_INDEX_BUFFER_FORMAT_UINT32
-                                   : SM50_INDEX_BUFFER_FORMAT_UINT16;
-    } else {
-      Desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
-    }
+    Desc.IndexBufferFormat = GetIndexBufferFormat<IndexedDraw>();
     Desc.SampleCount = state_.OutputMerger.SampleCount;
   }
 
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeTessellationRenderPipeline() {
-    if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
+    // The pipeline reads the indices itself, in the format it was made for.
+    const auto IndexBufferFormat = GetIndexBufferFormat<IndexedDraw>();
+    if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady &&
+        pipeline_index_format == IndexBufferFormat)
       return DrawCallStatus::Tessellation;
     auto HS = GetManagedShader<PipelineStage::Hull>();
     if (!HS) {
@@ -5279,6 +5299,7 @@ public:
     });
 
     cmdbuf_state = CommandBufferState::TessellationRenderPipelineReady;
+    pipeline_index_format = IndexBufferFormat;
 
     if (previous_render_pipeline_state != CommandBufferState::TessellationRenderPipelineReady) {
       state_.InputAssembler.VertexBuffers.set_dirty();
@@ -5303,7 +5324,8 @@ public:
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeGeometryRenderPipeline() {
-    if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
+    const auto IndexBufferFormat = GetIndexBufferFormat<IndexedDraw>();
+    if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady && pipeline_index_format == IndexBufferFormat)
       return DrawCallStatus::Geometry;
     if (!SwitchToRenderEncoder()) {
       return DrawCallStatus::Invalid;
@@ -5345,6 +5367,7 @@ public:
     });
 
     cmdbuf_state = CommandBufferState::GeometryRenderPipelineReady;
+    pipeline_index_format = IndexBufferFormat;
 
     if (previous_render_pipeline_state != CommandBufferState::GeometryRenderPipelineReady) {
       state_.InputAssembler.VertexBuffers.set_dirty();
@@ -5762,6 +5785,12 @@ public:
       });
     }
 
+    for (const auto &[slot, entry] : state_.StreamOutput.Targets) {
+      EmitST([=, buffer = entry.Buffer->buffer(), offset = entry.Offset](ArgumentEncodingContext &enc) mutable {
+        enc.bindStreamOutputBuffer(slot, offset, forward_rc(buffer), {});
+      });
+    }
+
     {
       RestoreEncodingContextStageState<PipelineStage::Vertex>();
       RestoreEncodingContextStageState<PipelineStage::Pixel>();
@@ -5879,6 +5908,7 @@ protected:
   MTLD3D11Device *device;
   CommandBufferState cmdbuf_state = CommandBufferState::Idle;
   CommandBufferState previous_render_pipeline_state = CommandBufferState::Idle;
+  SM50_INDEX_BUFFER_FORMAT pipeline_index_format = SM50_INDEX_BUFFER_FORMAT_NONE;
   ContextInternalState &ctx_state;
   ContextInternalState::device_mutex_t &mutex;
 
@@ -5981,6 +6011,8 @@ class MTLD3D11ContextExt : public IMTLD3D11ContextExt1 {
     uint32_t output_height;
     Rc<TemporalScaler> scaler;
     Rc<Texture> mv_downscaled;
+    // The TemporalUpscale call count when this entry was last used.
+    uint64_t last_used = 0;
   };
 public:
   MTLD3D11ContextExt(MTLD3D11DeviceContextImplBase<ContextInternalState> *context) : ctx_(context){};
@@ -6041,6 +6073,8 @@ public:
     Rc<TemporalScaler> scaler;
     Rc<Texture> mv_downscaled;
 
+    const uint64_t call = ++scaler_calls_;
+
     for(CachedTemporalScaler& entry: scaler_cache_) {
       if(pDesc->AutoExposure != entry.auto_exposure) continue;
       if(input->width() != entry.input_width) continue;
@@ -6055,6 +6089,7 @@ public:
 
       scaler = entry.scaler;
       mv_downscaled = entry.mv_downscaled;
+      entry.last_used = call;
       break;
     }
 
@@ -6103,9 +6138,19 @@ public:
         mv_downscaled->rename(mv_downscaled->allocate(flags));
       }
       scaler = scaler_entry.scaler;
+      scaler_entry.last_used = call;
+      // A scaler holds history textures at the output size, hundreds of MB at
+      // 4K. Each new input or output size (the game's supersampling or window
+      // size changing) makes a new one, so keeping every scaler for the life
+      // of the context grows memory by gigabytes. When a new scaler is made,
+      // drop the cached ones not used for kScalerIdleCalls calls. That is far
+      // longer than any frame still in flight, so no command buffer that
+      // encoded a dropped scaler is still pending (the queued op also holds
+      // its own reference until it is encoded).
+      std::erase_if(scaler_cache_, [call](const CachedTemporalScaler &entry) {
+        return call - entry.last_used >= kScalerIdleCalls;
+      });
       scaler_cache_.push_back(std::move(scaler_entry));
-      // to simplify implementation, the created scalers are never destroyed
-      // as they are not expected to be created frequently
     }
 
     ctx_->InvalidateCurrentPass();
@@ -6191,6 +6236,8 @@ private:
 
   MTLD3D11DeviceContextImplBase<ContextInternalState> *ctx_;
   std::vector<CachedTemporalScaler> scaler_cache_;
+  uint64_t scaler_calls_ = 0;
+  static constexpr uint64_t kScalerIdleCalls = 60;
 };
 
 struct used_dynamic_buffer {

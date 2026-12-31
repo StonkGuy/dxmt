@@ -10,6 +10,8 @@ test('reference-ownership', executable('reference-ownership', 'reference_ownersh
      include_directories: inc))
 test('shader-bitcode-cleanup', executable('shader-bitcode-cleanup', 'shader_bitcode_cleanup.cpp',
      include_directories: [inc, include_directories('../../src/airconv')]))
+test('packed-variant-list', executable('packed-variant-list', 'packed_variant_list.cpp',
+     include_directories: include_directories('../../src/airconv')))
 test('command-buffer-finish', executable('command-buffer-finish', 'command_buffer_finish.cpp',
      include_directories: inc))
 test('airconv-cache-version', executable('airconv-cache-version', 'airconv_cache_version.cpp',
@@ -173,6 +175,13 @@ test('dxmt-rb-perf2', executable('dxmt-rb-perf2',
        meson.current_source_dir() / '../../src/dxmt/dxmt_texture.cpp',
        meson.current_source_dir() / '../../src/dxmt/dxmt_staging.cpp',
      ], timeout: 30)
+test('deptrack-fence-window', executable('deptrack-fence-window',
+     'deptrack_fence_window.cpp',
+     '../../src/dxmt/dxmt_deptrack.cpp',
+     include_directories: [inc, include_directories('../../include')],
+     cpp_args: ['-DDXMT_PAGE_SIZE=4096']))
+test('com-self-assign', executable('com-self-assign', 'com_self_assign.cpp',
+     include_directories: inc))
 test('deptrack-clz-equiv', executable('deptrack-clz-equiv',
      'deptrack_clz_equiv.cpp',
      '../../src/dxmt/dxmt_deptrack.cpp',
@@ -223,6 +232,12 @@ if host_machine.system() == 'darwin' and add_languages('objcpp', required: false
        include_directories: inc, dependencies: metal_dep, override_options: ['cpp_std=c++20']),
        args: [meson.current_source_dir() / '../../src/winemetal/unix/winemetal_unix.c'],
        env: ['MTL_DEBUG_LAYER=1'])
+  if add_languages('objc', required: false, native: false)
+    listener_inc = custom_target('shared-event-listener-inc', input: '../../src/winemetal/unix/winemetal_unix.c',
+         output: 'shared_event_listener.inc', command: [find_program('python3'), files('extract_listener.py'), '@INPUT@', '@OUTPUT@'])
+    test('shared-event-listener', executable('shared-event-listener', 'shared_event_listener.m', listener_inc,
+         include_directories: inc, dependencies: dependency('appleframeworks', modules: ['Metal', 'Foundation'])), timeout: 120)
+  endif
   test('w8-binary-archive-metal', executable('w8-binary-archive-metal', 'w8_binary_archive_metal.mm',
        include_directories: inc, dependencies: metal_dep, override_options: ['cpp_std=c++20']))
 endif

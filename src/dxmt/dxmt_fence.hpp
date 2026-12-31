@@ -22,60 +22,60 @@
 #include "thread.hpp"
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace dxmt {
 
+// Signal with a value below the last one swaps in a new event, as a Metal
+// shared event only counts up, so every use of the event goes through
+// mutex_ or a ref taken under it.
 class Fence {
 public:
   void incRef();
   void decRef();
 
-  WMT::SharedEvent
+  WMT::Reference<WMT::SharedEvent>
   sharedEvent() const {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
     return event_;
   }
 
   uint64_t
   completedValue() {
-    return event_.signaledValue();
+    return sharedEvent().signaledValue();
   }
 
   void
   signal(uint64_t value) {
-    if (value < last_signaled_)
-      reset();
-    else if (value == last_signaled_)
-      return;
-    event_.signalValue(value);
-    last_signaled_ = value;
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (advance(value))
+      event_.signalValue(value);
   };
 
   void
   signal(WMT::CommandBuffer cmdbuf, uint64_t value) {
-    if (value < last_signaled_)
-      reset();
-    else if (value == last_signaled_)
-      return;
-    cmdbuf.encodeSignalEvent(event_, value);
-    last_signaled_ = value;
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (advance(value))
+      cmdbuf.encodeSignalEvent(event_, value);
   }
 
   void
   wait(uint64_t value, uint64_t timeout = ~0ULL) {
-    event_.waitUntilSignaledValue(value, timeout);
+    sharedEvent().waitUntilSignaledValue(value, timeout);
   }
 
   void
   wait(WMT::CommandBuffer cmdbuf, uint64_t value) {
-    cmdbuf.encodeWaitForEvent(event_, value);
+    cmdbuf.encodeWaitForEvent(sharedEvent(), value);
   }
-
-  void reset();
 
   Fence(WMT::Device device);
 
 private:
+  bool advance(uint64_t value);
+
   WMT::Device device_;
+  mutable dxmt::mutex mutex_;
   WMT::Reference<WMT::SharedEvent> event_;
   uint64_t last_signaled_ = 0;
   std::atomic<uint32_t> refcount_ = {0u};

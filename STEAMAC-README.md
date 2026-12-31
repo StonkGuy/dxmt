@@ -55,6 +55,7 @@ original author and names its source commit; a follow-up commit of ours adapts i
 | 24 | dxmt: wake the queue threads until they exit | steamac | fxgl/steamac host/dxmt 0028 | exit hang: a lost notify left the encode/finish threads asleep in ~CommandQueue; notify until both leave |
 | 25 | d3d11: a stalled event query commits its own chunk once | StonkGuy | problem described in Orbiters-cc/dxmt ed73857, own implementation | a poll with `DONOTFLUSH` no longer splits the frame at every look, PERF |
 | 26 | 29 Direct3D 11 fixes (`-x` names each source commit) | athei | athei/dxmt `macos-patched` | crashes and use after free (device and deferred context teardown, keyed mutex events, staging renames, open queries of a command list), leaks (shared textures, D3D10 views, EDR reads), calls that Metal aborts on (3D depth textures, sRGB copies, clear depth), resolve/clear/strip-adjacency correctness; found with Wine's d3d11 tests. Fork revision 5 |
+| 27 | six fixes from other forks (`-x` names each source commit) | athei, osy, Jan Drlý, Feifan He, Gigi, ProbabilityEngineer | athei/dxmt, jdrly/dxmt, g-cqd/dxmt, ProbabilityEngineer/dxmt, 3Shain/dxmt 0df8610 | a device released right after its creation could hang on its listener thread; geometry-shader draws without an index buffer crashed the converter; render target views of buffers (Frostbite) no longer fail; no draw with a failed internal pipeline; shader variant lists and idle MetalFX scalers are freed. Fork revision 6 |
 
 PERF rows: kept or dropped on the measurement in "Performance" below.
 

@@ -92,7 +92,7 @@ public:
 
   PackedVariantList(const PackedVariantList &) = delete;
   PackedVariantList &operator=(const PackedVariantList &copy) {
-    // gw2 (#191): preserve the source on self-assignment and release the old storage
+    // Preserve the source on self-assignment and release the old storage
     if (this == &copy)
       return *this;
 

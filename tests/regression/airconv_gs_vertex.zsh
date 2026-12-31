@@ -2,7 +2,7 @@
 # gw2 (jdrly/dxmt #161): the vertex stage of a geometry-shader draw without an index buffer. Run by
 # meson (test airconv-gs-vertex, suite gw2) with the native airconv it builds:
 #
-#   tests/gw2/airconv_gs_vertex.zsh <airconv> <scratch dir>
+#   tests/regression/airconv_gs_vertex.zsh <airconv> <scratch dir>
 #
 # The shaders are test_geometry_shader's vs_code and gs_code from Wine's dlls/d3d11/tests/d3d11.c
 # (Wine 11.21, LGPL 2.1 or later): a pass-through VS and a GS that turns a point into a quad. GW2

@@ -1,6 +1,3 @@
-// gw2-test: pure
-// gw2-build: clang++ -std=c++20 -fno-exceptions -Isrc/airconv tests/gw2/packed_variant_list_test.cpp -o $OUT
-
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>

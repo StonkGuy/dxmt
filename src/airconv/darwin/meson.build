@@ -44,9 +44,9 @@ airconv_cli_darwin = executable('airconv', airconv_src + airconv_cli_src,
   native              : dxmt_crossbuild
 )
 
-# gw2 (#161): the vertex stage of a geometry-shader draw without an index buffer, converted by the
+# The vertex stage of a geometry-shader draw without an index buffer, converted by the
 # airconv above (no Metal device needed)
-test('airconv-gs-vertex', find_program('../../../tests/gw2/airconv_gs_vertex.zsh'),
+test('airconv-gs-vertex', find_program('../../../tests/regression/airconv_gs_vertex.zsh'),
   args  : [ airconv_cli_darwin, meson.current_build_dir() / 'airconv-gs-vertex' ],
-  suite : [ 'gw2' ]
+  suite : [ 'regression' ]
 )
